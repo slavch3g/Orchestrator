@@ -8,6 +8,8 @@
 *.key
 *.p12
 *.pfx
+*.log
+*.dump
 # Python and tools
 .venv/
 __pycache__/
