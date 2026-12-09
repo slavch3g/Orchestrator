@@ -45,7 +45,7 @@ jobs:
           POSTGRES_DB: orchestrator_test
         ports: ['5432:5432']
         options: >-
-          --health-cmd 'pg_isready -U orchestrator -d orchestrator_test'
+          --health-cmd "pg_isready -U orchestrator -d orchestrator_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
     env:
       UV_PYTHON: ${{ matrix.python }}
