@@ -44,8 +44,25 @@ No hosted data, AI provider request or Railway action was used.
 
 ## CI and clean checkout
 
-Pending remote CI and independent clean checkout evidence; do not treat this
-section as completed until run URLs/results are recorded.
+- Code/workflow SHA: `bda54e7ee52878d404f1118613c4fb7923d3552d`.
+  [Positive CI run](https://github.com/slavch3g/Orchestrator/actions/runs/48389192500):
+  quality, tests (3.12.16) and tests (3.15) all succeeded. Each test job uses a clean
+  checkout, locked install, isolated PostgreSQL, migration/parity and full pytest.
+- Independent local clone at `/private/tmp/orchestrator-llm8-clean`, separate fresh
+  virtual environment and no `.env`: locked install, lint/format, strict mypy and
+  **13 tests passed**, with a clean worktree, on the same SHA.
+- [Negative-control CI run](https://github.com/slavch3g/Orchestrator/actions/runs/48389279397),
+  disposable SHA `c13ad20d6ee0c62c75a690363d1d405ed5294786`: quality passed; both
+  Python test jobs failed specifically at `make test` on
+  `test_llm8_deliberate_ci_negative_control`, an intentional `1 == 2` assertion.
+  The failing test exists only on the disposable branch and is never integrated.
+  Cleanup/deletion is verified in the final Linear handoff.
+- The first remote run exposed Actions command-argument parsing of a single-quoted
+  health command. Double quotes fixed container initialization; the earlier
+  startup failures are not counted as negative-test evidence. No gate was relaxed.
+- This evidence/logging documentation update is verified again on the final PR
+  head; final head/base SHA and final run URLs are recorded in the PR and Linear
+  handoff to avoid a self-referencing documentation commit.
 
 ## Review and limitations
 
@@ -66,3 +83,11 @@ is $0, no multi-project implementation or later issue work was begun.
 AGENTS.md includes the complete General-team Agent phase, Reviewing and For approval
 policy. Succeeded is independent of Done; final bootstrap review/merge remains a
 human gate. LLM-8 must remain open while that approval is outstanding.
+
+The manual Agent execution log uses stable ID `LLM-8-DEV-20261209-01`. Exact session
+model identifier and actual reasoning setting are unavailable; neither is inferred
+from the issue's Medium recommendation. The attempt start was not instrumented,
+so its total duration remains unknown. Any measured final segment is explicitly
+partial; no duration is inferred from Linear status timestamps. No independent REV
+attempt is claimed. AGENTS.md records the procedure and future runner-owned timing
+contract without adding a logging feature to the runtime.

@@ -161,3 +161,41 @@ the phase/status/labels persisted and no unauthorized labels appeared. Do not
 infer or add classification/product labels unless explicitly instructed. Do not
 scan or relabel unrelated issues. If Linear is unavailable, report the limitation
 and do not claim a label/status update succeeded.
+
+## Agent execution log — every issue-linked attempt
+
+- At attempt start, assign a stable attempt ID and capture the role (DEV/REV;
+  SUP only when specifically attributable), attempt/correction number, actual
+  provider/model identifier and actual reasoning setting. Record UTC start and
+  end plus measured elapsed seconds using runner metadata/monotonic timing where
+  available. Planned routing or a configured default is not actual execution
+  evidence. Mark model/reasoning/timing unknown if the session does not expose it.
+- At each handoff/end, upsert an `Agent execution log` Markdown table in the issue
+  description, preserving all other text and other agents' rows. Required columns:
+  `Attempt | Role | Provider/model | Reasoning | Duration (min) | Outcome/evidence`.
+  Include attempt/correction number, UTC timestamps, measured seconds and source
+  in the row or immediately adjacent notes. Stable attempt ID prevents duplicates.
+- Derive minutes from measured seconds; round only for display. An active attempt
+  includes its tool calls and testing. Exclude waits between attempts (human,
+  quota, dependencies, runner queue). Record standalone CI, queue/idle time and
+  overall issue elapsed time separately; never add overlapping CI duration twice.
+  Do not infer agent duration from issue status timestamps, Git dates or chat
+  timestamps, or manufacture historical precision. An observed partial interval
+  is only a partial measurement; the total remains unknown if the start is absent.
+- Outcomes: passed, changes required, failed, timed out, interrupted or cancelled;
+  active/incomplete states must remain honest before an outcome exists. Include
+  commit/PR, checks, findings or checkpoint evidence. Do not equate passed DEV
+  with independent REV or founder merge approval. Never log secrets/transcripts.
+- Maintain DEV, REV and issue-total rollups across all attempts, including failed
+  attempts/corrections. Label partial/unknown totals; unknown is not zero. Shared
+  batch-level SUP/REV effort belongs in the batch report, not on every issue.
+  Preserve prior failed evidence rather than replacing it with the latest pass.
+- For future automated V1, PostgreSQL runner-captured attempt timing/provider
+  metadata is authoritative; agent-supplied outcome/evidence is untrusted timing.
+  The Linear adapter must render/upsert the managed table and rollups idempotently
+  by attempt ID, preserve unrelated content and reconcile duplicate, replayed,
+  out-of-order, crash and timeout events without invented completion. This is a
+  future contract, not an execution-logging feature implemented by LLM-8.
+- SUP may use comparable task context and adequate sample sizes for per-role
+  model comparisons, first-pass review acceptance, rework and future estimates.
+  Unknown measurements must not be used as apparent speed/cost evidence.
