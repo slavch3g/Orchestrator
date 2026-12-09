@@ -1,0 +1,132 @@
+# Orchestrator
+
+Private, single-project foundation for budget-aware DEV/REV software development.
+V1 supports **Orchestrator itself only**. Linear owns authorized work; GitHub owns
+code, reviews and CI. This is the LLM-8 bootstrap, based on the approved LLM-7 design.
+It does not run models, claim jobs, approve work, merge PRs or deploy services.
+
+## Reproducible local setup
+
+Prerequisites: Git, Python 3.12+, uv **0.13.13**, Docker with Compose, and `make`.
+The reference interpreter is pinned to **3.12.16** in `.python-version`; CI also
+checks Python 3.15. To install pinned uv without modifying system Python, use a
+separate tooling virtual environment, or the version-specific official
+[uv installer](https://docs.astral.sh/uv/getting-started/installation/)
+at `https://astral.sh/uv/0.13.13/install.sh`. Do not bypass Homebrew's
+externally-managed Python guard.
+
+On this MacBook, Colima, Docker CLI, standalone Docker Compose and uv were installed
+with Homebrew. For a new Mac, `brew install colima docker docker-compose uv`, then
+ensure `uv --version` matches the required version. Start the isolated local runtime:
+
+```sh
+colima start --profile orchestrator --cpu 2 --memory 2 --disk 10 \
+  --runtime docker --vm-type vz --mount-type virtiofs --activate=false
+export DOCKER_HOST="unix://$HOME/.colima/orchestrator/docker.sock"
+```
+
+This leaves the default Docker context unchanged. Docker Desktop or another Docker
+runtime also works; omit the Colima commands and use `make COMPOSE='docker compose'
+db-up` if standalone `docker-compose` is unavailable. The same COMPOSE override
+applies to `db-down`.
+
+```sh
+cd ~/Documents
+git clone https://github.com/slavch3g/Orchestrator.git Orchestrator
+cd Orchestrator
+# Until the bootstrap PR is approved/merged, check out llm-8-bootstrap.
+git switch llm-8-bootstrap
+cp .env.example .env
+uv sync --locked
+make db-up
+make migrate
+make check
+make test
+uv run --locked orchestrator-control
+```
+
+For the already-created checkout, start at `cd ~/Documents/Orchestrator`; do not
+clone over it. uv can install the pinned interpreter if it is absent. Commit
+`uv.lock` with dependency changes and use `--locked` to reject lockfile drift.
+The lock includes exact transitive versions and artifact hashes; the build backend
+is pinned separately in pyproject.toml.
+
+Visit `http://127.0.0.1:8000/healthz`; expect
+`{"schema_version":1,"service":"orchestrator","status":"ok"}`. This is liveness,
+not database readiness or authorization. The HTTP server binds loopback only.
+`uv run --locked orchestrator-worker` exits **2** with an unavailable message:
+agent execution awaits later authorized issues. MCP is not mounted or served.
+
+## Database and migrations
+
+Compose pins the official PostgreSQL 17 image by multi-platform digest. Development
+uses `127.0.0.1:55432/orchestrator_dev` and a named volume. Tests use an independent
+container at `127.0.0.1:55433/orchestrator_test`, with ephemeral tmpfs storage.
+Sample passwords are public local-only placeholders; never reuse them remotely.
+Both published ports bind loopback. `make db-down` stops only this Compose project
+and preserves the development volume. `colima stop --profile orchestrator` stops
+the isolated VM when finished; starting it later preserves its Docker data.
+
+Settings load `.env` locally, with process environment taking precedence.
+`ORCHESTRATOR_DATABASE_URL` is required for explicit migrations; imports and HTTP
+startup do not connect or migrate. URLs must use `postgresql+psycopg`.
+`ORCHESTRATOR_TEST_DATABASE_URL` is required for full tests. The test harness rejects
+non-loopback hosts, URL query overrides, and database names other than
+`orchestrator_test` before doing migration work. Missing database configuration
+fails instead of silently skipping integration checks.
+
+```sh
+uv run --locked alembic current
+uv run --locked alembic upgrade head
+uv run --locked alembic check
+# Future approved model changes:
+uv run --locked alembic revision --autogenerate -m 'LLM-XX description'
+```
+
+Review generated migrations. Revision `0001` creates the `orchestration`, `memory`,
+`telemetry` and `audit` schemas, with no business tables. Its downgrade refuses
+CASCADE. The integration test exercises downgrade/re-upgrade only on the guarded
+test database; never run it against development or hosted data. Live schema,
+state/lease guards, fixtures for jobs and runtime tables belong to later tickets.
+
+## Structure and checks
+
+```text
+src/orchestrator/
+  domain/          validated data contracts
+  application/     future guards/scheduling/reconciliation
+  persistence/     SQLAlchemy metadata and engine factory
+  control/         FastAPI liveness, unmounted official MCP SDK, local CLI
+  worker/          disabled MacBook worker entry point
+  providers/       future subscription-backed adapters
+  integrations/    future scoped Linear/GitHub adapters
+agent_templates/   role instructions and future request/result template boundary
+migrations/        Alembic environment and schema foundation
+tests/             unit, PostgreSQL integration and synthetic fixtures
+deploy/railway/    future hosted configuration boundary, documentation only
+docs/              architecture, workflow and implementation evidence
+.github/           PR template and CI
+```
+
+`make check` runs Ruff lint, formatting and strict mypy over source, migrations and
+tests. `make test` runs the full pytest suite, including actual PostgreSQL migration
+round-trip and schema parity. `make test-unit` needs no database. GitHub Actions
+performs a clean checkout and locked install for lint/types and a 3.12/3.15 test
+matrix with isolated PostgreSQL services. It has read-only repository permission,
+no model credentials and no deployment step. Branch pushes, PRs to main/batch
+branches and manual dispatch trigger CI. See [validation evidence](docs/llm-8-evidence.md).
+
+## Review, architecture and hosting boundary
+
+`main` is reserved for human-reviewed changes. LLM-8 implementation is delivered
+as a PR; the ignore-only initial seed is the bootstrap baseline. Branch protection
+and ruleset API calls returned **403: Upgrade to GitHub Pro or make this repository
+public**. Keep this repository private; no plan upgrade is authorized. The current
+review workflow is a documented human gate, not server-enforced protection.
+See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
+
+The approved eventual deployment is Railway control API/private PostgreSQL with an
+outbound MacBook worker; [hosted configuration](deploy/railway/README.md) is kept
+separate. No Railway resource, deployment or AI API call is part of this bootstrap.
+Incremental AI API budget remains $0. Railway's existing $5 email alert is a
+notification, not a spending cap. [Architecture and approved sources](docs/architecture.md).

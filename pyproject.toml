@@ -1,0 +1,55 @@
+[build-system]
+requires = ["uv_build==0.13.13"]
+build-backend = "uv_build"
+
+[project]
+name = "orchestrator"
+version = "0.1.0"
+description = "Single-project, budget-aware DEV/REV orchestration foundation"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "alembic==1.20.1",
+  "fastapi==0.166.0",
+  "mcp==2.3.0",
+  "psycopg[binary]==3.3.10",
+  "pydantic==2.14.4",
+  "pydantic-settings==2.16.4",
+  "sqlalchemy==2.1.10",
+  "uvicorn==0.56.0",
+]
+
+[project.scripts]
+orchestrator-control = "orchestrator.control.cli:main"
+orchestrator-worker = "orchestrator.worker.cli:main"
+
+[dependency-groups]
+dev = [
+  "anyio==4.16.0",
+  "httpx==0.29.0",
+  "mypy==2.4.1",
+  "pytest==9.2.0",
+  "ruff==0.17.6",
+]
+
+[tool.uv]
+required-version = "==0.13.13"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--strict-config --strict-markers"
+filterwarnings = ["error"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+strict = true
+files = ["src", "tests", "migrations"]

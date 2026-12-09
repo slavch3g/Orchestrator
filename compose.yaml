@@ -1,0 +1,32 @@
+name: orchestrator-local
+
+x-postgres: &postgres
+  image: postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+  healthcheck:
+    test: [CMD-SHELL, 'pg_isready -U orchestrator -d "$${POSTGRES_DB}"']
+    interval: 2s
+    timeout: 3s
+    retries: 30
+  restart: "no"
+
+services:
+  postgres:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: orchestrator
+      POSTGRES_PASSWORD: local-dev-only
+      POSTGRES_DB: orchestrator_dev
+    ports: ['127.0.0.1:55432:5432']
+    volumes: [postgres-dev:/var/lib/postgresql/data]
+
+  postgres-test:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: orchestrator
+      POSTGRES_PASSWORD: local-test-only
+      POSTGRES_DB: orchestrator_test
+    ports: ['127.0.0.1:55433:5432']
+    tmpfs: [/var/lib/postgresql/data]
+
+volumes:
+  postgres-dev:
