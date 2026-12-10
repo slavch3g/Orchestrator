@@ -64,7 +64,7 @@ def setup(
     return queue, leases, claim
 
 
-INVALID_OUTCOMES = [
+INVALID_OUTCOMES: list[object] = [
     "running",
     "leased",
     "reconciling",
