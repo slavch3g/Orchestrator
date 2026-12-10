@@ -95,3 +95,16 @@ reported outcomes retain the singleton reservation; only trusted verified stop
 and applicable checkpoint/worktree evidence permit atomic release or retry.
 No live verifier is wired, and provider/worker dispatch stays disabled. Later
 children retain authorization/quota/funding/dispatch scope. See [lease boundary](leases.md).
+
+
+## LLM-45 authorization gates
+
+Migration 0004 persists immutable approved manifest revisions and exact-attempt
+exceptional grants with monotonic revocation. A PostgreSQL authorization check
+binds the persisted queue job and fenced active attempt to the current approved
+revision, explicit task/role/scope/model/effort and bounded retry/time allowance.
+No child inheritance or stale-revision fallback. Missing authority/connection
+fails closed without releasing a reservation. The decision is a current snapshot;
+LLM-49 must integrate checks at dispatch/continuation, not cache it as permission.
+Authenticated founder approval commands remain a control-service boundary; no
+agent-facing approval endpoint or live dispatch is exposed. See [authorization](authorization.md).

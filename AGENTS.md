@@ -81,6 +81,10 @@ for decomposed children; it does not grant authorization for additional issues.
 - Keep credentials in ignored local env or approved scoped secret mechanisms.
   No secrets/private transcripts in source, prompts, fixtures, logs or reports.
   Never print credential-helper output. Do not load hosted credentials locally.
+- Approval writes in PostgresAuthorizationStore are trusted internal control
+  operations, never agent tools. A provenance string is not authentication.
+  Check current authority for each attempt/continuation; decision snapshots
+  cannot be cached as permission or used as verified stop evidence.
 - Update affected documentation; report exact commands/results and distinguish
   observed evidence from future or untested capabilities.
 
@@ -91,8 +95,8 @@ for decomposed children; it does not grant authorization for additional issues.
   create/push a dedicated parent integration branch from the authorized upstream
   (develop for supervised work, batch integration branch for autonomous work).
   Every child branches from the latest validated parent head and PRs only to that
-  parent. Current LLM-44 branch llm-44-leases must target llm-11-scheduler;
-  LLM-43 is merged. Later children require separate authorization.
+  parent. Current LLM-45 branch llm-45-authorization must target llm-11-scheduler;
+  LLM-43/44 are merged and cleaned up. Later children require separate authorization.
   Preserve existing work and safely retarget a mistaken PR; never reset/discard it.
   Keep the parent until all children integrate and final full-parent regression
   plus independent exact-head/base REV pass, then one parent PR to its authorized

@@ -26,7 +26,16 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             assert set(inspector.get_table_names(schema="public")) <= {"alembic_version"}
             for schema in schemas & set(inspector.get_schema_names()):
                 allowed = (
-                    {"jobs", "attempts", "execution_slot", "attempt_checkpoints"}
+                    {
+                        "jobs",
+                        "attempts",
+                        "execution_slot",
+                        "attempt_checkpoints",
+                        "authorization_batches",
+                        "authorized_attempts",
+                        "approved_manifests",
+                        "exceptional_approvals",
+                    }
                     if schema == "orchestration"
                     else set()
                 )
@@ -38,7 +47,7 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
         command.check(config)
         with engine.connect() as connection:
             assert schemas <= set(inspect(connection).get_schema_names())
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0004"
             assert connection.execute(
                 text("SELECT slot_id, active_attempt_id FROM orchestration.execution_slot")
             ).one() == (1, None)
