@@ -11,14 +11,14 @@ work; GitHub records implementation, reviews, commits and deterministic checks.
   No multi-project registration, routing or external-project execution.
 - An issue, sequence number, dependency, label or SUP proposal is not permission.
   Execute only explicitly authorized issues and acceptance snapshots. Stop after
-  the authorized task; LLM-8 does not authorize LLM-10 or another ticket.
+  the authorized task; authorization for one issue does not authorize the next.
 - For future batches, bind scope to repository/base SHA, manifest revision/hash,
   included issue IDs, acceptance criteria, providers/models, permissions, time
   window and budget. Newly created issues/subtasks stay in Backlog and outside the
   running batch until Georgi approves a revised manifest naming them.
 - No autonomous merge to main, deployment, paid API fallback, credit purchase,
   credential acquisition, destructive change or permission expansion. Founder
-  merge approval binds reviewed PR head and base SHA; changes invalidate it.
+  release merge approval binds reviewed PR head and base SHA; changes invalidate it.
   Deployment/activation requires separate approval even after merge.
 - Railway Hobby and its $5 workspace usage email alert are existing context, not
   permission to provision resources. The alert is not a spending cap. Never
@@ -56,8 +56,8 @@ work; GitHub records implementation, reviews, commits and deterministic checks.
   confirm process termination, preserve partial work and record TIMED_OUT
   distinctly. Continuation consumes authorized bounded time/retry/quota budget.
   Never integrate incomplete or timed-out work as successful.
-- Incremental AI API budget is $0. Subscription-backed Codex only after LLM-10
-  validates it; no model execution in this scaffold. Future quota checks target
+- Incremental AI API budget is $0. LLM-10 provides explicitly invoked, validated
+  subscription-backed Codex execution; the worker remains disabled. Quota checks target
   a 3% interactive reserve across relevant windows; missing/stale telemetry must
   pause execution. Never silently buy credits or substitute a metered provider.
 
@@ -83,10 +83,12 @@ work; GitHub records implementation, reviews, commits and deterministic checks.
 
 ## Git, CI and review
 
-- Branches/commits/PRs must reference a Linear issue. Future batches use one
-  integration branch/final PR; validated issue work integrates only there.
-  Main is the stable human-reviewed branch. The initial ignore-only repository
-  seed is the sole bootstrap exception; implementation always goes through a PR.
+- Branches/commits/PRs must reference a Linear issue. Fetch `origin/develop` and
+  create issue branches from it; issue PRs target `develop`. Authorized batches
+  use an isolated batch integration branch based on develop, then one checked
+  and independently reviewed batch PR into develop. No direct pushes.
+  Main is the stable default release branch; develop-to-main release PRs require
+  explicit founder approval of exact head/base. No autonomous release/activation.
 - Before commits inspect `git config --show-origin --get-regexp '^user\.'`,
   `git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT`; verify no unexpected
   GIT_AUTHOR_* / GIT_COMMITTER_* overrides. Expected identity: Georgi Slavchev
@@ -95,12 +97,42 @@ work; GitHub records implementation, reviews, commits and deterministic checks.
 - CI must pass on the exact candidate SHA: locked install, lint, formatting,
   strict type checks, migration upgrade/parity and tests. Do not weaken CI to
   make a candidate pass. Keep GITHUB_TOKEN read-only; no deployment/agent secrets.
-- Human approval is required before merge. Prefer squash merge with subject
+- Authorized issue PRs may merge into develop only after deterministic CI,
+  independent REV and scope/authorization checks; routine per-ticket founder
+  approval is not required. This DEV handoff does not self-approve or merge.
+  Release merges into main require founder approval. Prefer squash with subject
   `<issue ID> <exact Linear issue title>` and empty body, unless Georgi directs
   otherwise. Never force-push main or rewrite published history.
-- See docs/development-workflow.md for verified GitHub protection limitations.
-  Policy is not enforcement. Do not enable unattended execution while credentials
-  can bypass the human merge boundary.
+- GitHub branch protection is optional under the founder's 9 Dec decision. Stay
+  on Free/private; its absence is accepted and is not an approval blocker. Keep
+  CI, independent REV, scoped credentials, trusted authorization and exact-SHA
+  gates. No server enforcement or overnight authorization is implied. Other
+  runtime/cost/safety validations remain required before unattended execution.
+
+## Mandatory post-merge branch cleanup
+
+After a confirmed successful PR merge, the merging ChatGPT/REV agent owns both
+remote and MacBook-local cleanup for that exact source branch. Verify the merged
+PR's source/head and merge commit on the authorized target before deletion.
+Squash merges require PR/head and content evidence; ancestry alone is insufficient.
+Check for local-only commits and preserve any additional unmerged work, live PR
+or dependency, dirty/active worktree and unrelated changes. Permanent main and
+develop must never be deleted, including as release sources.
+
+Delete the exact merged GitHub source branch and verify remote absence. If a clean
+source branch is checked out, switch to its target first. Verify it contains only
+the reviewed/merged content, then delete the local branch and prune its stale
+remote-tracking ref. `git branch -D` is justified for a squash-merged source only
+after the above evidence; never use it to bypass unknown/unmerged work. Other
+active work must be preserved without reset, clean or stash. A dirty source branch
+or live dependency stays intact and is reported as pending.
+
+If the merging agent cannot reach the local checkout, immediately provide a precise
+Codex cleanup prompt naming PR, head, merge commit, source and target; report local
+cleanup pending until Codex verifies it. Record both remote and local outcomes in
+the merge handoff/Linear issue. Apply this to merged disposable issue, batch and
+release source branches, while preserving permanent branches. An unmerged REV
+handoff is not cleanup authorization for its active source branch.
 
 ## Linear status and complete labeling system
 
@@ -111,8 +143,9 @@ keep each consistent with observed work. Labels never grant authorization.
 **Status:** Backlog → Todo → In Progress → In Review → Done. Start DEV in
 In Progress. Use In Review for independent review or a concrete review/approval
 handoff. Return to In Progress for DEV corrections. Done requires acceptance
-criteria, required artifacts/checks and applicable founder approval. Never mark
-Done or merge while bootstrap PR/merge approval is outstanding.
+criteria, required artifacts/checks, actual independent REV and the applicable
+integration approval; founder approval is required for releases and exceptional
+decisions, not each authorized issue PR into develop. Never self-approve DEV.
 
 **Agent phase:** use exactly one child label from the single-select `Agent phase`
 group on an issue being worked. Do not apply the group itself or a phase to an
@@ -144,13 +177,14 @@ An idle PR awaiting review must not keep Reviewing.
 
 **For approval:** a separate shared label only when Georgi must make a specific
 decision: exceptional consequential/out-of-scope change, batch scope approval or
-final bootstrap/batch PR merge. Include the concrete decision, recommendation,
+develop-to-main release merge. Include the concrete decision, recommendation,
 PR/head/base SHA and relevant evidence. Remove Reviewing. Remove For approval only
 after explicit resolution; silence, status and labels are not consent. Routine
 in-scope tickets in a future authorized batch do not each need this label.
 Keep Reviewing and For approval mutually exclusive unless a specific documented
 exception exists. Succeeded + For approval is valid for completed DEV/checks
-awaiting the founder; transparently report if independent REV is unavailable.
+awaiting a required founder decision. Routine REV handoff uses neither workflow
+label until independent REV actually starts. Report unavailable REV transparently.
 
 Before each issue mutation, inspect current labels. Use `removeLabels` for the
 previous phase and `addLabels` for the new phase in the same update; preserve
@@ -163,6 +197,16 @@ scan or relabel unrelated issues. If Linear is unavailable, report the limitatio
 and do not claim a label/status update succeeded.
 
 ## Agent execution log — every issue-linked attempt
+
+- Before implementation preserve the original planned DEV and REV minutes and
+  planned model/reasoning with estimate date and assumptions. Re-estimates are
+  separately dated revisions, never replacements of the original baseline.
+  At handoff compare measured summed minutes by role with the original plan:
+  signed variance = actual minus planned; percentage = variance/planned * 100
+  only when planned effort is positive. Unknown is not zero. Separate active
+  effort, calendar elapsed, standalone CI and idle/queue time. Do not duplicate
+  shared batch SUP/REV effort on each issue. Use task complexity, quality, rework
+  and sample size when learning from estimates.
 
 - At attempt start, assign a stable attempt ID and capture the role (DEV/REV;
   SUP only when specifically attributable), attempt/correction number, actual

@@ -1,4 +1,4 @@
-# Approved architecture baseline — LLM-8
+# Approved architecture baseline — LLM-8 / LLM-10
 
 Approved 9 December 2026 in Linear General / Orchestrator:
 
@@ -50,5 +50,25 @@ SUP can propose backlog issues; new items remain outside the approved manifest.
 
 LLM-10/11/13/15/17/30/22 implement and validate the later runtime. Multi-project
 support belongs to a separately approved post-pilot V1.1 self-development batch.
-LLM-8 stops before any of these issues. No design deviation is intended; uv and
-PostgreSQL 17 are concrete tooling choices within the approved stack.
+LLM-8 completed the bootstrap. LLM-10 separately authorizes the subscription-backed
+Codex adapter and a disposable capability experiment; no scheduler/orchestration,
+hosted resource or later issue implementation is implied. uv and PostgreSQL 17
+are concrete tooling choices within the approved stack.
+
+## Founder-approved integration policy — 9 December 2026
+
+Validated authorized issue PRs target permanent develop and require deterministic
+CI, independent REV, authorization and exact-SHA checks. No routine per-ticket
+founder approval is required for integration into develop. Authorized batches use
+an isolated integration branch from develop, then a reviewed/checked batch PR into
+develop. A separate develop-to-main release PR requires explicit founder approval
+of exact head/base; deployment/activation is separate. Main remains stable/default.
+GitHub protection is optional under the founder's Free/private decision; its
+absence is accepted, not claimed as enforcement. Preserve scoped credentials,
+trusted control-service authorization, audit and isolation of executing runtime.
+
+Record original planned DEV/REV effort and actual timed attempts independently;
+retain estimate revisions and compare signed variance. See AGENTS.md. LLM-10
+provider timing uses monotonic elapsed and UTC audit timestamps; agent-reported
+outcomes never supply trusted duration. Live adapter capability evidence does not
+authorize unattended batches or replace the remaining M2/pilot gates.

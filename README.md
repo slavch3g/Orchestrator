@@ -3,7 +3,8 @@
 Private, single-project foundation for budget-aware DEV/REV software development.
 V1 supports **Orchestrator itself only**. Linear owns authorized work; GitHub owns
 code, reviews and CI. This is the LLM-8 bootstrap, based on the approved LLM-7 design.
-It does not run models, claim jobs, approve work, merge PRs or deploy services.
+Authorized LLM-10 adds an explicitly invoked subscription-backed Codex adapter.
+There is no automatic job dispatch, approval, PR merge or deployment service.
 
 ## Reproducible local setup
 
@@ -34,8 +35,7 @@ applies to `db-down`.
 cd ~/Documents
 git clone https://github.com/slavch3g/Orchestrator.git Orchestrator
 cd Orchestrator
-# Until the bootstrap PR is approved/merged, check out llm-8-bootstrap.
-git switch llm-8-bootstrap
+git switch develop
 cp .env.example .env
 uv sync --locked
 make db-up
@@ -113,16 +113,18 @@ tests. `make test` runs the full pytest suite, including actual PostgreSQL migra
 round-trip and schema parity. `make test-unit` needs no database. GitHub Actions
 performs a clean checkout and locked install for lint/types and a 3.12/3.15 test
 matrix with isolated PostgreSQL services. It has read-only repository permission,
-no model credentials and no deployment step. Branch pushes, PRs to main/batch
+no model credentials and no deployment step. Branch pushes, PRs to develop/main/batch
 branches and manual dispatch trigger CI. See [validation evidence](docs/llm-8-evidence.md).
 
 ## Review, architecture and hosting boundary
 
-`main` is reserved for human-reviewed changes. LLM-8 implementation is delivered
-as a PR; the ignore-only initial seed is the bootstrap baseline. Branch protection
-and ruleset API calls returned **403: Upgrade to GitHub Pro or make this repository
-public**. Keep this repository private; no plan upgrade is authorized. The current
-review workflow is a documented human gate, not server-enforced protection.
+`develop` is the permanent integration branch, created from the approved bootstrap
+squash `205af74bfdaca810c643bab5f7d03d27437ff2c5`. Authorized issue PRs target develop
+and require passing CI, independent REV and scope/authorization checks. A separate
+develop-to-main release PR needs explicit founder approval of exact head/base.
+`main` remains stable/default. Branch protection is optional: the founder accepted
+Free/private without server enforcement. Do not upgrade or make public. Keep
+application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
@@ -130,3 +132,13 @@ outbound MacBook worker; [hosted configuration](deploy/railway/README.md) is kep
 separate. No Railway resource, deployment or AI API call is part of this bootstrap.
 Incremental AI API budget remains $0. Railway's existing $5 email alert is a
 notification, not a spending cap. [Architecture and approved sources](docs/architecture.md).
+
+## Explicit Codex adapter — LLM-10
+
+The subscription-only app-server adapter provides typed results/checkpoints,
+requested versus reported model metadata, monotonic timing, UTC audits, bounded
+deadlines/cancellation and fresh-quota guards. It is an explicitly invoked library;
+the worker remains disabled and no unattended batch is authorized. The exact
+validated CLI version is 0.176.0-alpha.10. CI uses deterministic mocks, no model
+credentials or live requests. [Usage and boundaries](docs/codex-runner.md),
+[live capability evidence](docs/llm-10-capabilities.md).
