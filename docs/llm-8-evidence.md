@@ -1,5 +1,10 @@
 # LLM-8 validation evidence
 
+Historical bootstrap evidence. The later founder decision accepts optional GitHub
+protection and routes validated issue PRs through develop; see the current
+[workflow](development-workflow.md). LLM-8 was approved/squash-merged, and its source
+branch was verified/cleaned on both remote and local sides on 10 December 2026.
+
 Date: 9 December 2026. Authorized issue: [LLM-8](https://linear.app/ai-reference-library/issue/LLM-8/020-create-separate-repository-and-establish-ciagent-instructions).
 
 ## Repository and environment

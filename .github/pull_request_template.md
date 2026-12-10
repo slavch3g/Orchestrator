@@ -17,6 +17,9 @@ Linear issue: <!-- ID and URL; approved scope and acceptance criteria -->
 
 <!-- Risks, rollback and anything requiring human attention. -->
 
-Human merge approval is pending. Approval must bind the reviewed head/base SHA;
-deployment and activation remain separate decisions. GitHub Free does not enforce
-private-repository protection: follow docs/development-workflow.md.
+Issue PR base: develop. Passing exact-SHA CI, independent REV and scope/authorization
+checks are required before integration. No self-approval. A develop-to-main release
+requires explicit founder approval of exact head/base; deployment/activation is
+separate. GitHub branch protection is optional under the approved Free/private
+policy: follow docs/development-workflow.md. Record planned and actual DEV/REV
+minutes, unknown measurements and variance; preserve the original estimate.

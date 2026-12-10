@@ -1,1 +1,1 @@
-"""Provider adapters are deferred to LLM-10; no metered API fallback."""
+"""Explicit subscription-backed provider adapters; no metered API fallback."""
