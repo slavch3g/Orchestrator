@@ -1,10 +1,14 @@
 import asyncio
 import os
+import signal
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
+from orchestrator.providers import codex_transport
 from orchestrator.providers.codex_transport import (
     VALIDATED_CODEX_VERSION,
     ProviderError,
@@ -90,5 +94,42 @@ def test_unvalidated_binary_is_not_started_as_app_server(fake_cli: Path) -> None
             await transport.open()
         assert transport.process is None
         assert await transport.close()
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("remaining", [0.0, 0.15])
+def test_stalled_process_cleanup_uses_only_absolute_remaining_budget(
+    monkeypatch: pytest.MonkeyPatch, remaining: float
+) -> None:
+    async def verify() -> None:
+        now = 100.0
+        sleeps: list[float] = []
+        signals: list[int] = []
+
+        class StalledProcess:
+            pid = 123456789  # Synthetic; all signals below are intercepted.
+            returncode = None
+
+            async def wait(self) -> int:
+                raise AssertionError("cleanup must not introduce an unbounded process.wait")
+
+        async def advance(seconds: float) -> None:
+            nonlocal now
+            sleeps.append(seconds)
+            now += seconds
+
+        transport = StdioTransport()
+        transport.process = cast(asyncio.subprocess.Process, StalledProcess())
+        monkeypatch.setattr(codex_transport, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(codex_transport, "asyncio", SimpleNamespace(sleep=advance))
+        monkeypatch.setattr(os, "killpg", lambda pid, sig: signals.append(sig))
+        assert not await transport.close(99, deadline_monotonic=100 + remaining)
+        assert now == pytest.approx(100 + remaining)
+        assert sum(sleeps) <= remaining + 1e-10
+        assert signal.SIGKILL in signals
+        if not remaining:
+            assert not sleeps
+        assert not transport.confirm_stopped()
 
     asyncio.run(verify())

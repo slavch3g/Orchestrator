@@ -1,6 +1,7 @@
 import asyncio
 import json
 import subprocess
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -180,7 +181,15 @@ class FakeTransport:
             callback()
         return event
 
-    async def close(self, grace_seconds: float = 0.25) -> bool:
+    def abort(self) -> None:
+        self.closed = True
+
+    def confirm_stopped(self) -> bool:
+        return self.closed and self.stop_confirmed
+
+    async def close(
+        self, grace_seconds: float = 0.25, *, deadline_monotonic: float | None = None
+    ) -> bool:
         self.closed = True
         return self.stop_confirmed
 
@@ -418,7 +427,8 @@ def test_hard_timeout_preserves_checkpoint_and_requires_reconciliation_when_unce
         assert result.outcome == Outcome.TIMED_OUT
         assert result.checkpoint and result.checkpoint.requires_reconciliation == (not ack)
         assert result.process_stopped
-        assert 0.1 < result.elapsed_seconds < 2
+        assert 0.1 < result.elapsed_seconds < 0.20
+        assert result.deadline_overrun_seconds < 0.05
         if not ack:
             with pytest.raises(ProviderError, match="execution_slot_unavailable"):
                 await adapter.start(request_factory())
@@ -440,6 +450,227 @@ def test_unconfirmed_stop_prevents_next_dispatch(
         assert result.error_code == "process_stop_unconfirmed"
         with pytest.raises(ProviderError, match="execution_slot_unavailable"):
             await adapter.start(request_factory())
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("event_kind", ["unrelated", "item"])
+@pytest.mark.parametrize("restriction", ["included", "reserve"])
+def test_continuous_events_cannot_starve_quota_refresh(
+    request_factory: Callable[..., ExecutionRequest], event_kind: str, restriction: str
+) -> None:
+    async def verify() -> None:
+        clock = TestClock()
+
+        class FloodTransport(FakeTransport):
+            async def next_event(self) -> JsonObject:
+                event = await super().next_event()
+                if event["method"] == "item/started":
+                    clock.mono += 1
+                    if clock.mono >= 103:
+                        if restriction == "included":
+                            self.quota["ordinaryUsageAllowed"] = False
+                        else:
+                            self.quota["rateLimits"]["primary"]["usedPercent"] = 97
+                return event
+
+        transport = FloodTransport(clock.utcnow())
+        transport.pre_events = [
+            {
+                "method": "item/started",
+                "params": {
+                    "threadId": "other-thread" if event_kind == "unrelated" else "thread-A",
+                    "turnId": "turn-A",
+                    "item": {"type": "commandExecution"},
+                },
+            }
+            for _ in range(15)
+        ]
+        adapter = CodexAdapter(lambda: transport, clock, quota_poll_seconds=5)
+        result = await adapter.collect_result(await adapter.start(request_factory()))
+        assert result.outcome == Outcome.BLOCKED
+        assert result.error_code == (
+            "included_usage_unavailable" if restriction == "included" else "quota_reserve_reached"
+        )
+        assert result.payload is None
+        assert sum(method == "account/rateLimits/read" for method, _ in transport.calls) == 2
+        assert "turn/interrupt" in dict(transport.calls)
+        assert result.process_stopped
+        assert result.checkpoint and not result.checkpoint.requires_reconciliation
+
+    asyncio.run(verify())
+
+
+def test_quota_refresh_checks_event_arriving_at_refresh_deadline(
+    request_factory: Callable[..., ExecutionRequest],
+) -> None:
+    async def verify() -> None:
+        clock = TestClock()
+        transport = FakeTransport(clock.utcnow())
+
+        def cross_refresh_deadline() -> None:
+            clock.mono += 15
+            transport.quota["ordinaryUsageAllowed"] = False
+
+        transport.on_event = cross_refresh_deadline
+        adapter = CodexAdapter(lambda: transport, clock)
+        result = await adapter.collect_result(await adapter.start(request_factory()))
+        assert result.error_code == "included_usage_unavailable"
+        assert result.payload is None
+        assert "turn/interrupt" in dict(transport.calls)
+
+    asyncio.run(verify())
+
+
+def test_late_quota_refresh_cannot_accept_output(
+    request_factory: Callable[..., ExecutionRequest],
+) -> None:
+    async def verify() -> None:
+        clock = TestClock()
+
+        class LateQuotaTransport(FakeTransport):
+            async def request(self, method: str, params: JsonObject | None = None) -> JsonObject:
+                if method == "account/rateLimits/read" and self.started.is_set():
+                    clock.mono += 6  # Prior sample's absolute freshness deadline is 110.
+                return await super().request(method, params)
+
+        transport = LateQuotaTransport(clock.utcnow())
+        transport.on_event = lambda: setattr(clock, "mono", 105)
+        adapter = CodexAdapter(lambda: transport, clock, quota_max_age_seconds=10)
+        result = await adapter.collect_result(await adapter.start(request_factory()))
+        assert result.outcome == Outcome.BLOCKED
+        assert result.error_code == "quota_refresh_timeout"
+        assert result.payload is None
+        assert "turn/interrupt" in dict(transport.calls)
+
+    asyncio.run(verify())
+
+
+def test_reconciliation_is_bound_to_exact_unresolved_attempt_and_owned_process(
+    request_factory: Callable[..., ExecutionRequest],
+) -> None:
+    async def verify() -> None:
+        first, unsafe, recovered = (FakeTransport(datetime.now(UTC)) for _ in range(3))
+        unsafe.stop_confirmed = False
+        transports = iter([first, unsafe, recovered])
+        adapter = CodexAdapter(lambda: next(transports))
+        a = await adapter.collect_result(await adapter.start(request_factory()))
+        b = await adapter.collect_result(await adapter.start(request_factory()))
+        assert a.outcome == Outcome.SUCCEEDED and a.checkpoint
+        assert b.outcome == Outcome.INTERRUPTED and b.checkpoint
+        assert not b.checkpoint.process_stopped
+        for checkpoint in (a.checkpoint, b.checkpoint):
+            with pytest.raises(ProviderError, match="checkpoint_reconciliation_required"):
+                await adapter.resume(checkpoint, request_factory(), reconciled=True)
+        assert not recovered.calls
+        with pytest.raises(ProviderError, match="execution_slot_unavailable"):
+            await adapter.start(request_factory())
+        unsafe.stop_confirmed = True  # Independent confirmation of B's exact owned process.
+        for updates in ({"turn_id": "different-turn"}, {"attempt_id": uuid4()}):
+            with pytest.raises(ProviderError, match="checkpoint_reconciliation_required"):
+                await adapter.resume(
+                    b.checkpoint.model_copy(update=updates), request_factory(), reconciled=True
+                )
+        assert not recovered.calls
+        resumed = await adapter.resume(b.checkpoint, request_factory(), reconciled=True)
+        result = await adapter.collect_result(resumed)
+        assert result.outcome == Outcome.SUCCEEDED
+        assert "thread/resume" in dict(recovered.calls)
+
+    asyncio.run(verify())
+
+
+def test_older_checkpoint_cannot_reconcile_unconfirmed_probe(
+    request_factory: Callable[..., ExecutionRequest],
+) -> None:
+    async def verify() -> None:
+        first, probe = (FakeTransport(datetime.now(UTC)) for _ in range(2))
+        probe.stop_confirmed = False
+        transports = iter([first, probe])
+        adapter = CodexAdapter(lambda: next(transports))
+        a = await adapter.collect_result(await adapter.start(request_factory()))
+        assert a.checkpoint
+        with pytest.raises(ProviderError, match="process_stop_unconfirmed"):
+            await adapter.account_status()
+        with pytest.raises(ProviderError, match="execution_slot_unavailable"):
+            await adapter.resume(a.checkpoint, request_factory(), reconciled=True)
+
+    asyncio.run(verify())
+
+
+def test_stalled_interrupt_and_cleanup_share_attempt_deadline(
+    request_factory: Callable[..., ExecutionRequest],
+) -> None:
+    async def verify() -> None:
+        class StalledTransport(FakeTransport):
+            close_entered: float | None = None
+            close_deadline: float | None = None
+            aborted = False
+
+            async def request(self, method: str, params: JsonObject | None = None) -> JsonObject:
+                if method == "turn/interrupt":
+                    await asyncio.Event().wait()
+                return await super().request(method, params)
+
+            async def close(
+                self, grace_seconds: float = 0.25, *, deadline_monotonic: float | None = None
+            ) -> bool:
+                self.close_entered = time.monotonic()
+                self.close_deadline = deadline_monotonic
+                await asyncio.Event().wait()
+                return False
+
+            def abort(self) -> None:
+                self.aborted = True
+                super().abort()
+
+        transport = StalledTransport(datetime.now(UTC))
+        transport.auto_complete = transport.stop_confirmed = False
+        adapter = CodexAdapter(lambda: transport)
+        started = time.monotonic()
+        result = await adapter.collect_result(
+            await adapter.start(request_factory(time_budget_seconds=0.15))
+        )
+        assert time.monotonic() - started < 0.20
+        assert result.elapsed_seconds < 0.20
+        assert result.deadline_overrun_seconds == pytest.approx(
+            max(0, result.elapsed_seconds - 0.15)
+        )
+        assert transport.close_deadline is not None and transport.close_entered is not None
+        assert transport.close_entered < transport.close_deadline
+        assert transport.aborted
+        assert result.outcome == Outcome.INTERRUPTED
+        assert result.error_code == "process_stop_unconfirmed"
+        assert result.checkpoint and result.checkpoint.requires_reconciliation
+        with pytest.raises(ProviderError, match="execution_slot_unavailable"):
+            await adapter.start(request_factory())
+
+    asyncio.run(verify())
+
+
+def test_observed_cleanup_overrun_cannot_report_success(
+    request_factory: Callable[..., ExecutionRequest],
+) -> None:
+    async def verify() -> None:
+        clock = TestClock()
+
+        class LateCloseTransport(FakeTransport):
+            async def close(
+                self, grace_seconds: float = 0.25, *, deadline_monotonic: float | None = None
+            ) -> bool:
+                assert deadline_monotonic == 160
+                clock.mono = 161  # Simulated OS/scheduler delay, not a fresh wait allowance.
+                return await super().close(deadline_monotonic=deadline_monotonic)
+
+        transport = LateCloseTransport(clock.utcnow())
+        adapter = CodexAdapter(lambda: transport, clock)
+        result = await adapter.collect_result(await adapter.start(request_factory()))
+        assert result.outcome == Outcome.TIMED_OUT
+        assert result.error_code == "deadline_reached"
+        assert result.elapsed_seconds == 61
+        assert result.deadline_overrun_seconds == 1
+        assert result.payload is None
+        assert result.process_stopped
 
     asyncio.run(verify())
 
@@ -584,6 +815,6 @@ def test_utc_deadline_limits_longer_requested_budget(
         result = await adapter.collect_result(await adapter.start(request))
         assert result.outcome == Outcome.TIMED_OUT
         assert result.deadline == request.deadline
-        assert result.elapsed_seconds < 1
+        assert result.elapsed_seconds < 0.20
 
     asyncio.run(verify())

@@ -135,6 +135,7 @@ class ExecutionResult(Contract):
     deadline: AwareDatetime
     ended_at: AwareDatetime
     elapsed_seconds: float = Field(ge=0)
+    deadline_overrun_seconds: float = Field(default=0, ge=0)
     metadata: ModelMetadata
     payload: AgentPayload | None = None
     checkpoint: ExecutionCheckpoint | None = None

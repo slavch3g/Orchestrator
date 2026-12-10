@@ -69,7 +69,7 @@ turn/started notification resolved the race; final interrupt responses and termi
 events were confirmed. These failures and corrections are covered by deterministic
 tests; no blind retries or deliberate quota exhaustion.
 
-## Deterministic and clean-checkout checks
+## Initial implementation checks (before independent REV)
 
 - `make test`: **51 passed**, including the unchanged real PostgreSQL integration.
 - `make test-unit`: **50 passed**. Mock RPC/local fake-process coverage includes
@@ -108,4 +108,41 @@ Original estimates remain DEV 90 / REV 25 minutes. Actual DEV start was measured
 at 12:23:19 UTC; final duration/variance is recorded in Linear at handoff. DEV model
 metadata was gpt-6.1-sol / xhigh; planned High was not overwritten. Probe timings
 are test measurements within that DEV attempt, not added twice. Independent REV
-has not run. No merge, Railway resource/deployment, paid API or later issue work.
+had not run at that initial handoff. No merge, Railway resource/deployment, paid
+API or later issue work.
+
+## Independent REV correction 1 — 10 December 2026
+
+Independent REV returned Changes Required on `00c2e6e` with four findings. The
+separate measured DEV correction attempt is `LLM-10-DEV-20261210-02`; its timing,
+exact corrected SHA and CI links are recorded in Linear and PR #2. The original
+estimates and all prior attempt/review evidence remain intact.
+
+- Quota reads now follow an absolute monotonic refresh schedule, checked even
+  during continuous events and before output acceptance. Refresh/account RPCs
+  are bounded by the previous sample's expiry and attempt interruption cutoff.
+  Synthetic event floods cover silent included-usage revocation and reserve
+  crossing for both matching items and unrelated-thread events. Boundary-arrival
+  and late-refresh tests cover freshness races without real subscription calls.
+- Reconciliation binds the exact unresolved checkpoint/attempt/turn to its owned
+  transport and verifies both process stop and execution-task completion. Tests
+  reject successful A's checkpoint after unsafe B, reject unconfirmed B and altered
+  turn/attempt IDs, then allow precisely B after verified stop. An unconfirmed
+  capability probe also stays blocked when an old checkpoint is acknowledged.
+- Interrupt and process cleanup share the attempt's absolute monotonic deadline,
+  with final termination time reserved. No unconditional two-second wait remains.
+  A fake clock/process proves zero waiting when expired and no fresh allowance
+  with only 0.15 seconds left. Stalled interrupt/close tests enforce a 0.15-second
+  attempt with 0.05-second scheduling tolerance. Measured overrun is explicit;
+  simulated late cleanup cannot return success and uncertain stop blocks dispatch.
+- Workflow instructions distinguish authorized, CI-checked and independently
+  reviewed issue integration into develop from founder-approved main releases.
+
+Final local correction checks: `make test` **63 passed** (including real isolated
+PostgreSQL), `make check` passed Ruff, formatting and strict mypy. Twelve added
+regression cases; existing functionality tests remain passing. GitHub CI runs the
+same checks on Python 3.12.16 and 3.15; exact results belong to the PR/Linear handoff.
+No additional live subscription probes were run for this correction; the live
+observations above apply to the explicitly identified earlier implementation.
+Corrected behavior is validated with deterministic mocks/local fake processes.
+Re-review of the corrected SHA remains required; DEV has not approved or merged it.

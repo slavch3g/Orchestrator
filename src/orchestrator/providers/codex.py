@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -173,6 +173,23 @@ class _Attempt:
     account_fingerprint: str | None = field(default=None, repr=False)
     warned: bool = False
 
+    @property
+    def interrupt_deadline(self) -> float:
+        # Leave process termination/confirmation time inside the same hard bound.
+        return self.hard_deadline - min(0.25, (self.hard_deadline - self.started_mono) / 20)
+
+
+@dataclass
+class _UnresolvedStop:
+    checkpoint: ExecutionCheckpoint | None
+    transport: Transport
+    execution: asyncio.Task[Any] | None
+
+
+def _consume_task(task: asyncio.Task[Any]) -> None:
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        task.result()
+
 
 class CodexAdapter:
     def __init__(
@@ -190,7 +207,8 @@ class CodexAdapter:
         self._poll = quota_poll_seconds
         self._handles: dict[UUID, ExecutionHandle] = {}
         self._active: UUID | None = None
-        self._unsafe_stop = False
+        self._unsafe_stop: _UnresolvedStop | None = None
+        self._unsafe_probe_stop = False
 
     async def account_status(self) -> AccountStatus:
         transport = self._factory()
@@ -199,7 +217,7 @@ class CodexAdapter:
             return parse_account(await transport.request("account/read", {"refreshToken": False}))
         finally:
             if not await transport.close():
-                self._unsafe_stop = True
+                self._unsafe_probe_stop = True
                 raise ProviderError("process_stop_unconfirmed")
 
     async def quota_snapshot(self) -> QuotaSnapshot:
@@ -216,7 +234,7 @@ class CodexAdapter:
             )
         finally:
             if not await transport.close():
-                self._unsafe_stop = True
+                self._unsafe_probe_stop = True
                 raise ProviderError("process_stop_unconfirmed")
 
     async def capabilities(self) -> CapabilityReport:
@@ -259,7 +277,7 @@ class CodexAdapter:
             limitations.append(error.code)
         finally:
             if not await transport.close():
-                self._unsafe_stop = True
+                self._unsafe_probe_stop = True
                 limitations.append("process_stop_unconfirmed")
         return CapabilityReport(
             version=version,
@@ -296,12 +314,29 @@ class CodexAdapter:
             or checkpoint.role != request.role
             or checkpoint.worktree.resolve() != request.worktree.resolve()
             or checkpoint.base_sha != request.base_sha
-            or not checkpoint.process_stopped
             or (checkpoint.requires_reconciliation and not reconciled)
         ):
             raise ProviderError("checkpoint_reconciliation_required")
-        if reconciled:
-            self._unsafe_stop = False
+        if self._unsafe_stop is not None:
+            unresolved = self._unsafe_stop
+            # Acknowledging an older/sibling checkpoint cannot clear this latch.
+            # Check the exact attempt, turn and scope, and independently confirm
+            # its owned process stopped; caller-supplied flags are not stop proof.
+            if (
+                not reconciled
+                or unresolved.checkpoint != checkpoint
+                or self._active is not None
+                or self._unsafe_probe_stop
+                or not unresolved.transport.confirm_stopped()
+                or (unresolved.execution is not None and not unresolved.execution.done())
+            ):
+                raise ProviderError("checkpoint_reconciliation_required")
+            checkpoint = checkpoint.model_copy(
+                update={"process_stopped": True, "requires_reconciliation": False}
+            )
+            self._unsafe_stop = None
+        elif not checkpoint.process_stopped:
+            raise ProviderError("checkpoint_reconciliation_required")
         return self._start(request, checkpoint)
 
     def _start(
@@ -311,7 +346,7 @@ class CodexAdapter:
             if existing.request != request:
                 raise ProviderError("attempt_id_conflict")
             return existing
-        if self._active is not None or self._unsafe_stop:
+        if self._active is not None or self._unsafe_stop is not None or self._unsafe_probe_stop:
             raise ProviderError("execution_slot_unavailable")
         handle = ExecutionHandle(request)
         self._handles[request.attempt_id] = handle
@@ -351,6 +386,33 @@ class CodexAdapter:
         )
         state.events.append(event)
         state.handle.queue.put_nowait(event)
+
+    async def _cancel_child(self, task: asyncio.Task[Any], deadline: float) -> None:
+        task.cancel()
+        task.add_done_callback(_consume_task)
+        remaining = max(0, deadline - self._clock.monotonic())
+        if remaining and not task.done():
+            # asyncio.wait does not wait indefinitely for cancellation handlers.
+            await asyncio.wait({task}, timeout=min(0.05, remaining))
+
+    async def _close_attempt(self, state: _Attempt) -> bool:
+        remaining = state.hard_deadline - self._clock.monotonic()
+        if remaining <= 0:
+            state.transport.abort()
+            return state.transport.confirm_stopped()
+        close = asyncio.create_task(state.transport.close(deadline_monotonic=state.hard_deadline))
+        close.add_done_callback(_consume_task)
+        done, _ = await asyncio.wait({close}, timeout=remaining)
+        if close in done:
+            try:
+                return close.result() and state.transport.confirm_stopped()
+            except Exception:
+                state.transport.abort()
+                return False
+        close.cancel()
+        state.transport.abort()
+        # Never turn an expired close into a new waiting budget.
+        return state.transport.confirm_stopped()
 
     async def _run(
         self, handle: ExecutionHandle, checkpoint: ExecutionCheckpoint | None
@@ -404,9 +466,7 @@ class CodexAdapter:
                         state,
                         "cancellation_requested" if cancel_task in done else "deadline_warning",
                     )
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                    await self._cancel_child(task, state.interrupt_deadline)
                     await self._interrupt_turn(state)
         except ProviderError as error:
             error_code = error.code
@@ -432,32 +492,26 @@ class CodexAdapter:
         except asyncio.CancelledError:
             outcome, error_code = Outcome.INTERRUPTED, "owner_cancelled"
             if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await self._cancel_child(task, state.interrupt_deadline)
             await self._interrupt_turn(state)
         except Exception:
             outcome, error_code = Outcome.FAILED, "unexpected_provider_failure"
             await self._interrupt_turn(state)
         finally:
             if warning_task is not None:
-                warning_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await warning_task
+                await self._cancel_child(warning_task, state.interrupt_deadline)
             if task is not None and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await self._cancel_child(task, state.interrupt_deadline)
             if cancel_task is not None:
-                cancel_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cancel_task
-            remaining = max(0, state.hard_deadline - self._clock.monotonic())
-            stopped = await state.transport.close(min(1.0, remaining))
+                await self._cancel_child(cancel_task, state.interrupt_deadline)
+            stopped = await self._close_attempt(state)
             # A hard-killed/unacknowledged turn requires external worktree/process
             # reconciliation before any further dispatch, even if parent exited.
-            uncertain = not stopped or (state.turn_requested and not state.terminal_confirmed)
-            self._unsafe_stop = self._unsafe_stop or uncertain
+            uncertain = (
+                not stopped
+                or (state.turn_requested and not state.terminal_confirmed)
+                or (task is not None and not task.done())
+            )
             self._active = None
         if not stopped:
             outcome, error_code = Outcome.INTERRUPTED, "process_stop_unconfirmed"
@@ -477,13 +531,20 @@ class CodexAdapter:
                 process_stopped=stopped,
                 requires_reconciliation=uncertain,
             )
+        if uncertain:
+            self._unsafe_stop = _UnresolvedStop(saved, state.transport, task)
+        elapsed = max(0, self._clock.monotonic() - mono)
+        overrun = max(0, elapsed - max(0, budget))
+        if overrun and outcome == Outcome.SUCCEEDED:
+            outcome, payload, error_code = Outcome.TIMED_OUT, None, "deadline_reached"
         result = ExecutionResult(
             attempt_id=request.attempt_id,
             outcome=outcome,
             started_at=started,
             deadline=started + timedelta(seconds=max(0, budget)),
             ended_at=self._clock.utcnow(),
-            elapsed_seconds=max(0, self._clock.monotonic() - mono),
+            elapsed_seconds=elapsed,
+            deadline_overrun_seconds=overrun,
             metadata=state.metadata,
             payload=payload,
             checkpoint=saved,
@@ -514,14 +575,37 @@ class CodexAdapter:
         except asyncio.CancelledError:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
-            await process.wait()
+            # The child watcher reaps it; teardown cannot await a fresh budget.
             raise
         if process.returncode != 0 or output.decode().strip() != request.base_sha:
             raise ProviderError("worktree_base_mismatch")
 
-    async def _read_quota(self, state: _Attempt) -> tuple[QuotaSnapshot, float]:
-        response = await state.transport.request("account/rateLimits/read")
-        return parse_quota(response, self._clock.utcnow()), self._clock.monotonic()
+    async def _request_before(
+        self, state: _Attempt, method: str, deadline: float, params: JsonObject | None = None
+    ) -> JsonObject:
+        remaining = min(deadline, state.interrupt_deadline) - self._clock.monotonic()
+        if remaining <= 0:
+            raise ProviderError("quota_refresh_timeout")
+        task = asyncio.create_task(state.transport.request(method, params))
+        task.add_done_callback(_consume_task)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if task not in done or self._clock.monotonic() >= deadline:
+                raise ProviderError("quota_refresh_timeout")
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+
+    async def _read_quota(
+        self, state: _Attempt, deadline: float | None = None
+    ) -> tuple[QuotaSnapshot, float]:
+        # Age starts at request dispatch, conservatively including RPC latency.
+        observed = self._clock.monotonic()
+        response = await self._request_before(
+            state, "account/rateLimits/read", deadline or observed + self._max_age
+        )
+        return parse_quota(response, self._clock.utcnow()), observed
 
     def _guard_quota(self, snapshot: QuotaSnapshot, observed_mono: float) -> None:
         reason = quota_block_reason(
@@ -644,24 +728,50 @@ class CodexAdapter:
             raise ProviderError("turn_identity_missing")
         self._emit(state, "turn_dispatched")
         while True:
-            try:
-                message = await asyncio.wait_for(transport.next_event(), self._poll)
-            except TimeoutError:
-                snapshot, observed = await self._read_quota(state)
+            refresh_at = observed + min(self._poll, self._max_age / 2)
+            if self._clock.monotonic() >= refresh_at:
+                snapshot, observed = await self._read_quota(state, observed + self._max_age)
                 self._guard_quota(snapshot, observed)
                 self._emit(state, "quota_refreshed")
+                refresh_at = observed + min(self._poll, self._max_age / 2)
+            try:
+                message = await asyncio.wait_for(
+                    transport.next_event(), max(0, refresh_at - self._clock.monotonic())
+                )
+            except TimeoutError:
                 continue
             method, data = message.get("method"), message.get("params") or {}
+            # Preserve matching lifecycle evidence even when quota expires while
+            # next_event is completing. Never accept its output before refreshing.
+            if (
+                data.get("threadId") == state.thread_id
+                and (data.get("turn") or {}).get("id") == state.turn_id
+            ):
+                if method == "turn/started":
+                    state.turn_started_received = True
+                elif method == "turn/completed" and (data.get("turn") or {}).get("status") in {
+                    "completed",
+                    "interrupted",
+                    "failed",
+                }:
+                    state.terminal_confirmed = True
+            if self._clock.monotonic() >= refresh_at:
+                snapshot, observed = await self._read_quota(state, observed + self._max_age)
+                self._emit(state, "quota_refreshed")
+            self._guard_quota(snapshot, observed)
             if method == "account/updated":
                 # App-server also emits the initial current-account notification.
                 # Verify it against a fresh official read; never treat it as a
                 # new principal, or ignore a genuine mid-turn account change.
-                current = await transport.request("account/read", {"refreshToken": False})
+                current = await self._request_before(
+                    state, "account/read", observed + self._max_age, {"refreshToken": False}
+                )
                 if _account_fingerprint(current) != state.account_fingerprint:
                     raise ProviderError("subscription_account_changed")
+                self._guard_quota(snapshot, observed)
                 continue
             if method == "account/rateLimits/updated":
-                snapshot, observed = await self._read_quota(state)
+                snapshot, observed = await self._read_quota(state, observed + self._max_age)
                 self._guard_quota(snapshot, observed)
                 continue
             if data.get("threadId") != state.thread_id:
@@ -718,7 +828,7 @@ class CodexAdapter:
                 return status, payload
 
     async def _interrupt_turn(self, state: _Attempt) -> None:
-        remaining = state.hard_deadline - self._clock.monotonic()
+        remaining = state.interrupt_deadline - self._clock.monotonic()
         if (
             state.terminal_confirmed
             or state.thread_id is None
@@ -732,6 +842,8 @@ class CodexAdapter:
                 # Interrupt only after the actual start notification; an early
                 # cancel still has the same hard deadline and no new token budget.
                 while not state.turn_started_received:
+                    if self._clock.monotonic() >= state.interrupt_deadline:
+                        raise TimeoutError
                     message = await state.transport.next_event()
                     data = message.get("params") or {}
                     turn = data.get("turn") or {}
@@ -750,6 +862,8 @@ class CodexAdapter:
                     },
                 )
                 while True:
+                    if self._clock.monotonic() >= state.interrupt_deadline:
+                        raise TimeoutError
                     message = await state.transport.next_event()
                     data = message.get("params") or {}
                     turn = data.get("turn") or {}

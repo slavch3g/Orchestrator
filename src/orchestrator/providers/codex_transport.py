@@ -43,7 +43,11 @@ class Transport(Protocol):
     async def open(self) -> str: ...
     async def request(self, method: str, params: JsonObject | None = None) -> JsonObject: ...
     async def next_event(self) -> JsonObject: ...
-    async def close(self, grace_seconds: float = 0.25) -> bool: ...
+    async def close(
+        self, grace_seconds: float = 0.25, *, deadline_monotonic: float | None = None
+    ) -> bool: ...
+    def abort(self) -> None: ...
+    def confirm_stopped(self) -> bool: ...
 
 
 def safe_environment(source: Mapping[str, str]) -> dict[str, str]:
@@ -58,6 +62,7 @@ class StdioTransport:
         self.executable = executable or shutil.which("codex") or "codex"
         self.rpc_timeout_seconds = rpc_timeout_seconds
         self.process: asyncio.subprocess.Process | None = None
+        self._version_process: asyncio.subprocess.Process | None = None
         self._counter = 0
         self._pending: dict[int, asyncio.Future[JsonObject]] = {}
         self._events: asyncio.Queue[JsonObject | None] = asyncio.Queue(maxsize=1024)
@@ -76,14 +81,13 @@ class StdioTransport:
                 env=env,
                 start_new_session=True,
             )
+            self._version_process = version_process
         except OSError:
             raise ProviderError("cli_unavailable") from None
         try:
             output, _ = await asyncio.wait_for(version_process.communicate(), timeout=5)
         except (TimeoutError, asyncio.CancelledError):
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(version_process.pid, signal.SIGKILL)
-            await version_process.wait()
+            self.abort()
             raise
         match = re.fullmatch(rb"codex-cli ([0-9A-Za-z.\-]+)\s*", output)
         if version_process.returncode != 0 or match is None:
@@ -195,38 +199,57 @@ class StdioTransport:
             raise ProviderError("transport_closed")
         return event
 
-    async def close(self, grace_seconds: float = 0.25) -> bool:
-        process = self.process
-        stop_deadline = time.monotonic() + max(0, grace_seconds)
-        if process is not None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGTERM)
-            try:
-                await asyncio.wait_for(process.wait(), max(0.001, min(0.1, grace_seconds / 2)))
-            except TimeoutError:
-                pass
-            # Kill any surviving members even when the parent already exited.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            try:
-                await asyncio.wait_for(process.wait(), 2)
-            except TimeoutError:
-                return False
+    def _signal_owned(self, sig: signal.Signals) -> None:
+        for process in (self.process, self._version_process):
+            if process is not None:
+                # The exited version helper cannot have provider descendants.
+                if process is self._version_process and process.returncode is not None:
+                    continue
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, sig)
+
+    def abort(self) -> None:
+        """Immediate emergency signal; never starts a fresh waiting budget."""
+        self._signal_owned(signal.SIGKILL)
         if self._reader is not None:
             self._reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader
-        if process is not None:
-            while True:
-                try:
-                    os.killpg(process.pid, 0)
-                except ProcessLookupError:
-                    return True
-                except PermissionError:
-                    return False
-                if time.monotonic() >= stop_deadline:
-                    return False
-                # A child can remain visible briefly while the OS reaps it.
-                # Bound the confirmation wait; never infer stopped from parent exit.
-                await asyncio.sleep(min(0.01, max(0, stop_deadline - time.monotonic())))
+
+    def confirm_stopped(self) -> bool:
+        """Read-only confirmation for these exact owned process groups."""
+        for process in (self.process, self._version_process):
+            if process is None:
+                continue
+            if process.returncode is None:
+                return False
+            if process is self._version_process:
+                continue
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                return False
+            return False
+        return True
+
+    async def close(
+        self, grace_seconds: float = 0.25, *, deadline_monotonic: float | None = None
+    ) -> bool:
+        stop_deadline = (
+            time.monotonic() + max(0, grace_seconds)
+            if deadline_monotonic is None
+            else deadline_monotonic
+        )
+        self._signal_owned(signal.SIGTERM)
+        # Give TERM at most half the remaining budget, then KILL even if the
+        # parent exited but its group survived. No unconditional process.wait().
+        remaining = max(0, stop_deadline - time.monotonic())
+        if remaining and not self.confirm_stopped():
+            await asyncio.sleep(min(0.1, remaining / 2))
+        self.abort()
+        while not self.confirm_stopped():
+            remaining = stop_deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.001, remaining))
         return True

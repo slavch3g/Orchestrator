@@ -42,8 +42,9 @@ Do not make the repository public or upgrade the plan without authorization.
 Squash is the sole enabled merge method and auto-merge is disabled. Automatic source
 deletion is disabled so a release PR cannot delete permanent develop. The merging
 agent performs the verified cleanup below. These settings do **not** prevent an
-administrator/direct push or
-replace protection. The founder remains the sole merge authority by policy.
+administrator/direct push or replace protection. The founder is the sole authority
+for release merges into main. Authorized REV agents may integrate issue PRs into
+develop after mandatory CI, independent review and scope/authorization checks.
 The founder explicitly accepted the absence of server-side protection on Free/private.
 Do not treat protection as a prerequisite or upgrade/make public automatically.
 Keep scoped execution credentials, trusted application/control-service authorization,

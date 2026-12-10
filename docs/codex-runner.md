@@ -52,10 +52,16 @@ Every dispatch reads all returned quota buckets and both primary/secondary windo
 Unknown/malformed windows, unknown included-usage/spend state, reached limits,
 past resets, or any window at 97% used block dispatch. Client observations older
 than 30 seconds are stale by default, checked monotonically again after setup.
-In-flight notifications and bounded polling refresh and stop on restrictions.
+In-flight notifications and monotonic refresh deadlines stop on restrictions.
+Continuous item/unrelated events cannot postpone polling: the next refresh is
+scheduled from the last read's dispatch time at min(poll interval, max age / 2),
+checked before waiting and before accepting each event/output. Refresh and account
+verification RPCs must finish before the prior sample's freshness expiry and the
+attempt's interruption cutoff; late/missing replies fail closed.
 Resets require a fresh read; no exhaustion experiment or credit redemption.
 The server exposes no separate backend sampling timestamp: freshness means client
-receipt. Concurrent interactive use/telemetry granularity prevent an exact reserve
+observation (conservatively aged from request dispatch, including RPC latency).
+Concurrent interactive use/telemetry granularity prevent an exact reserve
 guarantee. Aggregate batch budgets and global quota policy remain later work.
 
 This CLI alpha rejects legacy readOnly.access despite its stable generated schema.
@@ -82,7 +88,16 @@ attempt/role/issue and checkpoint instructions. Stream events carry monotonic
 remaining seconds and a warning at five minutes remaining for a 30-minute attempt
 (proportional for shorter runs). No extra model tokens estimate time.
 
-Cleanup time is reserved inside the hard budget. turn/start acknowledges dispatch
+Cleanup time is reserved inside the hard budget. Interruption leaves a final
+termination reserve; TERM, KILL and confirmation use the attempt's same absolute
+monotonic deadline. Expired cleanup sends an immediate emergency kill without a
+fresh wait budget. A stalled transport close cannot extend the attempt's wait.
+Scheduling/OS delays can still cause overrun: deadline_overrun_seconds reports the
+measured excess, and late completion cannot be reported as success. An unconfirmed
+stop remains interrupted and blocks the slot. This is a cooperative local process
+deadline, not a real-time OS guarantee.
+
+turn/start acknowledges dispatch
 before activation; graceful cancellation waits for the actual turn/started event.
 The adapter checks matching terminal status, terminates its owned process group,
 and confirms stop. A parent exit alone is insufficient. Unconfirmed termination
@@ -102,6 +117,13 @@ with model_dump_json; partial source files stay in the worktree. Recovery calls
 official thread/resume with a new bounded attempt ID. Another issue or REV cannot
 reuse a DEV session; active sessions are denied. reconciled=True is a trusted
 caller's acknowledgment of verified process/worktree state, not an agent override.
+Within an adapter, reconciliation must match the exact stored unresolved checkpoint
+(attempt, thread, turn and scope), confirm its owned process group stopped, and
+confirm its execution task ended. An older successful checkpoint cannot clear a
+later unsafe stop. An unconfirmed probe or a stop without a checkpoint stays
+blocked; it needs external reconciliation before using a new adapter. Across
+adapter restarts, the trusted caller must verify the serialized process/worktree
+evidence; the checkpoint itself is not proof of reconciliation.
 Durable storage and lease fencing remain later issues.
 
 ## Explicit live validation

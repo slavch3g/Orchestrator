@@ -18,7 +18,7 @@ work; GitHub records implementation, reviews, commits and deterministic checks.
   running batch until Georgi approves a revised manifest naming them.
 - No autonomous merge to main, deployment, paid API fallback, credit purchase,
   credential acquisition, destructive change or permission expansion. Founder
-  merge approval binds reviewed PR head and base SHA; changes invalidate it.
+  release merge approval binds reviewed PR head and base SHA; changes invalidate it.
   Deployment/activation requires separate approval even after merge.
 - Railway Hobby and its $5 workspace usage email alert are existing context, not
   permission to provision resources. The alert is not a spending cap. Never
