@@ -57,7 +57,7 @@ are concrete tooling choices within the approved stack.
 
 ## Founder-approved integration policy — 9 December 2026
 
-Validated authorized issue PRs target permanent develop and require deterministic
+Validated standalone issue PRs target permanent develop and require deterministic
 CI, independent REV, authorization and exact-SHA checks. No routine per-ticket
 founder approval is required for integration into develop. Authorized batches use
 an isolated integration branch from develop, then a reviewed/checked batch PR into
@@ -67,8 +67,25 @@ GitHub protection is optional under the founder's Free/private decision; its
 absence is accepted, not claimed as enforcement. Preserve scoped credentials,
 trusted control-service authorization, audit and isolation of executing runtime.
 
+Engineering Playbook revision 2 (10 December 2026) supersedes direct-to-develop
+wording for decomposed children: dedicated parent from authorized upstream,
+children branch/PR to validated parent head, then one final parent PR after all
+children, integrated regression and independent parent review. Current route is
+LLM-43 → llm-11-scheduler; parent eventually → develop. Child acceptance/cleanup
+preserves the active parent and does not authorize any additional child.
+
 Record original planned DEV/REV effort and actual timed attempts independently;
 retain estimate revisions and compare signed variance. See AGENTS.md. LLM-10
 provider timing uses monotonic elapsed and UTC audit timestamps; agent-reported
 outcomes never supply trusted duration. Live adapter capability evidence does not
 authorize unattended batches or replace the remaining M2/pilot gates.
+
+## LLM-43 queue foundation
+
+Migration 0002 introduces jobs, attempts and a durable singleton execution slot
+under orchestration. Internal typed queue contracts and a PostgreSQL repository
+provide idempotent enqueue, expiry eligibility and atomic single-attempt claims.
+No model dispatch or endpoint is activated. Manifest/scope references are persisted
+without claiming approval enforcement; leases/fencing/recovery and policy gates
+remain later children. See [schema/invariants](job-queue.md). This child's PR targets
+llm-11-scheduler; develop remains the validated baseline until parent acceptance.
