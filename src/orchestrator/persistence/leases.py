@@ -2,6 +2,7 @@
 
 import math
 from datetime import timedelta
+from typing import get_args
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, func, select, update
@@ -23,6 +24,14 @@ from orchestrator.persistence.queue_tables import attempts, checkpoints, executi
 from orchestrator.persistence.transactions import database_now, queue_transaction
 
 ACTIVE = {"leased", "running", "reconciling"}
+TERMINAL_OUTCOMES = frozenset(get_args(TerminalOutcome))
+
+
+def _require_terminal_outcome(outcome: object) -> None:
+    # Literal annotations do not validate Python/JSON inputs at runtime. Reject
+    # before opening a transaction, including before historical replay handling.
+    if not isinstance(outcome, str) or outcome not in TERMINAL_OUTCOMES:
+        raise LeaseRejected("invalid_terminal_outcome")
 
 
 class PostgresLeaseStore:
@@ -218,6 +227,7 @@ class PostgresLeaseStore:
             return saved
 
     def report_outcome(self, identity: LeaseIdentity, outcome: TerminalOutcome) -> AttemptRecord:
+        _require_terminal_outcome(outcome)
         with queue_transaction(self._engine) as connection:
             slot = self._slot(connection)
             attempt = self._read(connection, identity.attempt_id)
@@ -276,6 +286,7 @@ class PostgresLeaseStore:
         verifier: StopVerifier | None = None,
         retry: bool = False,
     ) -> AttemptRecord:
+        _require_terminal_outcome(outcome)
         with queue_transaction(self._engine) as connection:
             slot = self._slot(connection)
             attempt = self._read(connection, identity.attempt_id)

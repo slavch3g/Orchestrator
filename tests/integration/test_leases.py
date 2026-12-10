@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from threading import Barrier
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,6 +14,7 @@ from sqlalchemy import Connection, Engine, event, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
+from orchestrator.application.leases import TerminalOutcome
 from orchestrator.domain.jobs import (
     CheckpointSpec,
     JobClaim,
@@ -61,6 +62,151 @@ def setup(
     claim = queue.claim("worker-a", uuid4())
     assert claim
     return queue, leases, claim
+
+
+INVALID_OUTCOMES = [
+    "running",
+    "leased",
+    "reconciling",
+    "queued",
+    "expired",
+    "unknown",
+    "",
+    None,
+    False,
+    0,
+    [],
+    {},
+]
+
+
+@pytest.mark.parametrize("outcome", INVALID_OUTCOMES)
+def test_invalid_reconciliation_outcome_preserves_state_before_verifier_or_replay(
+    queue_engine: Engine, outcome: object
+) -> None:
+    queue, leases, claim = setup(queue_engine)
+    identity = claim.attempt.identity
+    leases.start(identity, "owned-process")
+    leases.checkpoint(
+        identity,
+        CheckpointSpec(
+            checkpoint_id=uuid4(), artifact_ref="checkpoint.json", content_hash="a" * 64
+        ),
+    )
+    frozen = leases.require_reconciliation(identity, "ambiguous")
+    job = queue.get_job(claim.job.job_id)
+    checkpoint = leases.get_checkpoint(identity.attempt_id)
+    assert job and checkpoint and frozen.reported_outcome is None
+    target = ReconciliationTarget(job=job, attempt=frozen, checkpoint=checkpoint)
+    verification_id = uuid4()
+    proof = Verifier(queue_engine, verification_id).verify(target)
+    assert proof is not None  # Valid trusted proof isolates outcome validation.
+
+    class PreparedVerifier:
+        calls = 0
+
+        def verify(self, current: ReconciliationTarget) -> StopVerification:
+            self.calls += 1
+            assert current == target
+            assert proof is not None
+            return proof
+
+    verifier = PreparedVerifier()
+    statements: list[str] = []
+
+    def observe(
+        conn: Connection,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        statements.append(statement)
+
+    with queue_engine.connect() as connection:
+        slot = dict(connection.execute(select(execution_slot)).mappings().one())
+    event.listen(queue_engine, "before_cursor_execute", observe)
+    try:
+        with pytest.raises(LeaseRejected, match="invalid_terminal_outcome"):
+            leases.reconcile(
+                identity,
+                verification_id,
+                cast(TerminalOutcome, outcome),
+                verifier=verifier,
+                retry=False,
+            )
+    finally:
+        event.remove(queue_engine, "before_cursor_execute", observe)
+    assert statements == []  # Rejection precedes replay lookup and transaction/mutation.
+    assert verifier.calls == 0
+    assert queue.get_attempt(identity.attempt_id) == frozen
+    assert queue.get_job(job.job_id) == job
+    assert leases.get_checkpoint(identity.attempt_id) == checkpoint
+    with queue_engine.connect() as connection:
+        assert dict(connection.execute(select(execution_slot)).mappings().one()) == slot
+    assert queue.claim("other-worker", uuid4()) is None
+    # The same valid proof still permits terminal reconciliation and exact replay.
+    closed = leases.reconcile(identity, verification_id, "interrupted", verifier=verifier)
+    assert verifier.calls == 1 and closed.state == "interrupted"
+    assert leases.reconcile(identity, verification_id, "interrupted") == closed
+
+
+@pytest.mark.parametrize("outcome", INVALID_OUTCOMES)
+def test_invalid_worker_report_rejects_before_transaction_without_mutation(
+    queue_engine: Engine, outcome: object
+) -> None:
+    queue, leases, claim = setup(queue_engine)
+    running = leases.start(claim.attempt.identity, "owned-process")
+    job = queue.get_job(claim.job.job_id)
+    statements: list[str] = []
+
+    def observe(
+        conn: Connection,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        statements.append(statement)
+
+    event.listen(queue_engine, "before_cursor_execute", observe)
+    try:
+        with pytest.raises(LeaseRejected, match="invalid_terminal_outcome"):
+            leases.report_outcome(running.identity, cast(TerminalOutcome, outcome))
+    finally:
+        event.remove(queue_engine, "before_cursor_execute", observe)
+    assert statements == []
+    assert queue.get_attempt(running.attempt_id) == running
+    assert queue.get_job(claim.job.job_id) == job
+    with queue_engine.connect() as connection:
+        assert connection.scalar(select(execution_slot.c.active_attempt_id)) == running.attempt_id
+        assert connection.scalar(select(execution_slot.c.fencing_token)) == running.fencing_token
+    assert queue.claim("other-worker", uuid4()) is None
+
+
+@pytest.mark.parametrize(
+    "outcome", ["succeeded", "failed", "timed_out", "interrupted", "cancelled"]
+)
+def test_all_valid_terminal_outcomes_reconcile_and_replay(
+    queue_engine: Engine, outcome: str
+) -> None:
+    queue, leases, claim = setup(queue_engine)
+    running = leases.start(claim.attempt.identity, "owned-process")
+    terminal = cast(TerminalOutcome, outcome)
+    leases.report_outcome(running.identity, terminal)
+    verification_id = uuid4()
+    closed = leases.reconcile(
+        running.identity,
+        verification_id,
+        terminal,
+        verifier=Verifier(queue_engine, verification_id),
+    )
+    assert closed.state == outcome and closed.stop_verification and closed.ended_at
+    assert leases.reconcile(running.identity, verification_id, terminal) == closed
+    with queue_engine.connect() as connection:
+        assert connection.scalar(select(execution_slot.c.active_attempt_id)) is None
 
 
 def test_heartbeat_renewal_start_and_checkpoint_persistence(queue_engine: Engine) -> None:

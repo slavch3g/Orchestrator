@@ -25,8 +25,12 @@ sequence, relative artifact reference, content hash and database timestamp.
 - A constant-expression partial unique index covers all leased/running/
   reconciling states together, preventing duplicate active attempts across states.
 
-`reconcile` requires a trusted control-plane StopVerifier; the default is absent,
-so release/retry is disabled. The verifier must independently check the owned
+Both reconciliation and worker outcome reporting reject invalid/non-terminal
+outcomes at runtime before opening a transaction, replay lookup or verifier call.
+The runtime allowlist derives from the terminal-outcome contract. Thus invalid
+inputs cannot alter state, verification evidence, checkpoint or slot/fence.
+`reconcile` also requires a trusted control-plane StopVerifier; the default is
+absent, so release/retry is disabled. The verifier must independently check the owned
 process/turn, worktree and artifact. Its result binds exact lease identity,
 execution reference, state version, latest checkpoint UUID/hash, verifier and
 operation UUID, explicit stop/worktree confirmation and a fresh observation
