@@ -1,6 +1,8 @@
 """LLM-43 queue metadata; migrations remain explicit operator operations."""
 
 from sqlalchemy import (
+    BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -15,6 +17,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 
 from orchestrator.persistence.base import Base
 
@@ -41,6 +44,7 @@ jobs = Table(
     Column("available_at", DateTime(timezone=True), nullable=False),
     Column("expires_at", DateTime(timezone=True), nullable=False),
     Column("time_budget_seconds", Float, nullable=False),
+    Column("max_attempts", Integer, nullable=False, server_default="1"),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint("project_id = '3d39f6ee-a82d-45c8-bbab-541b3bbc93b6'", name="single_project"),
     CheckConstraint("repository = 'slavch3g/Orchestrator'", name="single_repository"),
@@ -51,7 +55,12 @@ jobs = Table(
     CheckConstraint("base_sha ~ '^[0-9a-f]{40}$'", name="base_sha"),
     CheckConstraint("role IN ('DEV', 'REV', 'SUP')", name="role"),
     CheckConstraint("provider = 'codex'", name="provider"),
-    CheckConstraint("state IN ('queued', 'leased', 'expired')", name="state"),
+    CheckConstraint(
+        "state IN ('queued','leased','expired','running','reconciling',"
+        "'succeeded','failed','cancelled')",
+        name="state",
+    ),
+    CheckConstraint("max_attempts BETWEEN 1 AND 4", name="max_attempts"),
     CheckConstraint("available_at < expires_at", name="window"),
     CheckConstraint("time_budget_seconds > 0 AND time_budget_seconds <= 1800", name="budget"),
     CheckConstraint(
@@ -82,22 +91,47 @@ attempts = Table(
     Column("reasoning", String(20), nullable=False),
     Column("claimed_at", DateTime(timezone=True), nullable=False),
     Column("deadline", DateTime(timezone=True), nullable=False),
+    Column("lease_id", Uuid, nullable=False, unique=True),
+    Column("fencing_token", BigInteger, nullable=False),
+    Column("state_version", Integer, nullable=False, server_default="1"),
+    Column("heartbeat_at", DateTime(timezone=True), nullable=False),
+    Column("lease_expires_at", DateTime(timezone=True), nullable=False),
+    Column("execution_ref", String(200)),
+    Column("reported_outcome", String(16)),
+    Column("reconciliation_reason", String(32)),
+    Column("ended_at", DateTime(timezone=True)),
+    Column("verification_id", Uuid, unique=True),
+    Column("stop_verification", JSONB),
+    Column("reconciled_retry", Boolean),
     UniqueConstraint("job_id", "attempt_number"),
-    CheckConstraint("attempt_number > 0", name="attempt_number"),
-    CheckConstraint("state = 'leased'", name="state"),
+    CheckConstraint("attempt_number BETWEEN 1 AND 4", name="attempt_number"),
+    CheckConstraint(
+        "state IN ('leased','running','reconciling','succeeded','failed',"
+        "'timed_out','interrupted','cancelled')",
+        name="state",
+    ),
+    CheckConstraint("fencing_token > 0 AND state_version > 0", name="fence_version"),
+    CheckConstraint(
+        "lease_expires_at > claimed_at AND lease_expires_at <= deadline", name="lease_window"
+    ),
+    CheckConstraint(
+        "reported_outcome IS NULL OR reported_outcome IN "
+        "('succeeded','failed','timed_out','interrupted','cancelled')",
+        name="outcome",
+    ),
     CheckConstraint("role IN ('DEV', 'REV', 'SUP')", name="role"),
     CheckConstraint("provider = 'codex'", name="provider"),
     CheckConstraint("deadline > claimed_at", name="deadline"),
     CheckConstraint("length(worker_id) > 0", name="worker_id"),
     schema="orchestration",
 )
-# Defense in depth: no SQL writer can create a second leased attempt, even if it
-# bypasses the repository's singleton row lock. Later states need a reviewed migration.
+# All active states index to the same constant. Indexing state itself would
+# incorrectly allow one leased AND one running/reconciling attempt concurrently.
 Index(
     "uq_attempts_single_active",
-    attempts.c.state,
+    attempts.c.fencing_token * 0,
     unique=True,
-    postgresql_where=text("state = 'leased'"),
+    postgresql_where=text("state IN ('leased','running','reconciling')"),
 )
 
 execution_slot = Table(
@@ -105,6 +139,25 @@ execution_slot = Table(
     metadata,
     Column("slot_id", Integer, primary_key=True),
     Column("active_attempt_id", Uuid, ForeignKey("orchestration.attempts.attempt_id")),
+    Column("fencing_token", BigInteger, nullable=False, server_default="0"),
     CheckConstraint("slot_id = 1", name="singleton"),
+    CheckConstraint("fencing_token >= 0", name="fence"),
+    schema="orchestration",
+)
+
+checkpoints = Table(
+    "attempt_checkpoints",
+    metadata,
+    Column("checkpoint_id", Uuid, primary_key=True),
+    Column("attempt_id", Uuid, ForeignKey("orchestration.attempts.attempt_id"), nullable=False),
+    Column("lease_id", Uuid, nullable=False),
+    Column("fencing_token", BigInteger, nullable=False),
+    Column("sequence", Integer, nullable=False),
+    Column("artifact_ref", String(512), nullable=False),
+    Column("content_hash", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("attempt_id", "sequence"),
+    CheckConstraint("sequence > 0 AND fencing_token > 0", name="sequence_fence"),
+    CheckConstraint("content_hash ~ '^[0-9a-f]{64}$'", name="content_hash"),
     schema="orchestration",
 )

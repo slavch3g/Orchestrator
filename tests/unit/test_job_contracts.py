@@ -11,6 +11,8 @@ from orchestrator.domain.jobs import JobSpec
 @pytest.mark.parametrize(
     "change",
     [
+        {"max_attempts": 0},
+        {"max_attempts": 5},
         {"repository": "other/project"},
         {"project_id": str(uuid4())},
         {"time_budget_seconds": 1801},

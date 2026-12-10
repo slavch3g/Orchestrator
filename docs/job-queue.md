@@ -41,9 +41,9 @@ together. `get_job`/`get_attempt` are read-only; a fresh repository/engine recon
 retrieves persisted records. Scheduling order beyond availability/FIFO belongs to
 later scheduler integration.
 
-There is deliberately no release/retry/completion API here. LLM-44 must add fenced
-leases, heartbeat and verified-stop recovery before releasing an unsafe reservation;
-later children implement approval/quota/funding/dispatch gates. A claimed attempt
+LLM-44 adds fenced lifecycle, heartbeat and verified-stop reconciliation through
+the internal lease store; see [lease invariants and trust boundary](leases.md).
+Later children implement approval/quota/funding/dispatch gates. A claimed attempt
 is **not** authorized to run, and the worker remains disabled. No later child is
 authorized by this implementation. Database request timeout/operational monitoring
 and cross-service orchestration remain later control/worker responsibilities.

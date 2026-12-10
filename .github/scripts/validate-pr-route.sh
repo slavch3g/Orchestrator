@@ -6,11 +6,17 @@ case "$PR_BASE" in
   develop|main|batch/*|llm-11-scheduler) ;;
   *) echo 'Unexpected PR target'; exit 1 ;;
 esac
-if [ "$PR_HEAD" = llm-43-job-queue ] && [ "$PR_BASE" != llm-11-scheduler ]; then
-  echo 'LLM-43 must target its parent'; exit 1
-fi
-if [ "$PR_BASE" = llm-11-scheduler ] && [ "$PR_HEAD" != llm-43-job-queue ]; then
-  echo 'Child route requires explicit authorization'; exit 1
+case "$PR_HEAD" in
+  llm-43-job-queue|llm-44-leases)
+    if [ "$PR_BASE" != llm-11-scheduler ]; then
+      echo 'Child must target its parent'; exit 1
+    fi ;;
+esac
+if [ "$PR_BASE" = llm-11-scheduler ]; then
+  case "$PR_HEAD" in
+    llm-43-job-queue|llm-44-leases) ;;
+    *) echo 'Child route requires explicit authorization'; exit 1 ;;
+  esac
 fi
 if [ "$PR_BASE" = main ] && [ "$PR_HEAD" != develop ]; then
   echo 'Main releases must originate from develop'; exit 1

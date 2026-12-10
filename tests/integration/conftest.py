@@ -9,7 +9,7 @@ from sqlalchemy import Engine, delete, update
 from sqlalchemy.dialects.postgresql import insert
 
 from orchestrator.persistence.database import create_database_engine
-from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
+from orchestrator.persistence.queue_tables import attempts, checkpoints, execution_slot, jobs
 from orchestrator.settings import DatabaseSettings
 from tests.db_safety import IntegrationSettings, require_test_database
 
@@ -24,6 +24,7 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     def clear() -> None:
         with engine.begin() as connection:
             connection.execute(update(execution_slot).values(active_attempt_id=None))
+            connection.execute(delete(checkpoints))
             connection.execute(delete(attempts))
             connection.execute(delete(jobs))
             connection.execute(insert(execution_slot).values(slot_id=1).on_conflict_do_nothing())
