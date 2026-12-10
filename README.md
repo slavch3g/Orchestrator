@@ -85,9 +85,11 @@ uv run --locked alembic revision --autogenerate -m 'LLM-XX description'
 
 Review generated migrations. Revision `0001` creates the `orchestration`, `memory`,
 `telemetry` and `audit` schemas, with no business tables. Its downgrade refuses
-CASCADE. The integration test exercises downgrade/re-upgrade only on the guarded
+CASCADE. Revision `0002` adds the internal persistent jobs/attempts/singleton slot
+and seeds its free row; [queue invariants and boundaries](docs/job-queue.md).
+The integration test exercises downgrade/re-upgrade only on the guarded
 test database; never run it against development or hosted data. Live schema,
-state/lease guards, fixtures for jobs and runtime tables belong to later tickets.
+lease/heartbeat/authorization/dispatch gates belong to later tickets.
 
 ## Structure and checks
 
@@ -114,18 +116,22 @@ round-trip and schema parity. `make test-unit` needs no database. GitHub Actions
 performs a clean checkout and locked install for lint/types and a 3.12/3.15 test
 matrix with isolated PostgreSQL services. It has read-only repository permission,
 no model credentials and no deployment step. Branch pushes, PRs to develop/main/batch
-branches and manual dispatch trigger CI. See [validation evidence](docs/llm-8-evidence.md).
+branches, every PR (including parent targets) and manual dispatch trigger CI. The
+quality job rejects unexpected routes. See [validation evidence](docs/llm-8-evidence.md).
 
 ## Review, architecture and hosting boundary
 
 `develop` is the permanent integration branch, created from the approved bootstrap
-squash `205af74bfdaca810c643bab5f7d03d27437ff2c5`. Authorized issue PRs target develop
+squash `205af74bfdaca810c643bab5f7d03d27437ff2c5`. Standalone issue PRs target develop
 and require passing CI, independent REV and scope/authorization checks. A separate
 develop-to-main release PR needs explicit founder approval of exact head/base.
 `main` remains stable/default. Branch protection is optional: the founder accepted
 Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
+Engineering Playbook revision 2 requires decomposed children to branch from and
+PR to their parent integration branch. LLM-43 targets `llm-11-scheduler`; LLM-11's
+final PR targets develop only after all children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
 outbound MacBook worker; [hosted configuration](deploy/railway/README.md) is kept

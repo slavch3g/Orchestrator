@@ -4,19 +4,11 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from pydantic import SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import inspect, text
 
 from orchestrator.persistence.database import create_database_engine
 from orchestrator.settings import DatabaseSettings
-from tests.db_safety import require_test_database
-
-
-class IntegrationSettings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_prefix="ORCHESTRATOR_", env_file=".env", extra="ignore", hide_input_in_errors=True
-    )
-    test_database_url: SecretStr
+from tests.db_safety import IntegrationSettings, require_test_database
 
 
 def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -33,7 +25,10 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             inspector = inspect(connection)
             assert set(inspector.get_table_names(schema="public")) <= {"alembic_version"}
             for schema in schemas & set(inspector.get_schema_names()):
-                assert inspector.get_table_names(schema=schema) == []
+                allowed = (
+                    {"jobs", "attempts", "execution_slot"} if schema == "orchestration" else set()
+                )
+                assert set(inspector.get_table_names(schema=schema)) <= allowed
         # Alembic env reads the explicit URL, not a development URL from .env.
         monkeypatch.setenv("ORCHESTRATOR_DATABASE_URL", url)
         command.upgrade(config, "head")
@@ -41,7 +36,10 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
         command.check(config)
         with engine.connect() as connection:
             assert schemas <= set(inspect(connection).get_schema_names())
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0001"
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
+            assert connection.execute(
+                text("SELECT slot_id, active_attempt_id FROM orchestration.execution_slot")
+            ).one() == (1, None)
         command.downgrade(config, "base")
         with engine.connect() as connection:
             assert not schemas & set(inspect(connection).get_schema_names())

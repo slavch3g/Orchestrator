@@ -3,6 +3,9 @@
 Read README.md, docs/architecture.md, the approved Linear issue, and relevant ADRs
 before changing code. Linear General / Orchestrator is the source of authorized
 work; GitHub records implementation, reviews, commits and deterministic checks.
+Apply the founder-approved [Engineering Playbook revision 2](https://linear.app/ai-reference-library/document/orchestrator-engineering-playbook-living-policy-register-53c2ff74eded),
+10 December 2026. Its nested branch procedure supersedes direct-to-develop wording
+for decomposed children; it does not grant authorization for additional issues.
 
 ## Scope and authorization
 
@@ -83,10 +86,18 @@ work; GitHub records implementation, reviews, commits and deterministic checks.
 
 ## Git, CI and review
 
-- Branches/commits/PRs must reference a Linear issue. Fetch `origin/develop` and
-  create issue branches from it; issue PRs target `develop`. Authorized batches
-  use an isolated batch integration branch based on develop, then one checked
-  and independently reviewed batch PR into develop. No direct pushes.
+- Branches/commits/PRs must reference a Linear issue. Standalone supervised issues
+  branch from validated origin/develop and PR to develop. For decomposed work,
+  create/push a dedicated parent integration branch from the authorized upstream
+  (develop for supervised work, batch integration branch for autonomous work).
+  Every child branches from the latest validated parent head and PRs only to that
+  parent. For LLM-43: llm-11-scheduler is the parent; llm-43-job-queue must target it.
+  Preserve existing work and safely retarget a mistaken PR; never reset/discard it.
+  Keep the parent until all children integrate and final full-parent regression
+  plus independent exact-head/base REV pass, then one parent PR to its authorized
+  upstream. A final batch PR targets develop after full batch checks/review.
+  Child success does not authorize the next child or parent integration. No direct
+  integration pushes; creating the parent at its validated base is permitted.
   Main is the stable default release branch; develop-to-main release PRs require
   explicit founder approval of exact head/base. No autonomous release/activation.
 - Before commits inspect `git config --show-origin --get-regexp '^user\.'`,
@@ -97,7 +108,8 @@ work; GitHub records implementation, reviews, commits and deterministic checks.
 - CI must pass on the exact candidate SHA: locked install, lint, formatting,
   strict type checks, migration upgrade/parity and tests. Do not weaken CI to
   make a candidate pass. Keep GITHUB_TOKEN read-only; no deployment/agent secrets.
-- Authorized issue PRs may merge into develop only after deterministic CI,
+- Authorized PRs may merge only into their approved parent/batch/develop target
+  after deterministic CI,
   independent REV and scope/authorization checks; routine per-ticket founder
   approval is not required. This DEV handoff does not self-approve or merge.
   Release merges into main require founder approval. Prefer squash with subject
@@ -108,6 +120,15 @@ work; GitHub records implementation, reviews, commits and deterministic checks.
   CI, independent REV, scoped credentials, trusted authorization and exact-SHA
   gates. No server enforcement or overnight authorization is implied. Other
   runtime/cost/safety validations remain required before unattended execution.
+- CI must run on approved parent targets and reject mismatched head/base routes.
+  Record upstream/base/head SHAs, child PRs/merges and eventual parent PR provenance.
+  Target checks route work; they do not prove scope/merge authorization.
+- A PR base change invalidates all prior review and CI evidence, even when the
+  head/base commit SHAs stay identical. Verify the newly authorized target and
+  exact head/base, require fresh passing CI and independent REV before integration.
+  CI must subscribe to opened, synchronize, reopened and edited PR activities so
+  base edits rerun the route guard and full checks. Test unauthorized routes with
+  fixtures; never retarget an active PR to an unauthorized branch as a test.
 
 ## Mandatory post-merge branch cleanup
 
@@ -118,6 +139,8 @@ Squash merges require PR/head and content evidence; ancestry alone is insufficie
 Check for local-only commits and preserve any additional unmerged work, live PR
 or dependency, dirty/active worktree and unrelated changes. Permanent main and
 develop must never be deleted, including as release sources.
+After child integration delete only the child source and preserve its active
+parent. Clean a parent only after its own confirmed authorized upstream merge.
 
 Delete the exact merged GitHub source branch and verify remote absence. If a clean
 source branch is checked out, switch to its target first. Verify it contains only
@@ -145,7 +168,9 @@ In Progress. Use In Review for independent review or a concrete review/approval
 handoff. Return to In Progress for DEV corrections. Done requires acceptance
 criteria, required artifacts/checks, actual independent REV and the applicable
 integration approval; founder approval is required for releases and exceptional
-decisions, not each authorized issue PR into develop. Never self-approve DEV.
+decisions, not each authorized child/issue integration. Child Done requires its
+validated parent merge; parent Done requires all children, final full regression,
+independent parent REV and its own upstream merge. Never self-approve DEV.
 
 **Agent phase:** use exactly one child label from the single-select `Agent phase`
 group on an issue being worked. Do not apply the group itself or a phase to an

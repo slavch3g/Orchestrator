@@ -17,7 +17,9 @@ Linear issue: <!-- ID and URL; approved scope and acceptance criteria -->
 
 <!-- Risks, rollback and anything requiring human attention. -->
 
-Issue PR base: develop. Passing exact-SHA CI, independent REV and scope/authorization
+PR base: authorized parent for a decomposed child; develop for standalone work;
+authorized upstream for a fully accepted parent/batch. Record exact head/base and
+child/parent provenance. Passing exact-SHA CI, independent REV and scope/authorization
 checks are required before integration. No self-approval. A develop-to-main release
 requires explicit founder approval of exact head/base; deployment/activation is
 separate. GitHub branch protection is optional under the approved Free/private

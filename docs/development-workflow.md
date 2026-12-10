@@ -5,8 +5,8 @@ plan verified through the authenticated account API on 9 December 2026.
 
 The approved LLM-8 bootstrap was squash-merged into main at
 `205af74bfdaca810c643bab5f7d03d27437ff2c5`. The founder created permanent `develop`
-from that commit. Fetch origin/develop before creating an issue branch. Validated
-issue PRs target develop; authorized agents may integrate them only after passing
+from that commit. Standalone supervised issue PRs target develop; authorized
+agents may integrate them only after passing
 CI on the exact candidate SHA, independent REV and scope/authorization checks.
 No routine founder approval is required for each in-scope issue integration.
 
@@ -16,6 +16,43 @@ develop-to-main release PR requires explicit founder approval of exact head/base
 Main stays stable/default; no direct/force pushes or autonomous release merges.
 Deployment/activation always requires separate authorization. The running trusted
 runtime must stay isolated from its candidate replacement.
+
+## Nested integration — Engineering Playbook revision 2, 10 December 2026
+
+The [founder-approved playbook](https://linear.app/ai-reference-library/document/orchestrator-engineering-playbook-living-policy-register-53c2ff74eded)
+supersedes direct-to-develop instructions for decomposed children. Create and push
+a dedicated parent branch at the latest validated authorized upstream head:
+develop for supervised work, or the batch integration branch for autonomous work.
+Each child branches from the latest validated parent head and opens its PR only
+against that parent. Existing work must be preserved while correcting a PR target.
+
+Current authorized route: `llm-43-job-queue` → `llm-11-scheduler`, created from
+validated develop `ca77abb00ae8cba4ddbec3005166ed5f641cf6fe`. Only LLM-43 is authorized;
+LLM-44–49 remain separate approvals. Child merge needs exact head/base CI,
+independent REV and authorization checks. Record child head/base/merge provenance.
+After merge clean only the child source; keep the active parent and permanent
+main/develop. A child Done means validated parent integration, never parent Done.
+
+Only after all seven children, full integrated parent regression and independent
+review of the complete parent diff may LLM-11 open its final PR to develop. Parent
+Done requires that merge; then clean its exact source. In an autonomous batch the
+parent targets its authorized batch branch; the final fully checked/reviewed batch
+PR still targets develop. Main releases keep explicit founder head/base approval.
+
+CI runs on every PR, including parent targets. The quality job rejects unexpected
+targets and enforces the current exact LLM-43-to-parent route. A new approved
+parent/child route needs an explicit reviewed policy update. Locked installation,
+Ruff, formatting, strict mypy, migration parity and both Python test jobs remain
+mandatory. CI route checks do not substitute for independent REV or authorization.
+
+CI explicitly handles PR activities opened, synchronize, reopened and edited.
+The edited trigger reruns the route guard and every existing quality/test job
+after a base edit; PR title/body edits also trigger the same checks. A PR base
+change invalidates prior review and CI evidence even if head/base SHAs happen to
+be identical. Verify the new authorized target and exact head/base, then obtain
+fresh passing CI and independent REV before integration. Keep the existing source
+work intact. Test mismatched routes with synthetic event fixtures; do not retarget
+an active PR to an unauthorized branch for testing.
 
 Git identity is configured locally, never globally: Georgi Slavchev
 <141998846+slavch3g@users.noreply.github.com>. The GitHub connector identity and the
@@ -57,7 +94,7 @@ this decision does not authorize any overnight run.
 
 Each PR names its Linear issue, scope, candidate SHA, changes, exact checks,
 limitations, docs impact and rollback. Review independently against the acceptance
-criteria. Authorized issue integration into develop needs independent REV and
+criteria. Authorized child/parent/batch integration needs independent REV and
 exact-SHA checks. Main releases need Georgi's approval of specific head/base SHA;
 changed SHAs need renewed approval. Merge by squash, using exact issue ID/title and
 empty commit body unless directed otherwise. Deployment/activation is a separate
@@ -73,6 +110,8 @@ or relax checks. A fresh independent checkout must also pass the normal checks.
 The merging ChatGPT/REV agent is responsible for both remote and local cleanup of
 the exact confirmed merged source branch. This applies to disposable issue, batch
 and release branches; permanent main/develop are always preserved.
+Keep an active parent after child cleanup. Delete the parent only after its own
+verified authorized upstream merge and preserve any remaining dependencies.
 
 1. Read the merged PR: exact source/head, authorized target and merge commit. Verify
    the merge commit is on the target. For a squash merge, compare the local source
