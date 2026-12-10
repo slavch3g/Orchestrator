@@ -96,6 +96,8 @@ Revision `0005` closes DELETE/TRUNCATE/reinsertion and ledger mutation paths whi
 preserving approval/attempt history. The integration test exercises downgrade/re-upgrade only on the guarded
 test database; never run it against development or hosted data. Provider/worker
 dispatch integration remains disabled and belongs to later tickets.
+Revision `0006` adds persistent subscription quota pause/stop decisions;
+[quota bounds, reset and restart rules](docs/quota-policy.md). No dispatch is enabled.
 
 ## Structure and checks
 
@@ -136,7 +138,7 @@ Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
 Engineering Playbook revision 3 retains the requirement for decomposed children to branch from and
-PR to their parent integration branch. LLM-45 targets `llm-11-scheduler`; LLM-11's
+PR to their parent integration branch. LLM-46 targets `llm-11-scheduler`; LLM-11's
 final PR targets develop only after all children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
