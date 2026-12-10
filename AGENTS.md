@@ -3,7 +3,7 @@
 Read README.md, docs/architecture.md, the approved Linear issue, and relevant ADRs
 before changing code. Linear General / Orchestrator is the source of authorized
 work; GitHub records implementation, reviews, commits and deterministic checks.
-Apply the founder-approved [Engineering Playbook revision 2](https://linear.app/ai-reference-library/document/orchestrator-engineering-playbook-living-policy-register-53c2ff74eded),
+Apply the founder-approved [Engineering Playbook revision 3](https://linear.app/ai-reference-library/document/orchestrator-engineering-playbook-living-policy-register-53c2ff74eded),
 10 December 2026. Its nested branch procedure supersedes direct-to-develop wording
 for decomposed children; it does not grant authorization for additional issues.
 
@@ -91,7 +91,8 @@ for decomposed children; it does not grant authorization for additional issues.
   create/push a dedicated parent integration branch from the authorized upstream
   (develop for supervised work, batch integration branch for autonomous work).
   Every child branches from the latest validated parent head and PRs only to that
-  parent. For LLM-43: llm-11-scheduler is the parent; llm-43-job-queue must target it.
+  parent. Current LLM-44 branch llm-44-leases must target llm-11-scheduler;
+  LLM-43 is merged. Later children require separate authorization.
   Preserve existing work and safely retarget a mistaken PR; never reset/discard it.
   Keep the parent until all children integrate and final full-parent regression
   plus independent exact-head/base REV pass, then one parent PR to its authorized
@@ -157,69 +158,54 @@ the merge handoff/Linear issue. Apply this to merged disposable issue, batch and
 release source branches, while preserving permanent branches. An unmerged REV
 handoff is not cleanup authorization for its active source branch.
 
-## Linear status and complete labeling system
+## Linear status and complete labeling system — Playbook revision 3
 
-Apply this policy to every future issue-linked development task in General.
-Status, Agent phase and the two shared workflow labels are separate dimensions;
-keep each consistent with observed work. Labels never grant authorization.
-
-**Status:** Backlog → Todo → In Progress → In Review → Done. Start DEV in
-In Progress. Use In Review for independent review or a concrete review/approval
-handoff. Return to In Progress for DEV corrections. Done requires acceptance
-criteria, required artifacts/checks, actual independent REV and the applicable
-integration approval; founder approval is required for releases and exceptional
-decisions, not each authorized child/issue integration. Child Done requires its
-validated parent merge; parent Done requires all children, final full regression,
-independent parent REV and its own upstream merge. Never self-approve DEV.
-
-**Agent phase:** use exactly one child label from the single-select `Agent phase`
-group on an issue being worked. Do not apply the group itself or a phase to an
-untouched backlog issue. Change phase only at meaningful work transitions:
+Status and phase are separate dimensions. General's single-select **Agent phase**
+group now contains all eight phases below, including Reviewing and For approval.
+This supersedes old guidance treating those two as separate shared labels.
+Exactly one phase may be assigned while work is active; clear after integration
+and leave untouched Backlog issues without a phase. Labels never grant authority.
 
 | Phase | Meaning |
 | --- | --- |
-| Investigating | Read requirements, inspect evidence, research and choose an approach. |
-| Implementing | Write or change scoped code, tests or documentation. |
-| Debugging | Investigate a substantive unexpected failure; comment with symptom, evidence, attempted fix and next diagnostic. |
-| Verifying | Run checks, CI, acceptance tests and inspect implementation evidence. |
-| Idle | Execution stopped incomplete or blocked; comment with completed work, exact blocker/missing evidence and next action. |
-| Succeeded | Assigned bounded work/artifacts and applicable checks are complete and observed passing; founder review/merge may still be pending. |
+| Investigating | Read requirements, inspect evidence and choose an approach. |
+| Implementing | Change scoped code, tests or documentation. |
+| Debugging | Investigate a substantive unexpected failure; record symptom, evidence, attempted fix and next diagnostic. |
+| Verifying | Run checks, CI and acceptance validation. This is the existing validation label. |
+| Idle | Work stopped incomplete or blocked; explain completed work, exact blocker and next action. |
+| Succeeded | Latest bounded work and applicable checks passed; preserve evidence in the execution log. Does not mean Done. |
+| Reviewing | Independent REV is actively reviewing; replaces Succeeded or any DEV phase. |
+| For approval | A genuinely required founder decision is pending; replaces every other phase. |
 
-Succeeded does not mean Done. Every stop must leave the truthful terminal phase:
-Succeeded only when the assigned work and evidence are complete, otherwise Idle.
-Do not claim Succeeded from a local pass if required PR/CI evidence is missing.
-`Blocked` is retired and must not be copied or used as an Agent phase. Ordinary
-command approval prompts, brief waits and quota waits are not automatically
-substantive debugging. After two unsuccessful recovery attempts for the same
-blocker, report precise needed input rather than retrying indefinitely. Preserve
-the phase until meaningful work resumes; clear the phase after approved merge.
+Status: Backlog → Todo → In Progress → In Review → Done. DEV starts In Progress;
+completed DEV handoff is In Review + Succeeded. When independent REV actually
+starts, replace Succeeded with Reviewing. Never self-approve DEV. At review end,
+replace Reviewing: Idle while changes await DEV, actual DEV phase when corrections
+begin (In Progress), or Succeeded for a passed bounded review handoff. Preserve
+prior successful outcomes in the execution log, not simultaneous phase labels.
 
-**Reviewing:** a separate shared label, used only while an independent REV agent
-actually reviews DEV output. Set In Review and apply Reviewing at review start;
-remove it immediately when REV finishes, hands back findings or hands off. Return
-to In Progress for corrections. Do not claim independent REV if it did not run.
-An idle PR awaiting review must not keep Reviewing.
+For approval is only for a specific founder decision (scope, exceptional change,
+or main release); record decision, recommendation and exact head/base/evidence.
+Replace any current phase with it and replace it only upon explicit resolution;
+silence, status or labels are not consent. Ordinary authorized child integration
+requires CI, independent REV and authorization checks, not per-ticket approval.
+Never combine Succeeded, Reviewing or For approval with another phase. Retired
+Reviewing/For approval legacy labels and Blocked must not be used.
 
-**For approval:** a separate shared label only when Georgi must make a specific
-decision: exceptional consequential/out-of-scope change, batch scope approval or
-develop-to-main release merge. Include the concrete decision, recommendation,
-PR/head/base SHA and relevant evidence. Remove Reviewing. Remove For approval only
-after explicit resolution; silence, status and labels are not consent. Routine
-in-scope tickets in a future authorized batch do not each need this label.
-Keep Reviewing and For approval mutually exclusive unless a specific documented
-exception exists. Succeeded + For approval is valid for completed DEV/checks
-awaiting a required founder decision. Routine REV handoff uses neither workflow
-label until independent REV actually starts. Report unavailable REV transparently.
+Done requires applicable acceptance, checks, independent REV and authorized merge.
+Child Done requires its parent merge; parent Done requires all children, final
+full regression, independent parent REV and its own upstream merge. Main release
+needs founder approval; deployment remains a separate authorization.
 
-Before each issue mutation, inspect current labels. Use `removeLabels` for the
-previous phase and `addLabels` for the new phase in the same update; preserve
-unrelated labels, assignee, priority and status unless a status transition is
-intended. Remove stale Reviewing when review ends and stale For approval only
-after its explicit decision. Read the issue back after each mutation to verify
-the phase/status/labels persisted and no unauthorized labels appeared. Do not
-infer or add classification/product labels unless explicitly instructed. Do not
-scan or relabel unrelated issues. If Linear is unavailable, report the limitation
-and do not claim a label/status update succeeded.
+Before every mutation inspect current labels. Use scoped General label IDs from
+the current group; remove the previous phase and add the next in one update,
+preserving unrelated labels and issue fields. Read back to verify persistence.
+Do not infer classification labels or relabel unrelated issues. If Linear is
+unavailable, report it and never claim synchronization succeeded. Every stop must
+be truthful: Succeeded only after required checks/PR/CI evidence, otherwise Idle
+with a precise checkpoint. After two failed recoveries for one blocker, report the
+needed input rather than retrying indefinitely. Brief command/quota waits are not
+automatically substantive debugging. Clear phase after completed integration.
 
 ## Agent execution log — every issue-linked attempt
 

@@ -86,6 +86,12 @@ Migration 0002 introduces jobs, attempts and a durable singleton execution slot
 under orchestration. Internal typed queue contracts and a PostgreSQL repository
 provide idempotent enqueue, expiry eligibility and atomic single-attempt claims.
 No model dispatch or endpoint is activated. Manifest/scope references are persisted
-without claiming approval enforcement; leases/fencing/recovery and policy gates
-remain later children. See [schema/invariants](job-queue.md). This child's PR targets
+without claiming approval enforcement. See [schema/invariants](job-queue.md). This child's PR targets
 llm-11-scheduler; develop remains the validated baseline until parent acceptance.
+
+LLM-44 adds persistent lease identity/fences, heartbeats, bounded retries,
+checkpoints and exact-attempt reconciliation in migration 0003. Expiry and
+reported outcomes retain the singleton reservation; only trusted verified stop
+and applicable checkpoint/worktree evidence permit atomic release or retry.
+No live verifier is wired, and provider/worker dispatch stays disabled. Later
+children retain authorization/quota/funding/dispatch scope. See [lease boundary](leases.md).

@@ -26,9 +26,9 @@ develop for supervised work, or the batch integration branch for autonomous work
 Each child branches from the latest validated parent head and opens its PR only
 against that parent. Existing work must be preserved while correcting a PR target.
 
-Current authorized route: `llm-43-job-queue` → `llm-11-scheduler`, created from
-validated develop `ca77abb00ae8cba4ddbec3005166ed5f641cf6fe`. Only LLM-43 is authorized;
-LLM-44–49 remain separate approvals. Child merge needs exact head/base CI,
+LLM-43 is merged into parent `llm-11-scheduler` at validated
+`9407a54ca57dd706804f068a5ef89e344c896405`. Current authorized route:
+`llm-44-leases` → `llm-11-scheduler`; LLM-45–49 remain separate approvals. Child merge needs exact head/base CI,
 independent REV and authorization checks. Record child head/base/merge provenance.
 After merge clean only the child source; keep the active parent and permanent
 main/develop. A child Done means validated parent integration, never parent Done.
@@ -40,7 +40,7 @@ parent targets its authorized batch branch; the final fully checked/reviewed bat
 PR still targets develop. Main releases keep explicit founder head/base approval.
 
 CI runs on every PR, including parent targets. The quality job rejects unexpected
-targets and enforces the current exact LLM-43-to-parent route. A new approved
+targets and enforces the exact authorized LLM-43/44-to-parent routes. A new approved
 parent/child route needs an explicit reviewed policy update. Locked installation,
 Ruff, formatting, strict mypy, migration parity and both Python test jobs remain
 mandatory. CI route checks do not substitute for independent REV or authorization.
@@ -53,6 +53,14 @@ be identical. Verify the new authorized target and exact head/base, then obtain
 fresh passing CI and independent REV before integration. Keep the existing source
 work intact. Test mismatched routes with synthetic event fixtures; do not retarget
 an active PR to an unauthorized branch for testing.
+
+Playbook revision 3 (10 December 2026) puts all eight procedure phases in General's
+single-select group: Investigating, Implementing, Debugging, Verifying, Idle,
+Succeeded, Reviewing, For approval. Use scoped IDs and replace the old phase;
+never combine Succeeded with Reviewing or For approval. Completed DEV handoff uses
+In Review + Succeeded; actual independent REV replaces it with Reviewing. Required
+founder attention replaces any phase with For approval. Clear after integration;
+preserve prior success in execution logs. Legacy shared labels are retired.
 
 Git identity is configured locally, never globally: Georgi Slavchev
 <141998846+slavch3g@users.noreply.github.com>. The GitHub connector identity and the

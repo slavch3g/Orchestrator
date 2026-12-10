@@ -193,7 +193,12 @@ def test_database_rejects_second_active_attempt_even_without_slot_lock(
     claim = queue.claim("worker-a", uuid4())
     assert claim and claim.job.job_id == first.job_id
     values = claim.attempt.model_dump()
-    values.update(attempt_id=uuid4(), job_id=other.job_id)
+    values.update(
+        attempt_id=uuid4(),
+        job_id=other.job_id,
+        lease_id=uuid4(),
+        fencing_token=claim.attempt.fencing_token + 1,
+    )
     with pytest.raises(IntegrityError):
         with queue_engine.begin() as connection:
             connection.execute(insert(attempts).values(**values))

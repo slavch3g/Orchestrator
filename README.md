@@ -87,6 +87,9 @@ Review generated migrations. Revision `0001` creates the `orchestration`, `memor
 `telemetry` and `audit` schemas, with no business tables. Its downgrade refuses
 CASCADE. Revision `0002` adds the internal persistent jobs/attempts/singleton slot
 and seeds its free row; [queue invariants and boundaries](docs/job-queue.md).
+Revision `0003` adds fenced leases, heartbeat/checkpoint/verification metadata and
+safe reconciliation. Legacy reservations are quarantined; downgrade refuses any
+attempt history. [Lease lifecycle and integration boundaries](docs/leases.md).
 The integration test exercises downgrade/re-upgrade only on the guarded
 test database; never run it against development or hosted data. Live schema,
 lease/heartbeat/authorization/dispatch gates belong to later tickets.

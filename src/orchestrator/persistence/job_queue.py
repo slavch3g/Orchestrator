@@ -14,6 +14,7 @@ from orchestrator.domain.jobs import (
     JobSpec,
 )
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
+from orchestrator.persistence.transactions import queue_transaction
 
 
 class PostgresJobQueue:
@@ -65,83 +66,98 @@ class PostgresJobQueue:
     def claim(self, worker_id: str, attempt_id: UUID) -> JobClaim | None:
         if not worker_id or len(worker_id) > 100:
             raise ValueError("worker_id must contain 1..100 characters")
-        with self._engine.connect().execution_options(
-            isolation_level="READ COMMITTED"
-        ) as connection:
-            with connection.begin():
-                slot = (
-                    connection.execute(
-                        select(execution_slot)
-                        .where(execution_slot.c.slot_id == 1)
-                        .with_for_update()
-                    )
+        with queue_transaction(self._engine) as connection:
+            slot = (
+                connection.execute(
+                    select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update()
+                )
+                .mappings()
+                .one()
+            )  # Missing singleton is an error, never implicit availability.
+            previous = self._get_attempt(connection, attempt_id)
+            if previous is not None:
+                if previous.worker_id != worker_id:
+                    raise IdempotencyConflict("attempt_id_conflict")
+                previous_job = (
+                    connection.execute(select(jobs).where(jobs.c.job_id == previous.job_id))
                     .mappings()
                     .one()
-                )  # Missing singleton is an error, never implicit availability.
-                previous = self._get_attempt(connection, attempt_id)
-                if previous is not None:
-                    if previous.worker_id != worker_id:
-                        raise IdempotencyConflict("attempt_id_conflict")
-                    previous_job = (
-                        connection.execute(select(jobs).where(jobs.c.job_id == previous.job_id))
-                        .mappings()
-                        .one()
-                    )
-                    return JobClaim(job=JobRecord.model_validate(previous_job), attempt=previous)
-                if slot["active_attempt_id"] is not None:
-                    return None  # No automatic release on elapsed time or restart.
-                now = connection.execute(select(func.clock_timestamp())).scalar_one()
+                )
+                return JobClaim(job=JobRecord.model_validate(previous_job), attempt=previous)
+            if slot["active_attempt_id"] is not None:
+                return None  # No automatic release on elapsed time or restart.
+            now = connection.execute(select(func.clock_timestamp())).scalar_one()
+            connection.execute(
+                update(jobs)
+                .where(jobs.c.state == "queued", jobs.c.expires_at <= now)
+                .values(state="expired")
+            )
+            row = (
                 connection.execute(
-                    update(jobs)
-                    .where(jobs.c.state == "queued", jobs.c.expires_at <= now)
-                    .values(state="expired")
-                )
-                row = (
-                    connection.execute(
-                        select(jobs)
-                        .where(
-                            jobs.c.state == "queued",
-                            jobs.c.available_at <= now,
-                            jobs.c.expires_at > now,
-                        )
-                        .order_by(jobs.c.available_at, jobs.c.created_at, jobs.c.job_id)
-                        .with_for_update(skip_locked=True)
-                        .limit(1)
+                    select(jobs)
+                    .where(
+                        jobs.c.state == "queued",
+                        jobs.c.available_at <= now,
+                        jobs.c.expires_at > now,
                     )
-                    .mappings()
-                    .one_or_none()
+                    .order_by(jobs.c.available_at, jobs.c.created_at, jobs.c.job_id)
+                    .with_for_update(skip_locked=True)
+                    .limit(1)
                 )
-                if row is None:
-                    return None
-                job = JobRecord.model_validate(row)
-                # The expiry sweep or a concurrent writer may have delayed us.
-                # Re-read DB time after acquiring the job lock, before reserving.
-                now = connection.execute(select(func.clock_timestamp())).scalar_one()
-                if job.expires_at <= now:
-                    connection.execute(
-                        update(jobs).where(jobs.c.job_id == job.job_id).values(state="expired")
+                .mappings()
+                .one_or_none()
+            )
+            if row is None:
+                return None
+            job = JobRecord.model_validate(row)
+            # The expiry sweep or a concurrent writer may have delayed us.
+            # Re-read DB time after acquiring the job lock, before reserving.
+            now = connection.execute(select(func.clock_timestamp())).scalar_one()
+            if job.expires_at <= now:
+                connection.execute(
+                    update(jobs).where(jobs.c.job_id == job.job_id).values(state="expired")
+                )
+                return None
+            number = (
+                connection.scalar(
+                    select(func.max(attempts.c.attempt_number)).where(
+                        attempts.c.job_id == job.job_id
                     )
-                    return None
-                attempt = AttemptRecord(
-                    attempt_id=attempt_id,
-                    job_id=job.job_id,
-                    attempt_number=1,
-                    worker_id=worker_id,
-                    state="leased",
-                    role=job.role,
-                    provider=job.provider,
-                    model=job.model,
-                    reasoning=job.reasoning,
-                    claimed_at=now,
-                    deadline=min(job.expires_at, now + timedelta(seconds=job.time_budget_seconds)),
                 )
-                connection.execute(insert(attempts).values(**attempt.model_dump()))
+                or 0
+            )
+            if number >= job.max_attempts:
                 connection.execute(
-                    update(jobs).where(jobs.c.job_id == job.job_id).values(state="leased")
+                    update(jobs).where(jobs.c.job_id == job.job_id).values(state="failed")
                 )
-                connection.execute(
-                    update(execution_slot)
-                    .where(execution_slot.c.slot_id == 1)
-                    .values(active_attempt_id=attempt_id)
-                )
-                return JobClaim(job=job.model_copy(update={"state": "leased"}), attempt=attempt)
+                return None
+            fence = slot["fencing_token"] + 1
+            deadline = min(job.expires_at, now + timedelta(seconds=job.time_budget_seconds))
+            attempt = AttemptRecord(
+                attempt_id=attempt_id,
+                job_id=job.job_id,
+                attempt_number=number + 1,
+                worker_id=worker_id,
+                state="leased",
+                role=job.role,
+                provider=job.provider,
+                model=job.model,
+                reasoning=job.reasoning,
+                claimed_at=now,
+                deadline=deadline,
+                lease_id=uuid4(),
+                fencing_token=fence,
+                state_version=1,
+                heartbeat_at=now,
+                lease_expires_at=min(deadline, now + timedelta(seconds=30)),
+            )
+            connection.execute(insert(attempts).values(**attempt.model_dump(mode="python")))
+            connection.execute(
+                update(jobs).where(jobs.c.job_id == job.job_id).values(state="leased")
+            )
+            connection.execute(
+                update(execution_slot)
+                .where(execution_slot.c.slot_id == 1)
+                .values(active_attempt_id=attempt_id, fencing_token=fence)
+            )
+            return JobClaim(job=job.model_copy(update={"state": "leased"}), attempt=attempt)
