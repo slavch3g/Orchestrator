@@ -123,6 +123,12 @@ for decomposed children; it does not grant authorization for additional issues.
 - CI must run on approved parent targets and reject mismatched head/base routes.
   Record upstream/base/head SHAs, child PRs/merges and eventual parent PR provenance.
   Target checks route work; they do not prove scope/merge authorization.
+- A PR base change invalidates all prior review and CI evidence, even when the
+  head/base commit SHAs stay identical. Verify the newly authorized target and
+  exact head/base, require fresh passing CI and independent REV before integration.
+  CI must subscribe to opened, synchronize, reopened and edited PR activities so
+  base edits rerun the route guard and full checks. Test unauthorized routes with
+  fixtures; never retarget an active PR to an unauthorized branch as a test.
 
 ## Mandatory post-merge branch cleanup
 

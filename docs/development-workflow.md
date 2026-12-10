@@ -45,6 +45,15 @@ parent/child route needs an explicit reviewed policy update. Locked installation
 Ruff, formatting, strict mypy, migration parity and both Python test jobs remain
 mandatory. CI route checks do not substitute for independent REV or authorization.
 
+CI explicitly handles PR activities opened, synchronize, reopened and edited.
+The edited trigger reruns the route guard and every existing quality/test job
+after a base edit; PR title/body edits also trigger the same checks. A PR base
+change invalidates prior review and CI evidence even if head/base SHAs happen to
+be identical. Verify the new authorized target and exact head/base, then obtain
+fresh passing CI and independent REV before integration. Keep the existing source
+work intact. Test mismatched routes with synthetic event fixtures; do not retarget
+an active PR to an unauthorized branch for testing.
+
 Git identity is configured locally, never globally: Georgi Slavchev
 <141998846+slavch3g@users.noreply.github.com>. The GitHub connector identity and the
 Mac's osxkeychain-backed Git identity were independently verified as slavch3g.
