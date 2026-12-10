@@ -92,7 +92,8 @@ safe reconciliation. Legacy reservations are quarantined; downgrade refuses any
 attempt history. [Lease lifecycle and integration boundaries](docs/leases.md).
 Revision `0004` adds versioned batch manifests, revocation and exact-attempt
 exceptional approvals; [authorization gates and trusted boundaries](docs/authorization.md).
-The integration test exercises downgrade/re-upgrade only on the guarded
+Revision `0005` closes DELETE/TRUNCATE/reinsertion and ledger mutation paths while
+preserving approval/attempt history. The integration test exercises downgrade/re-upgrade only on the guarded
 test database; never run it against development or hosted data. Provider/worker
 dispatch integration remains disabled and belongs to later tickets.
 

@@ -6,8 +6,8 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, Engine, event, select, update
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy import Connection, Engine, delete, event, select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 from orchestrator.domain.authorization import (
     ApprovedManifest,
@@ -16,7 +16,12 @@ from orchestrator.domain.authorization import (
 )
 from orchestrator.domain.jobs import JobClaim
 from orchestrator.persistence.authorization import PostgresAuthorizationStore
-from orchestrator.persistence.authorization_tables import batches, exceptional_approvals, manifests
+from orchestrator.persistence.authorization_tables import (
+    authorized_attempts,
+    batches,
+    exceptional_approvals,
+    manifests,
+)
 from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
 from tests.integration.test_job_queue import spec
@@ -358,6 +363,16 @@ def test_reenqueue_cannot_reset_task_retry_allowance(queue_engine: Engine) -> No
             claim = other
         assert claim.attempt.attempt_number == 1
         if number == 2:
+            # A writer cannot replenish the spent allowance by moving, deleting
+            # or truncating its durable rows, even after attempts terminate.
+            for statement in (
+                delete(authorized_attempts),
+                update(authorized_attempts).values(role="SUP"),
+                text("TRUNCATE TABLE orchestration.authorized_attempts"),
+            ):
+                with pytest.raises(DBAPIError, match="append-only"):
+                    with queue_engine.begin() as c:
+                        c.execute(statement)
             before = snapshot(queue_engine)
             with pytest.raises(AuthorizationDenied, match="task_attempt_allowance_exhausted"):
                 s.check_attempt(claim.attempt.identity)
@@ -390,3 +405,102 @@ def test_deadline_crossed_during_authorization_rolls_back_allowance(queue_engine
     with queue_engine.connect() as c:
         assert c.execute(select(authorized_attempts)).all() == []
     assert s.check_attempt(claim.attempt.identity)
+
+
+@pytest.mark.parametrize("kind", ["manifest", "exceptional"])
+def test_revoked_approval_cannot_be_deleted_and_reinserted(queue_engine: Engine, kind: str) -> None:
+    s, m, claim = setup(queue_engine, reasoning="max")
+    e = exception(m, claim.job, claim.attempt, datetime.now(UTC))
+    s.approve_exception(e)
+    assert s.check_attempt(claim.attempt.identity)
+    table = manifests if kind == "manifest" else exceptional_approvals
+    approval_id = m.approval_id if kind == "manifest" else e.approval_id
+    s.revoke(approval_id)
+    with queue_engine.connect() as c:
+        original = dict(c.execute(select(table)).mappings().one())
+    restored = {**original, "revoked_at": None}
+    from sqlalchemy.dialects.postgresql import insert
+
+    with pytest.raises(DBAPIError, match="append-only"):
+        with queue_engine.begin() as c:
+            c.execute(delete(table).where(table.c.approval_id == approval_id))
+            c.execute(insert(table).values(**restored))
+    with pytest.raises(IntegrityError):
+        with queue_engine.begin() as c:
+            c.execute(insert(table).values(**restored))
+    before = snapshot(queue_engine)
+    with pytest.raises(AuthorizationDenied, match="revoked"):
+        s.check_attempt(claim.attempt.identity)
+    assert snapshot(queue_engine) == before
+    assert PostgresJobQueue(queue_engine).claim("competitor", uuid4()) is None
+    with queue_engine.connect() as c:
+        assert dict(c.execute(select(table)).mappings().one()) == original
+
+
+def test_superseded_revision_and_pointer_cannot_be_deleted_or_reset(queue_engine: Engine) -> None:
+    from sqlalchemy.dialects.postgresql import insert
+
+    s, m, claim = setup(queue_engine)
+    newer = manifest(datetime.now(UTC), batch_id=m.batch_id, revision=2)
+    s.approve_manifest(newer)
+    with queue_engine.connect() as c:
+        pointer = dict(c.execute(select(batches)).mappings().one())
+        history = [dict(row) for row in c.execute(select(manifests)).mappings()]
+    for table in (manifests, batches):
+        with pytest.raises(DBAPIError, match="append-only"):
+            with queue_engine.begin() as c:
+                c.execute(delete(table))
+                if table is batches:
+                    c.execute(insert(batches).values(batch_id=m.batch_id, current_revision=0))
+    with pytest.raises(AuthorizationDenied, match="advance"):
+        s.approve_manifest(m)
+    before = snapshot(queue_engine)
+    with pytest.raises(AuthorizationDenied, match="superseded"):
+        s.check_attempt(claim.attempt.identity)
+    assert snapshot(queue_engine) == before
+    with queue_engine.connect() as c:
+        assert dict(c.execute(select(batches)).mappings().one()) == pointer
+        assert [dict(row) for row in c.execute(select(manifests)).mappings()] == history
+
+
+@pytest.mark.parametrize(
+    "table",
+    ["authorization_batches", "approved_manifests", "exceptional_approvals", "authorized_attempts"],
+)
+def test_history_truncate_cascade_rejected_without_state_loss(
+    queue_engine: Engine, table: str
+) -> None:
+    s, m, claim = setup(queue_engine, reasoning="max")
+    e = exception(m, claim.job, claim.attempt, datetime.now(UTC))
+    s.approve_exception(e)
+    assert s.check_attempt(claim.attempt.identity)
+    before = snapshot(queue_engine)
+    with pytest.raises(DBAPIError, match="append-only"):
+        with queue_engine.begin() as c:
+            c.execute(text(f"TRUNCATE TABLE orchestration.{table} CASCADE"))
+    assert snapshot(queue_engine) == before
+    assert s.check_attempt(claim.attempt.identity)
+    s.revoke(e.approval_id)
+    with pytest.raises(AuthorizationDenied, match="revoked"):
+        s.check_attempt(claim.attempt.identity)
+
+
+def test_history_guards_upgrade_existing_populated_0004(queue_engine: Engine) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    config = Config("alembic.ini")
+    # Empty disposable schema may downgrade. Populate using the old API, then
+    # upgrade without erasing any existing permission, revocation or allowance.
+    command.downgrade(config, "0004")
+    s, m, claim = setup(queue_engine)
+    assert s.check_attempt(claim.attempt.identity)
+    s.revoke(m.approval_id)
+    command.upgrade(config, "head")
+    with pytest.raises(DBAPIError, match="append-only"):
+        with queue_engine.begin() as c:
+            c.execute(delete(authorized_attempts))
+    with pytest.raises(AuthorizationDenied, match="revoked"):
+        s.check_attempt(claim.attempt.identity)
+    with pytest.raises(DBAPIError, match="empty approval history"):
+        command.downgrade(config, "0004")

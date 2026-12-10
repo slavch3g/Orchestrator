@@ -27,6 +27,11 @@ founder-approved snapshot. Generic parent/batch goals never imply inclusion.
 Previous jobs cannot silently adopt a new revision. Approval payloads are frozen
 and revalidated at runtime, even after Pydantic model_construct/model_copy. SQL
 triggers reject content changes, revision rollback/skips and undoing revocation.
+Migration 0005 also blocks DELETE and TRUNCATE (including CASCADE) of batch
+pointers, manifests, exceptional grants and the authorized-attempt ledger, and
+blocks every ledger UPDATE. Delete/reinsert cannot restore revoked grants or
+reset revision/attempt history. Only permitted monotonic revocation and revision
+advancement remain mutable. Downgrade refuses populated history.
 revoke(approval_id) is monotonic/idempotent; restoration requires a fresh approval.
 Migration downgrade refuses populated approval history. A durable authorized-attempt
 ledger consumes each attempt allowance once across all jobs for the named task/role
@@ -82,3 +87,12 @@ invalid runtime data, concurrent revisions, immutable history, separate-process
 restart, connection loss/ambiguous commit and retained reservations. Full tests
 also run migration parity/round-trip and all existing queue/lease/runner cases.
 The PR targets llm-11-scheduler; CI keeps every existing check and permission.
+
+
+Disposable PostgreSQL test cleanup uses owner-only ALTER TABLE to disable only the
+history DELETE triggers inside the cleanup transaction, checks both the URL and
+actual orchestrator_test database identity, then restores the triggers before
+commit. Failed cleanup rolls back transactional DDL. This test-only administrative
+path is absent from runtime code and exposes no GUC/approval bypass. Runtime DML
+cannot remove history; trusted schema owners/admins can still alter/drop triggers
+and must never be treated as untrusted runtime SQL writers.
