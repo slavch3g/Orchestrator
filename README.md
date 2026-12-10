@@ -90,9 +90,12 @@ and seeds its free row; [queue invariants and boundaries](docs/job-queue.md).
 Revision `0003` adds fenced leases, heartbeat/checkpoint/verification metadata and
 safe reconciliation. Legacy reservations are quarantined; downgrade refuses any
 attempt history. [Lease lifecycle and integration boundaries](docs/leases.md).
-The integration test exercises downgrade/re-upgrade only on the guarded
-test database; never run it against development or hosted data. Live schema,
-lease/heartbeat/authorization/dispatch gates belong to later tickets.
+Revision `0004` adds versioned batch manifests, revocation and exact-attempt
+exceptional approvals; [authorization gates and trusted boundaries](docs/authorization.md).
+Revision `0005` closes DELETE/TRUNCATE/reinsertion and ledger mutation paths while
+preserving approval/attempt history. The integration test exercises downgrade/re-upgrade only on the guarded
+test database; never run it against development or hosted data. Provider/worker
+dispatch integration remains disabled and belongs to later tickets.
 
 ## Structure and checks
 
@@ -132,8 +135,8 @@ develop-to-main release PR needs explicit founder approval of exact head/base.
 Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
-Engineering Playbook revision 2 requires decomposed children to branch from and
-PR to their parent integration branch. LLM-43 targets `llm-11-scheduler`; LLM-11's
+Engineering Playbook revision 3 retains the requirement for decomposed children to branch from and
+PR to their parent integration branch. LLM-45 targets `llm-11-scheduler`; LLM-11's
 final PR targets develop only after all children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an

@@ -7,14 +7,14 @@ case "$PR_BASE" in
   *) echo 'Unexpected PR target'; exit 1 ;;
 esac
 case "$PR_HEAD" in
-  llm-43-job-queue|llm-44-leases)
+  llm-43-job-queue|llm-44-leases|llm-45-authorization)
     if [ "$PR_BASE" != llm-11-scheduler ]; then
       echo 'Child must target its parent'; exit 1
     fi ;;
 esac
 if [ "$PR_BASE" = llm-11-scheduler ]; then
   case "$PR_HEAD" in
-    llm-43-job-queue|llm-44-leases) ;;
+    llm-43-job-queue|llm-44-leases|llm-45-authorization) ;;
     *) echo 'Child route requires explicit authorization'; exit 1 ;;
   esac
 fi

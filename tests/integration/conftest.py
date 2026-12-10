@@ -5,9 +5,15 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from pydantic import SecretStr
-from sqlalchemy import Engine, delete, update
+from sqlalchemy import Engine, delete, text, update
 from sqlalchemy.dialects.postgresql import insert
 
+from orchestrator.persistence.authorization_tables import (
+    authorized_attempts,
+    batches,
+    exceptional_approvals,
+    manifests,
+)
 from orchestrator.persistence.database import create_database_engine
 from orchestrator.persistence.queue_tables import attempts, checkpoints, execution_slot, jobs
 from orchestrator.settings import DatabaseSettings
@@ -23,11 +29,31 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
 
     def clear() -> None:
         with engine.begin() as connection:
+            # Trusted disposable-test owner only. DDL bypass is deliberately
+            # absent from runtime code/GUCs; actual DB identity is checked again.
+            assert connection.scalar(text("SELECT current_database()")) == "orchestrator_test"
+            history = (authorized_attempts, exceptional_approvals, manifests, batches)
+            for table in history:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE orchestration.{table.name} DISABLE TRIGGER no_history_delete"
+                    )
+                )
+            # PostgreSQL DDL is transactional: any failure rolls back the trigger
+            # changes too, so no disabled protection can leak from failed cleanup.
             connection.execute(update(execution_slot).values(active_attempt_id=None))
+            connection.execute(delete(authorized_attempts))
             connection.execute(delete(checkpoints))
             connection.execute(delete(attempts))
             connection.execute(delete(jobs))
+            connection.execute(delete(exceptional_approvals))
+            connection.execute(delete(manifests))
+            connection.execute(delete(batches))
             connection.execute(insert(execution_slot).values(slot_id=1).on_conflict_do_nothing())
+            for table in history:
+                connection.execute(
+                    text(f"ALTER TABLE orchestration.{table.name} ENABLE TRIGGER no_history_delete")
+                )
 
     try:
         clear()
