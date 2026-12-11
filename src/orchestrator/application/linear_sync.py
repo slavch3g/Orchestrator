@@ -1,17 +1,16 @@
 """Deterministic phase/history projection; remote content never grants authority."""
 
 import base64
-import binascii
+import hashlib
 import html
 from decimal import Decimal
-
-from pydantic import ValidationError
 
 from orchestrator.domain.linear_sync import (
     AgentPhase,
     AttemptRecord,
     EstimateRevision,
     IssueProjection,
+    SyncCheckpoint,
 )
 
 BEGIN = "<!-- orchestrator-linear-sync:v1:start -->"
@@ -37,6 +36,7 @@ def validate_attempt_update(old: AttemptRecord, new: AttemptRecord) -> None:
         "ended_at",
         "candidate_sha",
         "base_sha",
+        "merge_sha",
         "outcome",
     ):
         value = getattr(old, field)
@@ -127,6 +127,18 @@ def desired_state(value: IssueProjection) -> tuple[str, AgentPhase | None]:
         proof = value.integration
         if proof is None or not proof.merged():
             raise SyncConflict("verified authorized reviewed integration required")
+        for attempt_id, role in ((proof.dev_attempt_id, "DEV"), (proof.rev_attempt_id, "REV")):
+            record = next((a for a in value.attempts if a.attempt_id == attempt_id), None)
+            if (
+                record is None
+                or record.role != role
+                or record.operation != "attempt"
+                or record.outcome != "passed"
+                or record.candidate_sha != proof.head_sha
+                or record.base_sha != proof.base_sha
+                or (record.merge_sha is not None and record.merge_sha != proof.merge_sha)
+            ):
+                raise SyncConflict("matching successful integrated DEV/REV records required")
         if value.cleanup_activity == "approval":
             if not value.pending_decision or value.pending_decision_id is None:
                 raise SyncConflict("specific cleanup decision required")
@@ -137,8 +149,18 @@ def desired_state(value: IssueProjection) -> tuple[str, AgentPhase | None]:
             cleanup = next(
                 (a for a in value.attempts if a.attempt_id == proof.cleanup_attempt_id), None
             )
-            if cleanup is None or cleanup.operation != "cleanup" or cleanup.outcome != "passed":
-                raise SyncConflict("distinct successful cleanup record required")
+            if (
+                cleanup is None
+                or cleanup.operation != "cleanup"
+                or cleanup.outcome != "passed"
+                or cleanup.role not in {"DEV", "REV"}
+                or cleanup.candidate_sha != proof.head_sha
+                or cleanup.base_sha != proof.base_sha
+                or cleanup.merge_sha != proof.merge_sha
+            ):
+                raise SyncConflict(
+                    "distinct successful cleanup record must match integrated head/base/merge"
+                )
             return "Done", None
         phase = AgentPhase.CLEANUP if value.cleanup_activity == "active" else AgentPhase.IDLE
         return "In Progress", phase
@@ -349,29 +371,38 @@ def render_block(value: IssueProjection) -> str:
     return "\n".join(lines)
 
 
-def reconcile_description(description: str, value: IssueProjection) -> str:
+def reconcile_description(
+    description: str, value: IssueProjection, *, checkpoint: SyncCheckpoint | None
+) -> str:
     block = render_block(value)
-    if BEGIN not in description and END not in description:
+    if checkpoint is not None:
+        validate_history(checkpoint.projection, value)
+    absent = not any(marker in description for marker in (BEGIN, END, STATE))
+    if checkpoint is None:
+        if not absent:
+            raise SyncConflict("unregistered managed history requires trusted reconciliation")
+        result = description + ("\n\n" if description else "") + block
+    elif absent and not checkpoint.confirmed and checkpoint.previous_projection is None:
+        if (
+            hashlib.sha256(description.encode()).hexdigest()
+            != checkpoint.initial_description_sha256
+        ):
+            raise SyncConflict("pending initialization content changed")
         result = description + ("\n\n" if description else "") + block
     else:
-        if description.count(BEGIN) != 1 or description.count(END) != 1:
-            raise SyncConflict("ambiguous managed section")
+        if (
+            description.count(BEGIN) != 1
+            or description.count(END) != 1
+            or description.count(STATE) != 1
+        ):
+            raise SyncConflict("missing or corrupted persisted managed history")
         start, end = description.index(BEGIN), description.index(END) + len(END)
         previous_block = description[start:end]
-        try:
-            if start >= end or previous_block.count(STATE) != 1:
-                raise ValueError("bad section")
-            encoded = previous_block.split(STATE, 1)[1].split(" -->", 1)[0]
-            old = canonical_projection(
-                IssueProjection.model_validate_json(
-                    base64.b64decode(encoded, altchars=b"-_", validate=True)
-                )
-            )
-        except (ValueError, ValidationError, binascii.Error):
-            raise SyncConflict("invalid managed history; preserve for reconciliation") from None
-        if previous_block != render_block(old):
-            raise SyncConflict("managed section externally edited")
-        validate_history(old, value)
+        allowed = {render_block(checkpoint.projection)}
+        if not checkpoint.confirmed and checkpoint.previous_projection is not None:
+            allowed.add(render_block(checkpoint.previous_projection))
+        if previous_block not in allowed:
+            raise SyncConflict("managed section differs from trusted persisted history")
         result = description[:start] + block + description[end:]
     if len(result) > 100_000:
         raise SyncConflict("description exceeds bounded synchronization limit")

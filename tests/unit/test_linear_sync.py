@@ -36,9 +36,11 @@ from orchestrator.domain.linear_sync import (
     LinearSyncView,
     PhaseCatalog,
     PhaseLabel,
+    SyncCheckpoint,
     SyncGrant,
 )
 from orchestrator.integrations.linear_sync import LinearSyncAdapter
+from orchestrator.persistence.sync_checkpoints import prepare_checkpoint
 
 NOW = datetime(2026, 12, 11, 11, tzinfo=UTC)
 IDENTITY = IssueIdentity(id=UUID(int=55), identifier="LLM-55")
@@ -89,6 +91,8 @@ def proof(**changes: object) -> IntegrationEvidence:
         "ci_passed": True,
         "independent_rev_passed": True,
         "merge_authorized": True,
+        "dev_attempt_id": "dev-1",
+        "rev_attempt_id": "rev-1",
     }
     value.update(changes)
     return IntegrationEvidence.model_validate(value)
@@ -131,9 +135,40 @@ class Source:
         )
 
 
+class MemoryCheckpoints:
+    def __init__(self) -> None:
+        self.state: SyncCheckpoint | None = None
+
+    def read(self, identity: IssueIdentity) -> SyncCheckpoint | None:
+        return self.state
+
+    def prepare(
+        self,
+        identity: IssueIdentity,
+        projection: IssueProjection,
+        initial_digest: str,
+        expected: SyncCheckpoint | None,
+    ) -> SyncCheckpoint:
+        if expected != self.state:
+            raise SyncConflict("concurrent checkpoint change")
+        self.state = prepare_checkpoint(identity, projection, initial_digest, self.state)
+        return self.state
+
+    def confirm(self, expected: SyncCheckpoint) -> SyncCheckpoint:
+        if expected != self.state:
+            raise SyncConflict("concurrent checkpoint confirmation")
+        if not expected.confirmed:
+            self.state = expected.model_copy(
+                update={"generation": expected.generation + 1, "confirmed": True}
+            )
+        assert self.state is not None
+        return self.state
+
+
 class Client:
     def __init__(self) -> None:
         self.source: Source | None = None
+        self.checkpoints = MemoryCheckpoints()
         self.revoke_at_write = False
         self.catalog = PhaseCatalog(
             team_id=GENERAL_TEAM,
@@ -179,6 +214,9 @@ class Client:
         if current is None or current.grant != grant:
             return False
         projection = canonical_projection(current.projection)
+        checkpoint = self.checkpoints.read(IDENTITY)
+        if checkpoint is None or checkpoint.generation != patch.checkpoint_generation:
+            return False
         if (
             projection.revision != patch.projection_revision
             or hashlib.sha256(projection.model_dump_json().encode()).hexdigest()
@@ -214,7 +252,7 @@ class Client:
 def context() -> tuple[Source, Client, LinearSyncAdapter]:
     source, client = Source(), Client()
     client.source = source
-    return source, client, LinearSyncAdapter(source, client, lambda: NOW)
+    return source, client, LinearSyncAdapter(source, client, lambda: NOW, client.checkpoints)
 
 
 def test_repeated_reconciliation_preserves_unrelated_content_labels_and_digest_boundary(
@@ -311,7 +349,7 @@ def test_full_review_correction_approval_merge_cleanup_lifecycle(
         pending_decision_id=UUID(int=300),
     )
     assert adapter.reconcile(IDENTITY, MANIFEST).phase == AgentPhase.APPROVAL
-    merged = proof(merge_sha="e" * 40)
+    merged = proof(merge_sha="e" * 40, rev_attempt_id="rev-2")
     source.advance(
         stage="merged",
         pending_decision=None,
@@ -336,6 +374,7 @@ def test_full_review_correction_approval_merge_cleanup_lifecycle(
     cleanup = record(
         "cleanup-1",
         operation="cleanup",
+        merge_sha="e" * 40,
         outcome="passed",
         elapsed_seconds="30",
         duration_complete=True,
@@ -376,6 +415,7 @@ def test_premature_done_is_corrected_until_both_cleanup_outcomes_logged(
     source.advance(
         stage="merged",
         integration=proof(merge_sha="e" * 40, remote_cleanup_verified=True),
+        attempts=(record(outcome="passed"), record("rev-1", role="REV", outcome="passed")),
         cleanup_activity=activity,
     )
     result = adapter.reconcile(IDENTITY, MANIFEST)
@@ -402,6 +442,7 @@ def test_cleanup_record_and_specific_decisions_required() -> None:
             IssueProjection(
                 revision=1,
                 stage="merged",
+                attempts=(record(outcome="passed"), record("rev-1", role="REV", outcome="passed")),
                 integration=proof(
                     merge_sha="e" * 40,
                     remote_cleanup_verified=True,
@@ -550,11 +591,13 @@ def test_measurement_contract_does_not_invent_complete_time(changes: dict[str, o
 def test_concurrent_external_edit_is_preserved_and_retry_requires_reread(
     context: tuple[Source, Client, LinearSyncAdapter],
 ) -> None:
-    _, client, adapter = context
+    source, client, adapter = context
+    adapter.reconcile(IDENTITY, MANIFEST)
+    source.advance(stage="paused")
     client.conflict = True
     with pytest.raises(SyncConflict, match="concurrent"):
         adapter.reconcile(IDENTITY, MANIFEST)
-    assert "External edit" in client.view.description and not client.writes
+    assert "External edit" in client.view.description and len(client.writes) == 1
     client.conflict = False
     assert adapter.reconcile(IDENTITY, MANIFEST).changed
     assert "External edit" in client.view.description
@@ -711,6 +754,7 @@ def test_markdown_and_marker_injection_is_escaped_without_losing_source() -> Non
     text = reconcile_description(
         "Keep this content exactly",
         canonical_projection(IssueProjection(revision=1, stage="paused", attempts=(item,))),
+        checkpoint=None,
     )
     assert text.count(BEGIN) == 1 and "model&#124;name<br>line" in text
     assert "scope &#124; evidence" in text and text.startswith("Keep this content exactly\n\n")

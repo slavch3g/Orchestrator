@@ -61,6 +61,7 @@ class AttemptRecord(IntakeContract):
     reasoning: str | None = Field(default=None, max_length=100)
     candidate_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     base_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    merge_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     started_at: AwareDatetime | None = None
     ended_at: AwareDatetime | None = None
     elapsed_seconds: Seconds | None = None
@@ -109,6 +110,8 @@ class IntegrationEvidence(IntakeContract):
     local_cleanup_verified: bool = False
     cleanup_logged: bool = False
     cleanup_attempt_id: str | None = Field(default=None, max_length=120)
+    dev_attempt_id: str | None = Field(default=None, max_length=120)
+    rev_attempt_id: str | None = Field(default=None, max_length=120)
 
     def merged(self) -> bool:
         return bool(self.merge_sha) and all(
@@ -169,6 +172,17 @@ class SyncGrant(IntakeContract):
     approved_content_sha256: Digest
 
 
+class SyncCheckpoint(IntakeContract):
+    """Trusted persisted intent/high-water state, independent of remote markers."""
+
+    identity: IssueIdentity
+    generation: int = Field(gt=0)
+    projection: IssueProjection
+    previous_projection: IssueProjection | None
+    initial_description_sha256: Digest
+    confirmed: bool
+
+
 class AuthorizedIssueProjection(IntakeContract):
     grant: SyncGrant
     projection: IssueProjection
@@ -187,6 +201,7 @@ class LinearSyncView(IntakeContract):
 
 
 class LinearSyncPatch(IntakeContract):
+    checkpoint_generation: int = Field(gt=0)
     projection_revision: int = Field(gt=0)
     projection_sha256: Digest
     status: str

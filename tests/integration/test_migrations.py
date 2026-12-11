@@ -33,7 +33,16 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             inspector = inspect(connection)
             assert set(inspector.get_table_names(schema="public")) <= {"alembic_version"}
             for schema in schemas & set(inspector.get_schema_names()):
-                assert inspector.get_table_names(schema=schema) == []
+                allowed = {"linear_sync_checkpoints"} if schema == "audit" else set()
+                assert set(inspector.get_table_names(schema=schema)) <= allowed
+            if (
+                "audit" in inspector.get_schema_names()
+                and "linear_sync_checkpoints" in inspector.get_table_names(schema="audit")
+            ):
+                assert (
+                    connection.scalar(text("SELECT count(*) FROM audit.linear_sync_checkpoints"))
+                    == 0
+                )
         # Alembic env reads the explicit URL, not a development URL from .env.
         monkeypatch.setenv("ORCHESTRATOR_DATABASE_URL", url)
         command.upgrade(config, "head")
@@ -41,7 +50,13 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
         command.check(config)
         with engine.connect() as connection:
             assert schemas <= set(inspect(connection).get_schema_names())
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0001"
+            assert (
+                connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == "0055_sync_checkpoints"
+            )
+            assert inspect(connection).get_table_names(schema="audit") == [
+                "linear_sync_checkpoints"
+            ]
         command.downgrade(config, "base")
         with engine.connect() as connection:
             assert not schemas & set(inspect(connection).get_schema_names())

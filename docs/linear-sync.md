@@ -3,7 +3,8 @@
 `LinearSyncAdapter.reconcile(identity, manifest_reference)` projects current
 trusted-control records into a single scoped Linear issue. It does not dispatch,
 approve, merge, delete branches, create issues, or run a worker. It imports no
-unmerged scheduler/authorization implementation and introduces no database tables.
+unmerged scheduler/authorization implementation. A dedicated PostgreSQL audit
+table persists trusted synchronization intents and confirmations.
 Only Orchestrator project `3d39f6ee-a82d-45c8-bbab-541b3bbc93b6`, repository
 `slavch3g/Orchestrator`, and General team are supported.
 
@@ -26,8 +27,8 @@ incomplete catalogs fail closed, without name-based fallback or creating labels.
 
 The injected `apply_if_unchanged` implementation MUST be a trusted authenticated
 serialized/conditional control boundary. At mutation it revalidates the grant,
-exact issue/version/title/content/status/labels, and current projection revision
-and canonical digest. It must reject concurrent changes. Its operation ID is
+exact issue/version/title/content/status/labels, persisted checkpoint generation,
+and current projection revision/digest. It must reject concurrent changes. Its operation ID is
 deterministic over expected state, current grant, projection and desired patch.
 This is not a claim that native Linear offers atomic compare-and-swap. A plain
 read followed by an unconditional GraphQL write does not satisfy this interface.
@@ -63,7 +64,12 @@ regression/review where applicable); this adapter does not perform those gates.
 
 Done requires acceptance, exact-head CI, independent REV, authorized verified
 merge, both verified cleanup outcomes, and a distinct successful cleanup record
-named by the proof. A successful child does not complete its parent. Premature
+named by the proof. Named successful DEV and independent REV attempts must match
+the exact integrated candidate/base; any recorded merge SHA must agree as well.
+Cleanup must match that head/base AND exact merge SHA, with a DEV/REV cleanup
+role. Missing, unsuccessful, unrelated or stale records cannot be replaced by
+proof flags. These role checks precede every merged stage, including cleanup.
+A successful child does not complete its parent. Premature
 Done is corrected to In Progress while cleanup remains. Unknown cleanup timing
 may remain unknown; cleanup success is still an explicit recorded outcome.
 For approval requires a named decision ID and explanation. Leaving a recorded
@@ -108,7 +114,7 @@ is preserved byte-for-byte, including legacy/manual execution tables and other
 agents' content. Missing old authoritative attempts/estimates or stale source
 versions fail rather than deleting history. An externally edited, ambiguous,
 malformed or oversized managed section is preserved and reported as a conflict.
-The serialized section is a reconciliation checkpoint, never trusted authority.
+The serialized section is an untrusted mirror, never the trusted history anchor.
 The source must include historical unknown attempts or leave completeness false;
 manual history is not parsed into invented measurements.
 
@@ -118,6 +124,35 @@ Concurrent edits, authority/projection/catalog drift and failed readback return 
 conflict; callers reread/reconcile instead of blindly retrying stale patches.
 Markdown cells/managed markers are escaped, and no credentials/transcripts belong
 in evidence. All evidence inputs are bounded; rendered descriptions cap at 100k.
+
+## Trusted persisted synchronization checkpoints
+
+`PostgresSyncCheckpointStore` is an internal control operation, never an agent
+tool, approval store or source of write authority. It uses
+`audit.linear_sync_checkpoints` via explicit migration `0055_sync_checkpoints`
+after `0001`; there is no startup migration or live synchronization activation.
+Issue UUID/identifier/project bind each row. Row locks and generation/state
+comparison serialize preparation/confirmation; SQL RETURNING verifies mutations.
+DELETE/TRUNCATE are rejected, and downgrade refuses nonempty checkpoint history.
+
+Before a remote write, the adapter durably records the canonical projection and
+previously confirmed projection. Every reconciliation validates immutable history
+against that trusted high-water record BEFORE inspecting remote markers. Only
+absence of a trusted record AND all managed markers permits first initialization.
+Existing/unregistered managed text or orphan STATE cannot be silently adopted.
+Once confirmed, deletion, stripped delimiters or modified mirror content fail
+closed; they cannot create a fresh baseline. Storage failures have no volatile
+or remote-content fallback. Existing mirrors without trusted checkpoints require
+explicitly verified operator adoption, never automatic import/reset.
+
+An unconfirmed first intent may retry only against its exact original unmanaged
+description; an update intent may retry against its last confirmed mirror. If a
+remote write committed before a crash, its exact pending mirror confirms that
+intent on restart and becomes an idempotent no-op. Readback precedes confirmation.
+Source advancement before an unwritten pending intent is recovered fails closed
+rather than replacing it. Outside edits remain preserved; pending initialization
+content conflicts require trusted operator reconciliation. The mutation boundary
+must also validate the current persisted checkpoint generation.
 
 ## LLM-54 acceptance digest contract
 
@@ -145,5 +180,9 @@ preserve both route allowlists and negative tests.
 Full validation uses this worktree's own `.venv` and Compose project
 `orchestrator-llm55`, loopback port 55455, tmpfs `orchestrator_test`, with no shared
 volumes. The left worktree's branches/environment/database and Fiezy are untouched.
-No new schema/migration is introduced; real PostgreSQL foundation migration
-round-trip/parity remains part of the full suite. Diagnostics: `.local/llm-55/`.
+Real PostgreSQL checks include checkpoint restart/CAS/history-deletion guards,
+nonempty downgrade refusal and empty migration round-trip/parity. This independent
+successor of `0001` must be reconciled with the scheduler parent's separate
+migration chain during later authorized integration; preserve both schemas and
+Alembic parity. Overlapping files also include `migrations/env.py` and
+`tests/integration/test_migrations.py`. Diagnostics: `.local/llm-55/`.

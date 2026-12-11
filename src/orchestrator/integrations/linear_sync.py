@@ -11,6 +11,7 @@ from orchestrator.application.linear_sync import (
     canonical_projection,
     desired_state,
     reconcile_description,
+    render_block,
 )
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
@@ -22,9 +23,11 @@ from orchestrator.domain.intake import (
 from orchestrator.domain.linear_sync import (
     GENERAL_TEAM,
     AuthorizedIssueProjection,
+    IssueProjection,
     LinearSyncPatch,
     LinearSyncView,
     PhaseCatalog,
+    SyncCheckpoint,
     SyncGrant,
     SyncResult,
 )
@@ -34,6 +37,20 @@ class CurrentSyncRecords(Protocol):
     def current(self, identity: IssueIdentity) -> AuthorizedIssueProjection | None:
         """Full current trusted-control projection; no cached approvals/agent timing."""
         ...
+
+
+class SyncCheckpointStore(Protocol):
+    def read(self, identity: IssueIdentity) -> SyncCheckpoint | None: ...
+
+    def prepare(
+        self,
+        identity: IssueIdentity,
+        projection: IssueProjection,
+        initial_digest: str,
+        expected: SyncCheckpoint | None,
+    ) -> SyncCheckpoint: ...
+
+    def confirm(self, expected: SyncCheckpoint) -> SyncCheckpoint: ...
 
 
 class LinearSyncClient(Protocol):
@@ -47,7 +64,8 @@ class LinearSyncClient(Protocol):
         """Trusted serialized/CAS write boundary; false on external/version conflict.
 
         Validate current write authority and expected issue/project/title/content,
-        status/labels/version and current projection revision/digest at mutation,
+        status/labels/version, persisted checkpoint generation and current
+        projection revision/digest at mutation,
         scoped to this issue. Not a claim that
         native Linear supports conditional updates. Without this boundary fail
         closed; a read-followed-by-unconditional-write is not an implementation.
@@ -61,8 +79,10 @@ class LinearSyncAdapter:
         source: CurrentSyncRecords,
         client: LinearSyncClient,
         clock: Callable[[], datetime],
+        checkpoints: SyncCheckpointStore,
     ) -> None:
         self._source, self._client, self._clock = source, client, clock
+        self._checkpoints = checkpoints
 
     def _current(
         self, identity: IssueIdentity, manifest: ManifestReference
@@ -101,13 +121,16 @@ class LinearSyncAdapter:
         status, phase = desired_state(projection)
         issue = self._client.issue(identity)
         self._validate_issue(issue, identity)
+        checkpoint = self._checkpoints.read(identity)
+        if checkpoint is not None and checkpoint.identity != identity:
+            raise SyncConflict("checkpoint identity mismatch")
         catalog = self._client.phase_catalog()
         excluded = {label.id for label in catalog.labels} | set(catalog.retired_phase_ids)
         labels = set(issue.label_ids) - excluded
         if phase is not None:
             labels.add(next(label.id for label in catalog.labels if label.name == phase))
         label_ids = tuple(sorted(labels, key=str))
-        description = reconcile_description(issue.description, projection)
+        description = reconcile_description(issue.description, projection, checkpoint=checkpoint)
         changed = (
             issue.status,
             tuple(sorted(issue.label_ids, key=str)),
@@ -117,7 +140,21 @@ class LinearSyncAdapter:
         # write/no-op. The actual mutation boundary must enforce authority too.
         if self._current(identity, manifest) != current or self._client.phase_catalog() != catalog:
             raise SyncConflict("authority, records or phase catalog changed during reconciliation")
+        if self._checkpoints.read(identity) != checkpoint:
+            raise SyncConflict("trusted checkpoint changed during reconciliation")
+        if (
+            checkpoint is not None
+            and not checkpoint.confirmed
+            and render_block(checkpoint.projection) in issue.description
+        ):
+            checkpoint = self._checkpoints.confirm(checkpoint)
         if changed:
+            checkpoint = self._checkpoints.prepare(
+                identity,
+                projection,
+                hashlib.sha256(issue.description.encode()).hexdigest(),
+                checkpoint,
+            )
             projection_digest = hashlib.sha256(projection.model_dump_json().encode()).hexdigest()
             canonical = json.dumps(
                 {
@@ -134,6 +171,7 @@ class LinearSyncAdapter:
                 ensure_ascii=False,
             )
             patch = LinearSyncPatch(
+                checkpoint_generation=checkpoint.generation,
                 projection_revision=projection.revision,
                 projection_sha256=projection_digest,
                 status=status,
@@ -160,6 +198,7 @@ class LinearSyncAdapter:
                 raise SyncConflict("Linear write readback mismatch; reconcile before retry")
             if self._client.phase_catalog() != catalog:
                 raise SyncConflict("phase catalog changed at write; reconcile before retry")
+            self._checkpoints.confirm(checkpoint)
         digest = acceptance_content_digest(issue.title, description)
         return SyncResult(
             changed=changed,

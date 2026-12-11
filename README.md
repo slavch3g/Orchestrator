@@ -92,6 +92,9 @@ Review generated migrations. Revision `0001` creates the `orchestration`, `memor
 CASCADE. The integration test exercises downgrade/re-upgrade only on the guarded
 test database; never run it against development or hosted data. Live schema,
 state/lease guards, fixtures for jobs and runtime tables belong to later tickets.
+LLM-55 revision `0055_sync_checkpoints` adds only internal trusted sync intents
+under `audit`, with history deletion guards and nonempty-downgrade refusal.
+Run migrations explicitly; synchronization and dispatch remain disabled.
 
 ## Structure and checks
 
