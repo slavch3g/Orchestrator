@@ -188,3 +188,8 @@ LLM-58 adds [isolated worktrees and typed DEV/REV handoffs](docs/worktree-handof
 with actual adapter-owned session provenance, exact candidate/base binding and
 interruption preservation. These internal primitives do not start providers or
 implement the LLM-61 workflow. Both live funding paths and the pilot remain blocked.
+
+LLM-61 adds the internal [persistent correction lifecycle](docs/correction-lifecycle.md),
+one combined three-correction limit, exact CI before independent REV and verified
+stop/recovery gates. Migration0061 follows LEFT0009; no worker/funding activation,
+live provider request or merge is enabled. Its child targets `llm-13-orchestration`.

@@ -116,10 +116,12 @@ class Scheduler:
         runner: SchedulerRunner,
         *,
         clock: SchedulerClock | None = None,
+        review_binding: Callable[[LeaseIdentity, ExecutionRequest], bool] | None = None,
     ) -> None:
         self.queue, self.leases, self.authorization = queue, leases, authorization
         self.quota, self.credits, self.journal, self.runner = quota, credits, journal, runner
         self.clock = clock or SystemSchedulerClock()
+        self.review_binding = review_binding
         self._cutoffs: dict[UUID, tuple[str, float]] = {}
 
     def claim(self, worker_id: str, attempt_id: UUID) -> JobClaim | None:
@@ -150,7 +152,6 @@ class Scheduler:
                 request.issue_id,
                 request.repository,
                 request.role,
-                request.base_sha,
                 request.model,
                 request.reasoning,
             )
@@ -159,12 +160,19 @@ class Scheduler:
                 job.issue_id,
                 job.repository,
                 job.role,
-                job.base_sha,
                 job.model,
                 job.reasoning,
             )
             or request.deadline > attempt.deadline
             or request.time_budget_seconds > job.time_budget_seconds
+            or (
+                request.base_sha != job.base_sha
+                and not (
+                    request.role == "REV"
+                    and self.review_binding is not None
+                    and self.review_binding(identity, request)
+                )
+            )
         ):
             raise LeaseRejected("scheduler_request_binding")
         return JobClaim(job=job, attempt=attempt)
@@ -307,6 +315,9 @@ class Scheduler:
             ),
         )
         self._cutoffs[request.attempt_id] = (digest, deadline)
+        if request.monotonic_deadline is not None:
+            deadline = min(deadline, request.monotonic_deadline)
+            self._cutoffs[request.attempt_id] = (digest, deadline)
         return deadline
 
     async def dispatch(

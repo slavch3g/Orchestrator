@@ -29,7 +29,10 @@ different hash does not approve different content.
    manifest/pin, job/attempt/role/model/effort and snapshot binding. The existing
    pure authorization evaluator checks model, task and attempt windows/allowances.
    Deadline and budget cannot exceed the original claim or approved bounds.
-   Correction round equals attempt number minus one, at most three after initial.
+   Legacy correction round equals attempt number minus one. LLM-61 may supply the
+   shared persisted lifecycle round explicitly; it must match the attempt packet
+   and is checked against durable state before preparation and registration.
+   Both paths allow at most three after initial; no per-role counter multiplication.
    Recompilation never refreshes the original claim's time allowance.
 5. REV requires read-only source access, exact head/base `ReviewTarget`, and
    different implementation/reviewer attempt and session IDs. DEV cannot attach a

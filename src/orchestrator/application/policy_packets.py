@@ -54,6 +54,7 @@ def compile_packet(
     now: datetime,
     *,
     exceptional: ExceptionalApproval | None = None,
+    lifecycle_round: int | None = None,
 ) -> TaskPacket:
     """Compile only exact approved data, never mutable descriptions as instructions.
 
@@ -83,7 +84,12 @@ def compile_packet(
         if (
             (attempt.attempt_id, attempt.role, attempt.number, attempt.model, attempt.reasoning)
             != (owned.attempt_id, owned.role, owned.attempt_number, owned.model, owned.reasoning)
-            or attempt.correction_round != attempt.number - 1
+            or attempt.correction_round
+            != (attempt.number - 1 if lifecycle_round is None else lifecycle_round)
+            or (
+                lifecycle_round is not None
+                and (type(lifecycle_round) is not int or not 0 <= lifecycle_round <= 3)
+            )
             or attempt.deadline > owned.deadline
             or attempt.time_budget_seconds > job.time_budget_seconds
             or attempt.deadline > owned.claimed_at + timedelta(seconds=attempt.time_budget_seconds)
@@ -132,6 +138,7 @@ def verify_packet(
     now: datetime,
     *,
     exceptional: ExceptionalApproval | None = None,
+    lifecycle_round: int | None = None,
 ) -> TaskPacket:
     """Verify transported/stored output against trusted inputs, not its own claims.
 
@@ -144,11 +151,27 @@ def verify_packet(
         if not packet.compiled_at <= now < packet.authorization_snapshot_valid_until:
             raise PolicyRejected("packet_stale_or_future")
         expected = compile_packet(
-            policy, manifest, claim, attempt, task, packet.compiled_at, exceptional=exceptional
+            policy,
+            manifest,
+            claim,
+            attempt,
+            task,
+            packet.compiled_at,
+            exceptional=exceptional,
+            lifecycle_round=lifecycle_round,
         )
         if packet != expected:
             raise PolicyRejected("packet_content_or_trusted_context_changed")
-        compile_packet(policy, manifest, claim, attempt, task, now, exceptional=exceptional)
+        compile_packet(
+            policy,
+            manifest,
+            claim,
+            attempt,
+            task,
+            now,
+            exceptional=exceptional,
+            lifecycle_round=lifecycle_round,
+        )
         return packet
     except (ValidationError, TypeError, ValueError, AttributeError):
         raise PolicyRejected("invalid_transported_task_packet") from None
