@@ -1,5 +1,18 @@
 # Branch and review workflow
 
+LLM-56's [pinned Playbook6 snapshot and task packets](policy-packets.md) reconcile
+these procedures, including revision5 cleanup completion and revision6 file-first
+diagnostics. Manifest and attempt pins include the reviewed content hash; mutable
+issue text never changes mandatory safeguards or authority. Autonomous first-pilot
+scope is flat low-risk Orchestrator-only; unsupported nested/exceptional work must
+reject before dispatch. Supervised nested parent/child branching remains required.
+
+Current LLM-13 route: `llm-56-policy-packets` -> `llm-13-orchestration`, from validated
+develop. CI adds only that authorized child route and preserves existing routes.
+Later children are not authorized by this parent setup or CI allowance. LLM-11's
+parent is now integrated at ea2754eb0296a6d8510f5616fc6342f3952e6f8c and cleaned up;
+the LLM-43..49 route descriptions below are retained historical provenance.
+
 Repository: private `slavch3g/Orchestrator`, owner `slavch3g`, GitHub Free personal
 plan verified through the authenticated account API on 9 December 2026.
 

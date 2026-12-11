@@ -3,7 +3,7 @@ set -eu
 
 # Routing is an additional deterministic check, not merge/scope authorization.
 case "$PR_BASE" in
-  develop|main|batch/*|llm-11-scheduler) ;;
+  develop|main|batch/*|llm-11-scheduler|llm-13-orchestration) ;;
   *) echo 'Unexpected PR target'; exit 1 ;;
 esac
 case "$PR_HEAD" in
@@ -17,6 +17,15 @@ if [ "$PR_BASE" = llm-11-scheduler ]; then
     llm-43-job-queue|llm-44-leases|llm-45-authorization|llm-46-quota-policy|llm-47-credit-ledger|llm-48-provider-capability|llm-49-scheduler-integration) ;;
     *) echo 'Child route requires explicit authorization'; exit 1 ;;
   esac
+fi
+if [ "$PR_HEAD" = llm-56-policy-packets ] && [ "$PR_BASE" != llm-13-orchestration ]; then
+  echo 'LLM-56 must target its authorized parent'; exit 1
+fi
+if [ "$PR_BASE" = llm-13-orchestration ] && [ "$PR_HEAD" != llm-56-policy-packets ]; then
+  echo 'LLM-13 child route requires explicit authorization'; exit 1
+fi
+if [ "$PR_HEAD" = llm-13-orchestration ] && [ "$PR_BASE" != develop ]; then
+  echo 'Supervised LLM-13 parent must target develop'; exit 1
 fi
 if [ "$PR_BASE" = main ] && [ "$PR_HEAD" != develop ]; then
   echo 'Main releases must originate from develop'; exit 1
