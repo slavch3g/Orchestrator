@@ -31,6 +31,10 @@ Its correction adds a narrow PostgreSQL audit checkpoint store independent of
 scheduler records: durable pre-write intent and post-readback confirmation anchor
 immutable history even when remote managed markers are removed. Merge completion
 also binds named passed DEV/REV/cleanup evidence to exact head/base and merge.
+LLM-57 adds typed exact-route/head/base/CI/REV checks and separate remote/local
+cleanup through scoped ports, with a bridge into persisted LLM-55 synchronization.
+Write transports and control/worker activation remain disabled; no scheduler code
+is imported. See [GitHub operation boundaries](github-operations.md).
 
 Domain owns contracts/states without infrastructure imports. Application will own
 guards, scheduling and reconciliation. Persistence owns SQLAlchemy metadata,

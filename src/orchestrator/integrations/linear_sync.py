@@ -12,6 +12,7 @@ from orchestrator.application.linear_sync import (
     desired_state,
     reconcile_description,
     render_block,
+    validate_history,
 )
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
@@ -207,3 +208,30 @@ class LinearSyncAdapter:
             observed_content_sha256=digest,
             manifest_refresh_required=digest != current.grant.approved_content_sha256,
         )
+
+    def verify_synchronized(
+        self, identity: IssueIdentity, manifest: ManifestReference
+    ) -> AuthorizedIssueProjection:
+        """Read-only integration gate; no cached mirror or implicit refresh."""
+        current = self._current(identity, manifest)
+        projection = canonical_projection(current.projection)
+        checkpoint = self._checkpoints.read(identity)
+        if checkpoint is None or not checkpoint.confirmed:
+            raise SyncConflict("confirmed persisted synchronization required before integration")
+        validate_history(checkpoint.projection, projection)
+        if checkpoint.projection != projection:
+            raise SyncConflict("current authoritative history is not synchronized")
+        issue = self._client.issue(identity)
+        self._validate_issue(issue, identity)
+        reconcile_description(issue.description, projection, checkpoint=checkpoint)
+        if (
+            acceptance_content_digest(issue.title, issue.description)
+            != current.grant.approved_content_sha256
+        ):
+            raise SyncConflict("explicit approved manifest refresh required before integration")
+        if (
+            self._current(identity, manifest) != current
+            or self._checkpoints.read(identity) != checkpoint
+        ):
+            raise SyncConflict("synchronization authority/checkpoint changed during verification")
+        return current

@@ -9,6 +9,8 @@ LLM-54 adds an explicitly invoked [scoped read-only Linear intake adapter](docs/
 with manifest identity/dependency checks and SUP discovery proposals; no queue is activated.
 LLM-55 adds [scoped phase/evidence/effort reconciliation](docs/linear-sync.md)
 through injected authoritative-record and conditional-write boundaries; no live sync is activated.
+LLM-57 adds [scoped GitHub operation and cleanup gates](docs/github-operations.md)
+through workflow ports; no live merge/deletion transport is activated.
 
 ## Reproducible local setup
 
