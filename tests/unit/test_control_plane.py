@@ -519,3 +519,14 @@ def test_private_server_assembly_revalidates_settings_and_never_connects_on_star
         create_private_control_app(private, c.auth, c.safety), base_url="https://control.example"
     ) as client:
         assert client.get("/docs").status_code == 404
+
+
+@pytest.mark.parametrize("version", [0, 2])
+def test_unsupported_wire_schema_version_cannot_mutate_state(version: int) -> None:
+    c = Context()
+    body = c.command("plan").model_dump(mode="json")
+    body["schema_version"] = version
+    response = c.client.post(
+        "/v1/commands", json=body, headers={"Authorization": "Bearer " + OWNER_TOKEN}
+    )
+    assert response.status_code == 422 and not c.store.events

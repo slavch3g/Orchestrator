@@ -70,6 +70,7 @@ class ManifestDraft(IntakeContract):
 
 
 class ControlCommand(IntakeContract):
+    schema_version: Literal[1] = 1
     request_id: UUID
     action: Action
     project_id: UUID = ORCHESTRATOR_PROJECT
@@ -97,6 +98,7 @@ class ControlCommand(IntakeContract):
 
 
 class ControlSnapshot(IntakeContract):
+    schema_version: Literal[1] = 1
     manifest: ManifestDraft
     version: int = Field(gt=0)
     state: Literal["planned", "authorized", "paused", "cancelled"]
@@ -106,6 +108,7 @@ class ControlSnapshot(IntakeContract):
 
 
 class ControlEvent(IntakeContract):
+    schema_version: Literal[1] = 1
     request_id: UUID
     sequence: int = Field(gt=0)
     actor_kind: Literal["owner", "operator", "reader", "worker"]
@@ -118,6 +121,7 @@ class ControlEvent(IntakeContract):
 
 
 class ControlReply(IntakeContract):
+    schema_version: Literal[1] = 1
     request_id: UUID
     reference: ManifestReference
     snapshot: ControlSnapshot
