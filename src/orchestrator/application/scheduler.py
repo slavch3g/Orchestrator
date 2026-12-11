@@ -49,6 +49,7 @@ class SystemSchedulerClock:
 
 
 class AuthorizationGate(Protocol):
+    def current_time(self) -> datetime: ...
     def check_attempt(self, identity: LeaseIdentity) -> AuthorizationDecision: ...
 
 
@@ -184,16 +185,18 @@ class Scheduler:
     ) -> tuple[tuple[str, ...], FundingAssessment | None, QuotaState | None]:
         evidence = BoundaryEvidence.model_validate(evidence)
         reasons: list[str] = []
-        now = self.clock.utcnow()
         try:
             auth = self.authorization.check_attempt(claim.attempt.identity)
             if (
                 auth.attempt_id != request.attempt_id
-                or not auth.evaluated_at <= self.clock.utcnow() < auth.valid_until
+                or (auth.batch_id, auth.manifest_revision, auth.manifest_hash)
+                != (claim.job.batch_id, claim.job.manifest_revision, claim.job.manifest_hash)
+                or not auth.evaluated_at <= self.authorization.current_time() < auth.valid_until
             ):
                 reasons.append("authorization_stale")
         except Exception:
             reasons.append("authorization_denied_or_unavailable")
+        now = self.authorization.current_time()
         quality = evidence.quality
         if quality is None or not (
             quality.accepted
@@ -215,7 +218,11 @@ class Scheduler:
                 request.funding_mode,
             ):
                 reasons.append("funding_mismatch")
-            if not 0 <= (self.clock.utcnow() - funding.evaluated_at).total_seconds() < 30:
+            if (
+                not 0
+                <= (self.authorization.current_time() - funding.evaluated_at).total_seconds()
+                < 30
+            ):
                 reasons.append("funding_stale")
         except (ValidationError, TypeError, ValueError, AttributeError):
             reasons.append("funding_invalid_or_untrusted")
@@ -236,7 +243,7 @@ class Scheduler:
                 reasons.append("quota_" + quota.decision.reason)
             elif (
                 quota.decision.valid_until is None
-                or self.clock.utcnow() >= quota.decision.valid_until
+                or self.authorization.current_time() >= quota.decision.valid_until
             ):
                 reasons.append("quota_expired")
         except Exception:
@@ -247,7 +254,11 @@ class Scheduler:
             else:
                 try:
                     permit = self.credits.validate_reservation(evidence.credit_reservation_id)
-                    if not permit.evaluated_at <= self.clock.utcnow() < permit.valid_until:
+                    if (
+                        not permit.evaluated_at
+                        <= self.authorization.current_time()
+                        < permit.valid_until
+                    ):
                         reasons.append("credit_permission_expired")
                     # Credit permits are accounting snapshots, never an override.
                     if permit.live_dispatch_enabled is not True:
@@ -258,7 +269,12 @@ class Scheduler:
         # snapshot is never cached as permission for dispatch/continuation.
         try:
             auth = self.authorization.check_attempt(claim.attempt.identity)
-            if self.clock.utcnow() >= auth.valid_until:
+            if (
+                auth.attempt_id != request.attempt_id
+                or (auth.batch_id, auth.manifest_revision, auth.manifest_hash)
+                != (claim.job.batch_id, claim.job.manifest_revision, claim.job.manifest_hash)
+                or not auth.evaluated_at <= self.authorization.current_time() < auth.valid_until
+            ):
                 reasons.append("authorization_expired")
         except Exception:
             reasons.append("authorization_denied_or_unavailable")
@@ -282,7 +298,7 @@ class Scheduler:
             issue_id=claim.job.issue_id,
             operation=operation,
             request_hash=request_hash(request),
-            evaluated_at=self.clock.utcnow(),
+            evaluated_at=self.authorization.current_time(),
             deadline=min(request.deadline, claim.attempt.deadline),
             elapsed_seconds=max(0, self.clock.monotonic() - started),
             action="blocked" if operation == "dispatch" else "stop",
@@ -312,7 +328,7 @@ class Scheduler:
             0,
             min(
                 request.time_budget_seconds,
-                (request.deadline - self.clock.utcnow()).total_seconds(),
+                (request.deadline - self.authorization.current_time()).total_seconds(),
                 1800,
             ),
         )

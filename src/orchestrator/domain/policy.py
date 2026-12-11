@@ -68,6 +68,7 @@ class BatchPolicyPin(AuthorizationContract):
     manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     policy_revision: str
     policy_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    routing_configuration_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class TaskSnapshot(AuthorizationContract):

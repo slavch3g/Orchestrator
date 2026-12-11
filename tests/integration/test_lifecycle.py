@@ -1,6 +1,7 @@
 import asyncio
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -27,6 +28,7 @@ from orchestrator.domain.policy import PacketAttempt, ReviewTarget, content_hash
 from orchestrator.domain.runner import ExecutionCheckpoint, ExecutionRequest
 from orchestrator.domain.scheduler import BoundaryEvidence
 from orchestrator.persistence.authorization import PostgresAuthorizationStore
+from orchestrator.persistence.clock import PostgresSchedulerClock
 from orchestrator.persistence.credits import PostgresCreditStore
 from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.leases import PostgresLeaseStore
@@ -68,7 +70,8 @@ class OwnedRunner(Runner):
 
 
 class CI:
-    def __init__(self) -> None:
+    def __init__(self, now: Callable[[], datetime]) -> None:
+        self.now = now
         self.changes: dict[str, Any] = {}
 
     def observe(self, issue_id: str, head_sha: str, base_sha: str) -> CIEvidence:
@@ -76,7 +79,7 @@ class CI:
             head_sha=head_sha,
             base_sha=base_sha,
             run_id="synthetic-trusted-CI",
-            observed_at=SystemSchedulerClock().utcnow(),
+            observed_at=self.now(),
             checks={"quality": "success", "postgres": "success"},
         ).model_copy(update=self.changes)
 
@@ -88,7 +91,7 @@ class Environment:
             root, nested=not flat, target="develop" if flat else "llm-13-orchestration"
         )
         self.h.runner = OwnedRunner()
-        self.clock = SystemSchedulerClock()
+        self.clock = PostgresSchedulerClock(engine)
         self.auth = PostgresAuthorizationStore(engine)
         now = observed_now(engine)
         self.h.manifest = manifest(
@@ -116,7 +119,7 @@ class Environment:
             clock=self.clock,
             review_binding=self.h.service.authenticates_review,
         )
-        self.ci = CI()
+        self.ci = CI(self.clock.utcnow)
         self.app = self.restart()
         self.id = uuid4()
 
@@ -446,7 +449,7 @@ def test_authority_time_and_provenance_fail_closed(
     elif attack == "deadline":
         from unittest.mock import patch
 
-        with patch.object(e.clock, "utcnow", return_value=context.attempt.deadline):
+        with patch.object(e.auth, "current_time", return_value=context.attempt.deadline):
             with pytest.raises(HandoffRejected):
                 e.h.service.bound_session(handle)
     elif attack == "forged-dev":

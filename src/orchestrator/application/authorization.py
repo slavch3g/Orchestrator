@@ -11,6 +11,17 @@ from orchestrator.domain.authorization import (
     ExceptionalApproval,
 )
 from orchestrator.domain.jobs import AttemptRecord, JobRecord
+from orchestrator.policies import APPROVED_POLICY_HASH
+
+
+def require_manifest_policy(manifest: ApprovedManifest) -> str:
+    """Current immutable composition, never an upgrade of historical approval."""
+    if (
+        manifest.policy_revision != f"playbook-6@{APPROVED_POLICY_HASH}"
+        or manifest.routing_configuration_hash is None
+    ):
+        raise AuthorizationDenied("missing_or_incompatible_manifest_policy_pins")
+    return manifest.routing_configuration_hash
 
 
 def evaluate_authorization(
@@ -27,6 +38,7 @@ def evaluate_authorization(
     """
     try:
         manifest = ApprovedManifest.model_validate(manifest)
+        require_manifest_policy(manifest)
         job = JobRecord.model_validate(job.model_dump())
         attempt = AttemptRecord.model_validate(attempt.model_dump())
         if exceptional is not None:

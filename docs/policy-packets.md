@@ -15,10 +15,12 @@ different hash does not approve different content.
    Frozen typed contracts use tuples; every compiler boundary revalidates input.
 2. Before approval, the manifest's existing `policy_revision` must contain
    `policy.manifest_reference`: `playbook-6@<canonical SHA-256>`. The immutable
-   approved manifest therefore covers exact policy content without a migration.
+   approved manifest also requires the distinct `routing_configuration_hash`.
+   Both immutable pins participate in its canonical hash; neither replaces the other.
+   No schema migration or historical approval rewrite occurs.
    `pin_batch(manifest, policy)` derives batch ID, revision/hash and policy
    revision/hash; it never creates approval. Persist/reuse this pin with the batch
-   and provide it on every `PacketAttempt`. Plain historical policy strings such
+   and provide it, including the routing hash, on every `PacketAttempt`. Plain historical policy strings such
    as `3` cannot compile new packets; historical records are not rewritten.
 3. Before approval, construct `TaskSnapshot` with exact issue, scope, acceptance,
    supervised/autonomous mode, topology and risk. Set manifest task `scope` to that
@@ -108,3 +110,18 @@ Deterministic tests cover catalog/pin integrity, roles, deadline/manifest/accept
 binding, missing/weakened/conflicting policy, external overrides, pilot rejection,
 procedure instructions and route fixtures. Full PostgreSQL migration parity remains
 in regression despite this child introducing no schema changes.
+
+
+## LLM-13 integration correction A
+
+Historical manifest JSON without `routing_configuration_hash` retains its original
+canonical digest when read. Approval, authorization, packet preparation and routing
+fail closed for these legacy snapshots; no automatic conversion, default routing
+pin or permission migration exists. A founder-approved advancing revision is
+required. Unknown Engineering Playbook references also deny.
+
+Persisted packet/claim validity and current authority use the database authority's
+UTC domain. Worktree preparation converts its remaining allowance into the original
+local monotonic cutoff; subsequent checks take the minimum of that cutoff and
+current database expiry. Host clock changes cannot extend or renew the cutoff.
+Runner start/end timestamps remain worker metadata and are checked in that domain.

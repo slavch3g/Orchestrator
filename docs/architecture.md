@@ -174,3 +174,13 @@ handoffs and coordinates typed GitHub/local/status ports. PostgreSQL reserves
 sources/targets and persists merge and cleanup separately. Local Git cleanup
 reuses private ownership records and compares exact refs. LLM-15 owns GitHub and
 status transports; no live merge/deletion is enabled by this implementation.
+
+
+LLM-13 correction A separates the Engineering Playbook and routing configuration
+pins within the existing immutable manifest. Relevant reviewed LLM-17 routing
+contracts are imported from develop `d04ca34a1c6d566a1901aaabf4f4ce7a540affe1`
+so the correction child can validate packet/router/evidence composition against
+its LLM-13 parent without importing the GitHub cleanup adapter or its migrations.
+The authorization port supplies database UTC for persisted decisions; local
+monotonic allowances remain separate. Historical manifests remain inspectable
+with their original hash and fail closed for execution until explicitly refreshed.

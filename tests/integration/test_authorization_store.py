@@ -48,7 +48,7 @@ def setup(
         manifest_revision=1,
         manifest_hash=m.digest,
         model="gpt-6.1-sol",
-        policy_revision="3",
+        policy_revision=m.policy_revision,
         time_budget_seconds=600,
         max_attempts=2,
     )
@@ -149,7 +149,7 @@ def test_explicit_revision_authorizes_named_new_task(queue_engine: Engine) -> No
             manifest_revision=2,
             manifest_hash=revised.digest,
             model="gpt-6.1-sol",
-            policy_revision="3",
+            policy_revision=m.policy_revision,
             time_budget_seconds=600,
             max_attempts=2,
         )
@@ -359,7 +359,7 @@ def test_reenqueue_cannot_reset_task_retry_allowance(queue_engine: Engine) -> No
                     manifest_revision=1,
                     manifest_hash=m.digest,
                     model="gpt-6.1-sol",
-                    policy_revision="3",
+                    policy_revision=m.policy_revision,
                     time_budget_seconds=600,
                     max_attempts=2,
                 )

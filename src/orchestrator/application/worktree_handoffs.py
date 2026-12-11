@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID, uuid4
@@ -89,9 +90,12 @@ class WorktreeHandoffs:
         self._allowances: dict[UUID, _AttemptAllowance] = {}
         self._requests: dict[UUID, ExecutionRequest] = {}
 
+    def authoritative_now(self) -> datetime:
+        return self.authority.current_time()
+
     def _current(self, context: PacketContext, *, initial: bool = False) -> None:
         packet = context.packet
-        now = self.clock.utcnow()
+        now = self.authoritative_now()
         # The original packet is an immutable preparation artifact. Its original
         # observation is checked at creation, never cached as live permission.
         verify_packet(
@@ -105,7 +109,7 @@ class WorktreeHandoffs:
             lifecycle_round=context.lifecycle_round,
         )
         decision = self.authority.check_attempt(context.claim.attempt.identity)
-        now = self.clock.utcnow()
+        now = self.authoritative_now()
         pin = packet.attempt.policy_pin
         if (
             decision.attempt_id != packet.attempt.attempt_id
@@ -170,7 +174,7 @@ class WorktreeHandoffs:
             checkout = dev.report.candidate_sha
         elif dev_record_id is not None:
             raise HandoffRejected("DEV_cannot_use_REV_provenance")
-        now = self.clock.utcnow()
+        now = self.authoritative_now()
         elapsed = (now - context.claim.attempt.claimed_at).total_seconds()
         remaining = min(
             (packet.attempt.deadline - now).total_seconds(),
@@ -191,7 +195,7 @@ class WorktreeHandoffs:
             raise HandoffRejected("original_allowance_unknown_reconcile_required")
         remaining = min(
             allowance.hard_cutoff - self.clock.monotonic(),
-            (context.attempt.deadline - self.clock.utcnow()).total_seconds(),
+            (context.attempt.deadline - self.authoritative_now()).total_seconds(),
         )
         if remaining <= 0:
             raise HandoffRejected("original_attempt_allowance_exhausted")
@@ -255,7 +259,7 @@ class WorktreeHandoffs:
                 packet=context.packet,
                 lease_identity=context.claim.attempt.identity,
                 request_hash=request_hash(request),
-                registered_at=self.clock.utcnow(),
+                registered_at=self.authoritative_now(),
             )
             self.records.write("sessions", receipt.record_id, receipt)
         self._owned[id(handle)] = _OwnedSession(
@@ -385,7 +389,7 @@ class WorktreeHandoffs:
                 record_id=uuid4(),
                 session=owned.receipt,
                 report=report,
-                accepted_at=self.clock.utcnow(),
+                accepted_at=self.authoritative_now(),
                 runner_elapsed_seconds=result.elapsed_seconds,
             )
             self.records.write("dev", record.record_id, record)
@@ -429,7 +433,7 @@ class WorktreeHandoffs:
                 record_id=uuid4(),
                 session=owned.receipt,
                 report=report,
-                accepted_at=self.clock.utcnow(),
+                accepted_at=self.authoritative_now(),
                 runner_elapsed_seconds=result.elapsed_seconds,
             )
             self.records.write("reviews", record.record_id, record)
@@ -440,7 +444,7 @@ class WorktreeHandoffs:
             record_id=uuid4(),
             session_record_id=owned.receipt.record_id,
             report=report,
-            received_at=self.clock.utcnow(),
+            received_at=self.authoritative_now(),
         )
         with self.records.lock():
             self.records.write("submissions", submission.record_id, submission)
@@ -459,7 +463,7 @@ class WorktreeHandoffs:
             worktree=worktree,
             checkpoint=checkpoint,
             evidence=evidence,
-            observed_at=self.clock.utcnow(),
+            observed_at=self.authoritative_now(),
             reason=reason,
         )
         with self.records.lock():

@@ -4,13 +4,14 @@ Authentication/HTTP and dispatch integration are deliberately not implemented.
 A queue reservation is not approval; check_attempt must precede any future action.
 """
 
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import Engine, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from orchestrator.application.authorization import evaluate_authorization
+from orchestrator.application.authorization import evaluate_authorization, require_manifest_policy
 from orchestrator.domain.authorization import (
     ApprovedManifest,
     AuthorizationDecision,
@@ -33,10 +34,19 @@ class PostgresAuthorizationStore:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
 
+    def current_time(self) -> datetime:
+        """Authoritative persisted time domain; unavailable never falls back to host."""
+        try:
+            with queue_transaction(self._engine) as connection:
+                return database_now(connection)
+        except QueueUnavailable:
+            raise AuthorizationUnavailable("authorization_clock_unavailable") from None
+
     def approve_manifest(self, manifest: ApprovedManifest) -> str:
         # Provenance must come from an authenticated founder command in future
         # control integration. A Literal is data validation, not authentication.
         manifest = ApprovedManifest.model_validate(manifest)
+        require_manifest_policy(manifest)
         try:
             with queue_transaction(self._engine) as c:
                 c.execute(

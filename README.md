@@ -198,3 +198,10 @@ LLM-64 adds [exact integration and verified cleanup](docs/integration-completion
 flat authorized routes, durable merge intent, independent receipt/CI gates and
 separate recoverable cleanup outcomes. GitHub/status transports remain LLM-15
 ports; both live funding paths and the unattended pilot remain disabled.
+
+
+LLM-13 integration correction A composes separate immutable engineering-policy
+and routing-configuration pins and uses authoritative database time for persisted
+eligibility. See [policy packets](docs/policy-packets.md) and
+[authorization](docs/authorization.md) for legacy compatibility and time domains.
+The cleanup adapter bridge and final develop reconciliation remain separate.
