@@ -285,3 +285,9 @@ automatically substantive debugging. Clear phase after completed integration.
 - SUP may use comparable task context and adequate sample sizes for per-role
   model comparisons, first-pass review acceptance, rework and future estimates.
   Unknown measurements must not be used as apparent speed/cost evidence.
+
+LLM-61 PR #18 is integrated and its source is cleaned up. Authorized LLM-64
+`llm-64-integration-cleanup` targets only `llm-13-orchestration`, from validated
+`47cd69d0b861ef52cef88dd892303e1af8c543ac`. Its internal integration coordinator
+requires conditional trusted ports, independent exact receipts and separate
+verified cleanup. This DEV handoff grants no merge, parent PR or pilot activation.

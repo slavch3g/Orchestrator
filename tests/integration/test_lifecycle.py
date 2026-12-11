@@ -82,9 +82,11 @@ class CI:
 
 
 class Environment:
-    def __init__(self, root: Path, engine: Engine) -> None:
+    def __init__(self, root: Path, engine: Engine, *, flat: bool = False) -> None:
         self.engine = engine
-        self.h = Harness(root)
+        self.h = Harness(
+            root, nested=not flat, target="develop" if flat else "llm-13-orchestration"
+        )
         self.h.runner = OwnedRunner()
         self.clock = SystemSchedulerClock()
         self.auth = PostgresAuthorizationStore(engine)
