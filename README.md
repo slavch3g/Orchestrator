@@ -5,6 +5,8 @@ V1 supports **Orchestrator itself only**. Linear owns authorized work; GitHub ow
 code, reviews and CI. This is the LLM-8 bootstrap, based on the approved LLM-7 design.
 Authorized LLM-10 adds an explicitly invoked subscription-backed Codex adapter.
 There is no automatic job dispatch, approval, PR merge or deployment service.
+LLM-54 adds an explicitly invoked [scoped read-only Linear intake adapter](docs/linear-intake.md),
+with manifest identity/dependency checks and SUP discovery proposals; no queue is activated.
 
 ## Reproducible local setup
 
@@ -113,14 +115,18 @@ tests. `make test` runs the full pytest suite, including actual PostgreSQL migra
 round-trip and schema parity. `make test-unit` needs no database. GitHub Actions
 performs a clean checkout and locked install for lint/types and a 3.12/3.15 test
 matrix with isolated PostgreSQL services. It has read-only repository permission,
-no model credentials and no deployment step. Branch pushes, PRs to develop/main/batch
-branches and manual dispatch trigger CI. See [validation evidence](docs/llm-8-evidence.md).
+no model credentials and no deployment step. Branch pushes, all PRs (including parent
+targets and base edits) and manual dispatch trigger CI. PR routing rejects unexpected
+targets. See [validation evidence](docs/llm-8-evidence.md).
 
 ## Review, architecture and hosting boundary
 
 `develop` is the permanent integration branch, created from the approved bootstrap
 squash `205af74bfdaca810c643bab5f7d03d27437ff2c5`. Authorized issue PRs target develop
-and require passing CI, independent REV and scope/authorization checks. A separate
+and require passing CI, independent REV and scope/authorization checks. Each
+decomposed child branches from and targets its approved parent integration branch;
+LLM-54 targets `llm-15-integrations`. A final parent PR requires all children plus
+full parent checks and independent review. A separate
 develop-to-main release PR needs explicit founder approval of exact head/base.
 `main` remains stable/default. Branch protection is optional: the founder accepted
 Free/private without server enforcement. Do not upgrade or make public. Keep
