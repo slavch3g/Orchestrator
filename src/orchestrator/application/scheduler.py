@@ -361,6 +361,38 @@ class Scheduler:
         )
         return await self.continue_owned(identity, request, handle, evidence)
 
+    async def _stop_owned_after_authority_loss(
+        self, identity: LeaseIdentity, handle: Any, hard: float
+    ) -> None:
+        """Stop an already ownership-checked local handle; never prove release.
+
+        Persisted execution identity may describe something else, so collection
+        cannot authenticate stop of that persisted execution or release its slot.
+        Freeze only matching current ownership; a stale/terminal lease must not
+        mutate a newer reservation. Every wait shares the original deadline.
+        """
+        remaining = hard - self.clock.monotonic()
+        if remaining > 0:
+            try:
+                await asyncio.wait_for(self.runner.interrupt(handle), remaining / 2)
+            except Exception:
+                pass
+        remaining = hard - self.clock.monotonic()
+        if remaining > 0:
+            try:
+                await self._bounded(
+                    lambda: self.leases.require_reconciliation(identity, "disconnected"),
+                    min(hard, self.clock.monotonic() + remaining / 2),
+                )
+            except Exception:
+                pass  # Unknown control state never supplies verified stop.
+        remaining = hard - self.clock.monotonic()
+        if remaining > 0:
+            try:
+                await asyncio.wait_for(self.runner.collect_result(handle), remaining)
+            except Exception:
+                pass
+
     async def continue_owned(
         self,
         identity: LeaseIdentity,
@@ -383,23 +415,13 @@ class Scheduler:
         except Exception:
             # Local adapter ownership was checked independently. Lost control
             # data must not prevent bounded stop of precisely this owned handle.
-            remaining = hard - self.clock.monotonic()
-            if remaining > 0:
-                try:
-                    await asyncio.wait_for(self.runner.interrupt(handle), remaining / 2)
-                except Exception:
-                    pass
-            remaining = hard - self.clock.monotonic()
-            if remaining > 0:
-                try:
-                    await asyncio.wait_for(self.runner.collect_result(handle), remaining)
-                except Exception:
-                    pass
+            await self._stop_owned_after_authority_loss(identity, handle, hard)
             raise SchedulerUnavailable("control_lost_owned_runner_stop_and_reconcile") from None
         if claim.attempt.state != "running" or claim.attempt.execution_ref != "codex/" + str(
             identity.attempt_id
         ):
-            raise LeaseRejected("runner_execution_binding")
+            await self._stop_owned_after_authority_loss(identity, handle, hard)
+            raise SchedulerUnavailable("execution_binding_lost_owned_runner_stop_and_reconcile")
         reasons: tuple[str, ...]
         funding, quota = None, None
         try:
@@ -474,8 +496,16 @@ class Scheduler:
         value = journal.checkpoint
         if hashlib.sha256(value.model_dump_json().encode()).hexdigest() != checkpoint.content_hash:
             raise LeaseRejected("resume_checkpoint_hash_mismatch")
-        if (value.attempt_id, value.issue_id, value.role, value.base_sha, value.worktree) != (
+        if (
+            value.attempt_id,
+            value.repository,
+            value.issue_id,
+            value.role,
+            value.base_sha,
+            value.worktree,
+        ) != (
             previous_id,
+            request.repository,
             request.issue_id,
             request.role,
             request.base_sha,

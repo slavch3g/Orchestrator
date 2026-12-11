@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -42,7 +43,7 @@ class MockRunner:
     """No live transport; even an optimistic mock must never receive start/resume."""
 
     def __init__(self) -> None:
-        self.started = self.resumed = self.interrupted = 0
+        self.started = self.resumed = self.interrupted = self.collected = 0
         self.changes: dict[str, Any] = {}
         self.on_funding: Any = None
         self.stall = False
@@ -77,6 +78,7 @@ class MockRunner:
             await asyncio.sleep(10)
 
     async def collect_result(self, handle: Any) -> ExecutionResult:
+        self.collected += 1
         if self.stall:
             await asyncio.sleep(10)
         assert self.result
@@ -242,10 +244,18 @@ def test_unsupported_credits_no_automatic_fallback(queue_engine: Engine, mode: s
     assert result.funding and not result.funding.metered_fallback
 
 
-def prime_running(s: Scheduler, c: Any, r: ExecutionRequest) -> SimpleNamespace:
+def prime_running(
+    s: Scheduler,
+    c: Any,
+    r: ExecutionRequest,
+    *,
+    persist: bool = True,
+    execution_ref: str | None = None,
+) -> SimpleNamespace:
     # Synthetic persisted in-flight work exercises stop/recovery without ever
     # bypassing the real scheduler funding gate to create a provider task.
-    s.leases.start(c.attempt.identity, "codex/" + str(r.attempt_id))
+    if persist:
+        s.leases.start(c.attempt.identity, execution_ref or "codex/" + str(r.attempt_id))
     cp = ExecutionCheckpoint(
         attempt_id=r.attempt_id,
         repository=r.repository,
@@ -329,7 +339,10 @@ def test_control_disconnect_stops_without_releasing_reservation(queue_engine: En
     assert result.action == "stop" and s.claim("other", uuid4()) is None
 
 
-def test_stalled_cancellation_is_bounded_by_absolute_deadline(queue_engine: Engine) -> None:
+@pytest.mark.parametrize("binding_loss", [False, True])
+def test_stalled_cancellation_is_bounded_by_absolute_deadline(
+    queue_engine: Engine, binding_loss: bool
+) -> None:
     s, c, r, e, _ = prepare(queue_engine)
     r = r.model_copy(
         update={
@@ -337,7 +350,7 @@ def test_stalled_cancellation_is_bounded_by_absolute_deadline(queue_engine: Engi
             "time_budget_seconds": 0.25,
         }
     )
-    handle = prime_running(s, c, r)
+    handle = prime_running(s, c, r, execution_ref="different-execution" if binding_loss else None)
     s.runner.stall = True  # type: ignore[attr-defined]
     import time
 
@@ -345,6 +358,7 @@ def test_stalled_cancellation_is_bounded_by_absolute_deadline(queue_engine: Engi
     with pytest.raises(SchedulerUnavailable):
         asyncio.run(s.continue_owned(c.attempt.identity, r, handle, e))
     assert time.monotonic() - start < 0.4
+    assert cast(MockRunner, s.runner).collected == 1
     assert s.claim("other", uuid4()) is None
 
 
@@ -611,3 +625,136 @@ def test_lost_control_read_still_stops_only_owned_runner(queue_engine: Engine) -
             asyncio.run(s.continue_owned(c.attempt.identity, r, handle, e))
     assert s.runner.interrupted == 1  # type: ignore[attr-defined]
     assert s.claim("other", uuid4()) is None
+
+
+@pytest.mark.parametrize("binding", ["leased", "reconciling", "wrong-reference"])
+def test_execution_binding_loss_stops_locally_owned_handle_and_retains_slot(
+    queue_engine: Engine, binding: str
+) -> None:
+    s, c, r, e, _ = prepare(queue_engine)
+    handle = prime_running(
+        s,
+        c,
+        r,
+        persist=binding != "leased",
+        execution_ref="different-execution" if binding == "wrong-reference" else None,
+    )
+    if binding == "reconciling":
+        s.leases.require_reconciliation(c.attempt.identity, "control_restart")
+    runner = cast(MockRunner, s.runner)
+    cutoff = s._deadline(r)
+    with pytest.raises(SchedulerUnavailable, match="execution_binding_lost"):
+        asyncio.run(s.continue_owned(c.attempt.identity, r, handle, e))
+    assert runner.interrupted == runner.collected == 1
+    assert s._deadline(r) == cutoff
+    current = s.queue.get_attempt(r.attempt_id)
+    assert current and current.state == "reconciling" and current.verification_id is None
+    assert s.claim("other", uuid4()) is None
+
+
+def test_binding_loss_timeout_still_collects_and_requires_reconciliation(
+    queue_engine: Engine,
+) -> None:
+    s, c, r, e, _ = prepare(queue_engine)
+    handle = prime_running(s, c, r, execution_ref="different-execution")
+    runner = cast(MockRunner, s.runner)
+
+    async def interrupt_timeout(handle: Any) -> None:
+        runner.interrupted += 1
+        raise TimeoutError("synthetic cancellation timeout")
+
+    async def collection_timeout(handle: Any) -> ExecutionResult:
+        runner.collected += 1
+        raise TimeoutError("synthetic collection timeout")
+
+    cutoff = s._deadline(r)
+    with (
+        patch.object(runner, "interrupt", side_effect=interrupt_timeout),
+        patch.object(runner, "collect_result", side_effect=collection_timeout),
+        pytest.raises(SchedulerUnavailable, match="execution_binding_lost"),
+    ):
+        asyncio.run(s.continue_owned(c.attempt.identity, r, handle, e))
+    assert runner.interrupted == runner.collected == 1
+    assert s._deadline(r) == cutoff
+    assert s.claim("other", uuid4()) is None
+    current = s.queue.get_attempt(r.attempt_id)
+    assert current and current.state == "reconciling" and current.verification_id is None
+
+
+def test_foreign_handle_is_protected_even_when_persisted_binding_is_lost(
+    queue_engine: Engine,
+) -> None:
+    s, c, r, e, _ = prepare(queue_engine)
+    handle = prime_running(s, c, r, execution_ref="different-execution")
+    foreign = SimpleNamespace(request=r)  # same request, different adapter ownership
+    assert handle is not foreign
+    with pytest.raises(LeaseRejected, match="foreign_runner_handle"):
+        asyncio.run(s.continue_owned(c.attempt.identity, r, foreign, e))
+    runner = cast(MockRunner, s.runner)
+    assert runner.interrupted == runner.collected == 0
+    assert s.queue.get_attempt(r.attempt_id).state == "running"  # type: ignore[union-attr]
+
+
+def test_old_owned_handle_stop_does_not_mutate_new_reservation(queue_engine: Engine) -> None:
+    s, c, r, e, m = prepare(queue_engine)
+    handle = prime_running(s, c, r)
+    vid = uuid4()
+    s.recover(c.attempt.identity, vid, "interrupted", verifier=Verifier(queue_engine, vid))
+    s.queue.enqueue(
+        spec(
+            issue_id="LLM-49",
+            batch_id=m.batch_id,
+            manifest_hash=m.digest,
+            policy_revision=m.policy_revision,
+            model=r.model,
+            time_budget_seconds=600,
+        )
+    )
+    new = s.claim("new-worker", uuid4())
+    assert new
+    before = s.queue.get_attempt(new.attempt.attempt_id)
+    with pytest.raises(SchedulerUnavailable, match="execution_binding_lost"):
+        asyncio.run(s.continue_owned(c.attempt.identity, r, handle, e))
+    assert s.queue.get_attempt(new.attempt.attempt_id) == before
+    assert cast(MockRunner, s.runner).interrupted == 1
+    assert s.claim("other", uuid4()) is None
+
+
+def test_resume_rejects_repository_mismatch_with_matching_recovery_proof(
+    queue_engine: Engine,
+) -> None:
+    s, c, r, e, _ = prepare(queue_engine)
+    handle = prime_running(s, c, r)
+    event = asyncio.run(s.continue_owned(c.attempt.identity, r, handle, e))
+    vid = uuid4()
+    closed = s.recover(
+        c.attempt.identity, vid, "interrupted", retry=True, verifier=Verifier(queue_engine, vid)
+    )
+    new = s.claim("primary-test-worker", uuid4())
+    assert new and event.checkpoint and closed.stop_verification
+    new_request = r.model_copy(
+        update={"attempt_id": new.attempt.attempt_id, "deadline": new.attempt.deadline}
+    )
+    saved = s.leases.get_checkpoint(r.attempt_id)
+    assert saved
+    # Isolate the explicit boundary check against an already-constructed provider
+    # object: all other checkpoint/proof fields, including the hash, match.
+    checkpoint = event.checkpoint.model_copy(update={"repository": "slavch3g/not-orchestrator"})
+    digest = hashlib.sha256(checkpoint.model_dump_json().encode()).hexdigest()
+    forged_event = event.model_copy(update={"checkpoint": checkpoint})
+    matching_checkpoint = saved.model_copy(update={"content_hash": digest})
+    matching_previous = closed.model_copy(
+        update={
+            "stop_verification": closed.stop_verification.model_copy(
+                update={"checkpoint_hash": digest}
+            )
+        }
+    )
+    with (
+        patch.object(s.journal, "checkpoint_event", return_value=forged_event),
+        patch.object(s.leases, "get_checkpoint", return_value=matching_checkpoint),
+        patch.object(s.queue, "get_attempt", return_value=matching_previous),
+    ):
+        with pytest.raises(LeaseRejected, match="resume_checkpoint_scope_mismatch"):
+            s._resume_checkpoint(new, new_request, r.attempt_id)
+    assert cast(MockRunner, s.runner).resumed == 0

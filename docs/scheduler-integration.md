@@ -102,6 +102,10 @@ cutoff bound gate waits and cancellation. Repeated calls and wall-clock changes
 cannot renew a known cutoff. Interrupt and collection share remaining time;
 control operations reserve cleanup time. Local adapter ownership is checked
 independently, so a failed control read still interrupts only its owned handle.
+Loss of persisted running state or execution-reference binding uses the same
+bounded owned-handle interruption/collection path and retains reservations for
+reconciliation. Local stop cannot prove that a mismatched persisted execution
+stopped; stale ownership cannot freeze or release a newer reservation.
 uncertain interruption freezes the attempt before waiting for stop confirmation.
 If the hard deadline/control connection prevents final audit/checkpoint writes,
 the existing reservation stays held and explicit reconciliation is required.
@@ -118,7 +122,7 @@ slot. Exact reconciliation replay returns history. Explicit eligible retry stays
 within job/manifest allocation/expiry and creates a new UUID/lease/fence; every new
 boundary must still check current authority and funding. Verified resume checks
 the previous attempt's terminal proof and durable checkpoint against the same
-job/issue/role/base/worktree. It cannot inherit permission or execute today.
+job/repository/issue/role/base/worktree. It cannot inherit permission or execute today.
 
 ## Validation and limits
 
