@@ -29,7 +29,7 @@ from orchestrator.domain.handoffs import (
     SessionRecord,
     WorktreeRecord,
 )
-from orchestrator.domain.jobs import JobClaim
+from orchestrator.domain.jobs import JobClaim, LeaseIdentity
 from orchestrator.domain.policy import EngineeringPolicy, PacketAttempt, TaskPacket, TaskSnapshot
 from orchestrator.domain.runner import ExecutionRequest, ExecutionResult, Outcome
 from orchestrator.integrations.git_worktrees import GitWorktrees
@@ -49,6 +49,7 @@ class PacketContext:
     attempt: PacketAttempt
     task: TaskSnapshot
     packet: TaskPacket
+    lifecycle_round: int | None = None
 
 
 @dataclass(frozen=True)
@@ -101,8 +102,10 @@ class WorktreeHandoffs:
             context.attempt,
             context.task,
             now if initial else packet.compiled_at,
+            lifecycle_round=context.lifecycle_round,
         )
         decision = self.authority.check_attempt(context.claim.attempt.identity)
+        now = self.clock.utcnow()
         pin = packet.attempt.policy_pin
         if (
             decision.attempt_id != packet.attempt.attempt_id
@@ -278,6 +281,29 @@ class WorktreeHandoffs:
         if self.records.read("sessions", owned.receipt.record_id, SessionRecord) != owned.receipt:
             raise HandoffRejected("trusted_session_record_changed")
         return owned
+
+    def bound_session(self, handle: Any) -> SessionRecord:
+        """Fresh trusted ownership/authority/time check, never authenticate a UUID."""
+        return self._session(handle).receipt
+
+    def authenticates_review(self, identity: LeaseIdentity, request: ExecutionRequest) -> bool:
+        for owned in self._owned.values():
+            if owned.request == request and owned.receipt.lease_identity == identity:
+                session = self.bound_session(owned.handle)
+                target = session.packet.attempt.review_target
+                if session.packet.attempt.role != "REV" or target is None:
+                    return False
+                matches = [
+                    d
+                    for d in self.records.all("dev", DEVRecord)
+                    if d.report.candidate_sha == target.head_sha
+                    and d.session.packet.attempt.attempt_id == target.implementation_attempt_id
+                ]
+                return (
+                    len(matches) == 1
+                    and self._trusted_dev(session.packet, matches[0].record_id) == matches[0]
+                )
+        return False
 
     async def _result(self, owned: _OwnedSession) -> ExecutionResult:
         try:

@@ -116,10 +116,14 @@ class Scheduler:
         runner: SchedulerRunner,
         *,
         clock: SchedulerClock | None = None,
+        review_binding: Callable[[LeaseIdentity, ExecutionRequest], bool] | None = None,
+        dispatch_guard: Callable[[LeaseIdentity, ExecutionRequest], None] | None = None,
     ) -> None:
         self.queue, self.leases, self.authorization = queue, leases, authorization
         self.quota, self.credits, self.journal, self.runner = quota, credits, journal, runner
         self.clock = clock or SystemSchedulerClock()
+        self.review_binding = review_binding
+        self.dispatch_guard = dispatch_guard
         self._cutoffs: dict[UUID, tuple[str, float]] = {}
 
     def claim(self, worker_id: str, attempt_id: UUID) -> JobClaim | None:
@@ -150,7 +154,6 @@ class Scheduler:
                 request.issue_id,
                 request.repository,
                 request.role,
-                request.base_sha,
                 request.model,
                 request.reasoning,
             )
@@ -159,12 +162,19 @@ class Scheduler:
                 job.issue_id,
                 job.repository,
                 job.role,
-                job.base_sha,
                 job.model,
                 job.reasoning,
             )
             or request.deadline > attempt.deadline
             or request.time_budget_seconds > job.time_budget_seconds
+            or (
+                request.base_sha != job.base_sha
+                and not (
+                    request.role == "REV"
+                    and self.review_binding is not None
+                    and self.review_binding(identity, request)
+                )
+            )
         ):
             raise LeaseRejected("scheduler_request_binding")
         return JobClaim(job=job, attempt=attempt)
@@ -307,6 +317,9 @@ class Scheduler:
             ),
         )
         self._cutoffs[request.attempt_id] = (digest, deadline)
+        if request.monotonic_deadline is not None:
+            deadline = min(deadline, request.monotonic_deadline)
+            self._cutoffs[request.attempt_id] = (digest, deadline)
         return deadline
 
     async def dispatch(
@@ -316,6 +329,7 @@ class Scheduler:
         evidence: BoundaryEvidence,
         *,
         resume_from: UUID | None = None,
+        on_started: Callable[[Any], None] | None = None,
     ) -> SchedulerEvent:
         started = self.clock.monotonic()
         hard = self._deadline(request)
@@ -333,6 +347,11 @@ class Scheduler:
                 lambda: self.leases.require_reconciliation(identity, "worker_restart"), hard
             )
             raise LeaseRejected("scheduler_resume_requires_verified_new_attempt")
+        guard = self.dispatch_guard
+        if guard is not None:
+            if on_started is None:
+                raise LeaseRejected("lifecycle_registration_callback_required")
+            await self._bounded(lambda: guard(identity, request), hard)
         checkpoint = None
         if resume_from is not None:
             checkpoint = await self._bounded(
@@ -352,15 +371,31 @@ class Scheduler:
             return saved
         # Deliberately unreachable with LLM-48 contracts, including mocks. Any
         # future provider enablement must change/review those contracts first.
+        if guard is not None:
+            await self._bounded(lambda: guard(identity, request), hard)
         await self._bounded(
             lambda: self.leases.start(identity, "codex/" + str(identity.attempt_id)), hard
         )
-        handle = await asyncio.wait_for(
-            self.runner.resume(checkpoint, request, reconciled=True)
-            if checkpoint
-            else self.runner.start(request),
-            max(0, hard - self.clock.monotonic()),
-        )
+        handle = None
+        try:
+            if guard is not None:
+                await self._bounded(lambda: guard(identity, request), hard)
+            handle = await asyncio.wait_for(
+                self.runner.resume(checkpoint, request, reconciled=True)
+                if checkpoint
+                else self.runner.start(request),
+                max(0, hard - self.clock.monotonic()),
+            )
+            if on_started is not None:
+                await self._bounded(lambda: on_started(handle), hard)
+        except BaseException:
+            if handle is not None and self.runner.owns_handle(handle, request):
+                await self._stop_owned_after_authority_loss(identity, handle, hard)
+            else:
+                await self._bounded(
+                    lambda: self.leases.require_reconciliation(identity, "ambiguous"), hard
+                )
+            raise
         return await self.continue_owned(identity, request, handle, evidence)
 
     async def _stop_owned_after_authority_loss(

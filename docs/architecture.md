@@ -160,3 +160,10 @@ the actual runner ownership/result interface, with no start/resume or database
 migration. Loaded metadata is inspection-only; UUIDs alone do not authenticate a
 session, and the original budget cannot renew. Existing worker/funding stays off;
 LLM-61 lifecycle and LLM-64 integration/merged-source cleanup remain separate.
+
+LLM-61 now implements the internal [persistent DEV–CI–REV lifecycle](correction-lifecycle.md).
+Domain owns bounded records, application composes trusted CI/worktree/runner ports,
+and PostgreSQL migration0061 owns the issue projection and immutable journal.
+Exact-attempt stop verification remains the lease service's sole release authority.
+Both live funding paths and worker activation remain disabled; LLM-64 integration
+and source cleanup are separately authorized later work.
