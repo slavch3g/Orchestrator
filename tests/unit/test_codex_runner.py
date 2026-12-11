@@ -12,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from orchestrator.domain.runner import ExecutionRequest, Outcome
-from orchestrator.providers.codex import CodexAdapter, parse_quota, quota_block_reason
+from orchestrator.providers.codex import CodexAdapter, _Attempt, parse_quota, quota_block_reason
 from orchestrator.providers.codex_transport import (
     READ_PROFILE,
     VALIDATED_CODEX_VERSION,
@@ -23,6 +23,17 @@ from orchestrator.providers.codex_transport import (
 
 JsonObject = dict[str, Any]
 MODEL = "test-subscription-model"
+
+
+class RunnerHarness(CodexAdapter):
+    """Exercise dormant LLM-10 lifecycle beneath the production funding gate.
+
+    This fake-transport-only harness is never exported by application code.
+    Production start/resume denial is tested in test_codex_funding.py.
+    """
+
+    def _guard_funding(self, state: _Attempt) -> None:
+        pass
 
 
 class TestClock:
@@ -230,7 +241,7 @@ def test_success_timing_metadata_and_allowlisted_events(
             clock.wall -= timedelta(seconds=100)
 
         transport.on_event = jump_wall_clock
-        adapter = CodexAdapter(lambda: transport, clock)
+        adapter = RunnerHarness(lambda: transport, clock)
         request = request_factory()
         handle = await adapter.start(request)
         assert await adapter.start(request) is handle  # no duplicate dispatch
@@ -268,7 +279,7 @@ def test_unknown_reported_metadata_is_not_fabricated(
     async def verify() -> None:
         transport = FakeTransport(datetime.now(UTC))
         transport.metadata = metadata
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.SUCCEEDED
         assert result.metadata.requested_model == MODEL
@@ -286,7 +297,7 @@ def test_non_subscription_auth_never_dispatches(
     async def verify() -> None:
         transport = FakeTransport(datetime.now(UTC))
         transport.account = {"type": auth}
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.BLOCKED
         assert result.error_code == "subscription_auth_required"
@@ -332,7 +343,7 @@ def test_quota_restrictions_fail_closed_before_dispatch(
             limits["spendControlReached"] = None
         elif change == "malformed":
             limits["primary"]["usedPercent"] = -1
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.BLOCKED
         assert result.error_code == code
@@ -347,7 +358,7 @@ def test_quota_stales_during_setup(request_factory: Callable[..., ExecutionReque
         clock = TestClock()
         transport = FakeTransport(clock.utcnow())
         transport.on_thread = lambda: setattr(clock, "mono", clock.mono + 31)
-        adapter = CodexAdapter(lambda: transport, clock)
+        adapter = RunnerHarness(lambda: transport, clock)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.error_code == "quota_stale"
         assert "turn/start" not in dict(transport.calls)
@@ -370,7 +381,7 @@ def test_failure_and_incomplete_output_never_succeed(
             transport.payload["status"] = "failed"
         else:
             transport.payload["status"] = "checkpoint"
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == (
             Outcome.INTERRUPTED if failure == "checkpoint" else Outcome.FAILED
@@ -386,7 +397,7 @@ def test_cancellation_and_new_attempt_session_recovery(
     async def verify() -> None:
         transport = FakeTransport(datetime.now(UTC))
         transport.auto_complete = False
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         request = request_factory()
         handle = await adapter.start(request)
         with pytest.raises(ProviderError, match="execution_slot_unavailable"):
@@ -399,7 +410,7 @@ def test_cancellation_and_new_attempt_session_recovery(
         assert "turn/interrupt" in dict(transport.calls)
         restored = type(result.checkpoint).model_validate_json(result.checkpoint.model_dump_json())
         second = FakeTransport(datetime.now(UTC))
-        recovered_adapter = CodexAdapter(lambda: second)
+        recovered_adapter = RunnerHarness(lambda: second)
         resumed = await recovered_adapter.resume(restored, request_factory())
         resumed_result = await recovered_adapter.collect_result(resumed)
         assert resumed_result.outcome == Outcome.SUCCEEDED
@@ -420,7 +431,7 @@ def test_hard_timeout_preserves_checkpoint_and_requires_reconciliation_when_unce
     async def verify() -> None:
         transport = FakeTransport(datetime.now(UTC))
         transport.auto_complete, transport.interrupt_ack = False, ack
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(
             await adapter.start(request_factory(time_budget_seconds=0.15))
         )
@@ -444,7 +455,7 @@ def test_unconfirmed_stop_prevents_next_dispatch(
     async def verify() -> None:
         transport = FakeTransport(datetime.now(UTC))
         transport.stop_confirmed = False
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.INTERRUPTED
         assert result.error_code == "process_stop_unconfirmed"
@@ -486,7 +497,7 @@ def test_continuous_events_cannot_starve_quota_refresh(
             }
             for _ in range(15)
         ]
-        adapter = CodexAdapter(lambda: transport, clock, quota_poll_seconds=5)
+        adapter = RunnerHarness(lambda: transport, clock, quota_poll_seconds=5)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.BLOCKED
         assert result.error_code == (
@@ -513,7 +524,7 @@ def test_quota_refresh_checks_event_arriving_at_refresh_deadline(
             transport.quota["ordinaryUsageAllowed"] = False
 
         transport.on_event = cross_refresh_deadline
-        adapter = CodexAdapter(lambda: transport, clock)
+        adapter = RunnerHarness(lambda: transport, clock)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.error_code == "included_usage_unavailable"
         assert result.payload is None
@@ -536,7 +547,7 @@ def test_late_quota_refresh_cannot_accept_output(
 
         transport = LateQuotaTransport(clock.utcnow())
         transport.on_event = lambda: setattr(clock, "mono", 105)
-        adapter = CodexAdapter(lambda: transport, clock, quota_max_age_seconds=10)
+        adapter = RunnerHarness(lambda: transport, clock, quota_max_age_seconds=10)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.BLOCKED
         assert result.error_code == "quota_refresh_timeout"
@@ -553,7 +564,7 @@ def test_reconciliation_is_bound_to_exact_unresolved_attempt_and_owned_process(
         first, unsafe, recovered = (FakeTransport(datetime.now(UTC)) for _ in range(3))
         unsafe.stop_confirmed = False
         transports = iter([first, unsafe, recovered])
-        adapter = CodexAdapter(lambda: next(transports))
+        adapter = RunnerHarness(lambda: next(transports))
         a = await adapter.collect_result(await adapter.start(request_factory()))
         b = await adapter.collect_result(await adapter.start(request_factory()))
         assert a.outcome == Outcome.SUCCEEDED and a.checkpoint
@@ -587,7 +598,7 @@ def test_older_checkpoint_cannot_reconcile_unconfirmed_probe(
         first, probe = (FakeTransport(datetime.now(UTC)) for _ in range(2))
         probe.stop_confirmed = False
         transports = iter([first, probe])
-        adapter = CodexAdapter(lambda: next(transports))
+        adapter = RunnerHarness(lambda: next(transports))
         a = await adapter.collect_result(await adapter.start(request_factory()))
         assert a.checkpoint
         with pytest.raises(ProviderError, match="process_stop_unconfirmed"):
@@ -626,7 +637,7 @@ def test_stalled_interrupt_and_cleanup_share_attempt_deadline(
 
         transport = StalledTransport(datetime.now(UTC))
         transport.auto_complete = transport.stop_confirmed = False
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         started = time.monotonic()
         result = await adapter.collect_result(
             await adapter.start(request_factory(time_budget_seconds=0.15))
@@ -663,7 +674,7 @@ def test_observed_cleanup_overrun_cannot_report_success(
                 return await super().close(deadline_monotonic=deadline_monotonic)
 
         transport = LateCloseTransport(clock.utcnow())
-        adapter = CodexAdapter(lambda: transport, clock)
+        adapter = RunnerHarness(lambda: transport, clock)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.TIMED_OUT
         assert result.error_code == "deadline_reached"
@@ -679,7 +690,7 @@ def test_version_capability_reporting_and_no_metered_fallback() -> None:
     async def verify() -> None:
         transport = FakeTransport(datetime.now(UTC))
         transport.version = "untested-version"
-        report = await CodexAdapter(lambda: transport).capabilities()
+        report = await RunnerHarness(lambda: transport).capabilities()
         assert not report.validated_version
         assert not report.headless
         assert report.metered_fallback is False
@@ -709,7 +720,7 @@ def test_request_validation_and_expired_deadline(
 
     async def verify() -> None:
         transport = FakeTransport(datetime.now(UTC))
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         request = request_factory(deadline=datetime.now(UTC) - timedelta(seconds=1))
         result = await adapter.collect_result(await adapter.start(request))
         assert result.outcome == Outcome.TIMED_OUT
@@ -737,7 +748,7 @@ def test_initial_account_notification_is_verified_and_real_change_stops_turn(
         transport.pre_events = [{"method": "account/updated", "params": {"authMode": "chatgpt"}}]
         if changed:
             transport.on_event = lambda: transport.account.update(email="different@example.invalid")
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == (Outcome.BLOCKED if changed else Outcome.SUCCEEDED)
         if changed:
@@ -762,7 +773,7 @@ def test_model_reroute_is_recorded_and_rejected_without_fallback(
                 },
             }
         ]
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.BLOCKED
         assert result.error_code == "model_mismatch"
@@ -780,7 +791,7 @@ def test_mid_turn_quota_revocation_interrupts_and_never_accepts_output(
         transport = FakeTransport(datetime.now(UTC))
         transport.pre_events = [{"method": "account/rateLimits/updated", "params": {}}]
         transport.on_event = lambda: transport.quota.update(ordinaryUsageAllowed=False)
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.outcome == Outcome.BLOCKED
         assert result.error_code == "included_usage_unavailable"
@@ -794,7 +805,7 @@ def test_checkpoint_cannot_reuse_dev_session_for_rev_or_another_issue(
     request_factory: Callable[..., ExecutionRequest],
 ) -> None:
     async def verify() -> None:
-        adapter = CodexAdapter(lambda: FakeTransport(datetime.now(UTC)))
+        adapter = RunnerHarness(lambda: FakeTransport(datetime.now(UTC)))
         result = await adapter.collect_result(await adapter.start(request_factory()))
         assert result.checkpoint is not None
         for update in [{"role": "REV"}, {"issue_id": "LLM-11"}]:
@@ -810,7 +821,7 @@ def test_utc_deadline_limits_longer_requested_budget(
     async def verify() -> None:
         transport = FakeTransport(datetime.now(UTC))
         transport.auto_complete = False
-        adapter = CodexAdapter(lambda: transport)
+        adapter = RunnerHarness(lambda: transport)
         request = request_factory(deadline=datetime.now(UTC) + timedelta(seconds=0.15))
         result = await adapter.collect_result(await adapter.start(request))
         assert result.outcome == Outcome.TIMED_OUT

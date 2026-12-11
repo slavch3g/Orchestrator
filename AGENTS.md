@@ -3,8 +3,8 @@
 Read README.md, docs/architecture.md, the approved Linear issue, and relevant ADRs
 before changing code. Linear General / Orchestrator is the source of authorized
 work; GitHub records implementation, reviews, commits and deterministic checks.
-Apply the founder-approved [Engineering Playbook revision 3](https://linear.app/ai-reference-library/document/orchestrator-engineering-playbook-living-policy-register-53c2ff74eded),
-10 December 2026. Its nested branch procedure supersedes direct-to-develop wording
+Apply the founder-approved [Engineering Playbook revision 6](https://linear.app/ai-reference-library/document/orchestrator-engineering-playbook-living-policy-register-53c2ff74eded),
+11 December 2026. Its nested branch procedure supersedes direct-to-develop wording
 for decomposed children; it does not grant authorization for additional issues.
 
 ## Scope and authorization
@@ -95,8 +95,8 @@ for decomposed children; it does not grant authorization for additional issues.
   create/push a dedicated parent integration branch from the authorized upstream
   (develop for supervised work, batch integration branch for autonomous work).
   Every child branches from the latest validated parent head and PRs only to that
-  parent. Current LLM-47 branch llm-47-credit-ledger must target llm-11-scheduler;
-  LLM-43/44/45/46 are merged and cleaned up. Later children require separate authorization.
+  parent. Current LLM-48 branch llm-48-provider-capability must target llm-11-scheduler;
+  LLM-43/44/45/46/47 are merged and cleaned up. Later children require separate authorization.
   Preserve existing work and safely retarget a mistaken PR; never reset/discard it.
   Keep the parent until all children integrate and final full-parent regression
   plus independent exact-head/base REV pass, then one parent PR to its authorized
@@ -162,12 +162,12 @@ the merge handoff/Linear issue. Apply this to merged disposable issue, batch and
 release source branches, while preserving permanent branches. An unmerged REV
 handoff is not cleanup authorization for its active source branch.
 
-## Linear status and complete labeling system — Playbook revision 3
+## Linear status and complete labeling system — Playbook revision 6
 
 Status and phase are separate dimensions. General's single-select **Agent phase**
-group now contains all eight phases below, including Reviewing and For approval.
+group now contains all nine phases below, including Reviewing, For approval and Clean-up.
 This supersedes old guidance treating those two as separate shared labels.
-Exactly one phase may be assigned while work is active; clear after integration
+Exactly one phase may be assigned while work is active; clear after integration and cleanup
 and leave untouched Backlog issues without a phase. Labels never grant authority.
 
 | Phase | Meaning |
@@ -180,6 +180,7 @@ and leave untouched Backlog issues without a phase. Labels never grant authority
 | Succeeded | Latest bounded work and applicable checks passed; preserve evidence in the execution log. Does not mean Done. |
 | Reviewing | Independent REV is actively reviewing; replaces Succeeded or any DEV phase. |
 | For approval | A genuinely required founder decision is pending; replaces every other phase. |
+| Clean-up | Active authorized post-merge branch/worktree cleanup; use In Progress until verified complete. |
 
 Status: Backlog → Todo → In Progress → In Review → Done. DEV starts In Progress;
 completed DEV handoff is In Review + Succeeded. When independent REV actually
@@ -196,8 +197,11 @@ requires CI, independent REV and authorization checks, not per-ticket approval.
 Never combine Succeeded, Reviewing or For approval with another phase. Retired
 Reviewing/For approval legacy labels and Blocked must not be used.
 
-Done requires applicable acceptance, checks, independent REV and authorized merge.
-Child Done requires its parent merge; parent Done requires all children, final
+Done requires applicable acceptance, checks, independent REV, authorized merge and
+verified remote/local cleanup. After merge use In Progress + Clean-up while active,
+Idle while pending/blocked, or For approval for a genuinely required decision.
+Only after cleanup is verified and logged, set Done and clear Agent phase together.
+Child Done requires its parent merge and source cleanup; parent Done requires all children, final
 full regression, independent parent REV and its own upstream merge. Main release
 needs founder approval; deployment remains a separate authorization.
 
@@ -212,6 +216,9 @@ needed input rather than retrying indefinitely. Brief command/quota waits are no
 automatically substantive debugging. Clear phase after completed integration.
 
 ## Agent execution log — every issue-linked attempt
+
+- Write diagnostic output expected to exceed three lines to a named file and
+  report its location with concise status. Exclude credentials/private transcripts.
 
 - Before implementation preserve the original planned DEV and REV minutes and
   planned model/reasoning with estimate date and assumptions. Re-estimates are
