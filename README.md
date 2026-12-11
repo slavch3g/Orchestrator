@@ -144,7 +144,7 @@ application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
 Engineering Playbook revision 6 retains the requirement for decomposed children to branch from and
 PR to their parent integration branch. LLM-11 and all seven children are integrated
-and cleaned up. Current LLM-56 targets `llm-13-orchestration`; the parent may target
+and cleaned up. Current LLM-58 targets `llm-13-orchestration`; the parent may target
 develop only after its remaining authorized children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
@@ -183,3 +183,8 @@ diagnostics are included. Unsupported autonomous nested/exceptional tasks reject
 supervised nested branching remains supported. Packets never grant execution or
 merge authority, and both live funding paths stay disabled. LLM-56 targets its
 dedicated LLM-13 parent; later orchestration children remain separate approvals.
+
+LLM-58 adds [isolated worktrees and typed DEV/REV handoffs](docs/worktree-handoffs.md),
+with actual adapter-owned session provenance, exact candidate/base binding and
+interruption preservation. These internal primitives do not start providers or
+implement the LLM-61 workflow. Both live funding paths and the pilot remain blocked.

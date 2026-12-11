@@ -73,6 +73,10 @@ supported. Autonomous nested orchestration (LLM-74), generalized onboarding, tok
 optimization (LLM-78), worktree lifecycle (LLM-58), correction state machine and
 actual integration execution remain separately scoped work.
 
+LLM-58 supplies the separately reviewed [owned worktree/handoff boundary](worktree-handoffs.md)
+for actual adapter/session and DEV-candidate provenance. The pure compiler still
+does not authenticate UUIDs or grant execution; downstream control checks remain.
+
 ## Procedure and branch reconciliation
 
 Both roles receive the same nine mutually exclusive Agent phase instructions,

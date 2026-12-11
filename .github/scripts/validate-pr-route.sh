@@ -18,11 +18,17 @@ if [ "$PR_BASE" = llm-11-scheduler ]; then
     *) echo 'Child route requires explicit authorization'; exit 1 ;;
   esac
 fi
-if [ "$PR_HEAD" = llm-56-policy-packets ] && [ "$PR_BASE" != llm-13-orchestration ]; then
-  echo 'LLM-56 must target its authorized parent'; exit 1
-fi
-if [ "$PR_BASE" = llm-13-orchestration ] && [ "$PR_HEAD" != llm-56-policy-packets ]; then
-  echo 'LLM-13 child route requires explicit authorization'; exit 1
+case "$PR_HEAD" in
+  llm-56-policy-packets|llm-58-worktrees)
+    if [ "$PR_BASE" != llm-13-orchestration ]; then
+      echo 'LLM-13 child must target its authorized parent'; exit 1
+    fi ;;
+esac
+if [ "$PR_BASE" = llm-13-orchestration ]; then
+  case "$PR_HEAD" in
+    llm-56-policy-packets|llm-58-worktrees) ;;
+    *) echo 'LLM-13 child route requires explicit authorization'; exit 1 ;;
+  esac
 fi
 if [ "$PR_HEAD" = llm-13-orchestration ] && [ "$PR_BASE" != develop ]; then
   echo 'Supervised LLM-13 parent must target develop'; exit 1

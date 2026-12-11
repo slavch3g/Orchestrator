@@ -152,3 +152,11 @@ current-authority cache, dispatch or workflow lifecycle is introduced. Restricte
 autonomous preparation rejects nested/elevated-risk/exceptional tasks while
 preserving supervised nested work. Both live funding paths and the unattended
 pilot remain blocked. LLM-11 is integrated; LLM-13 parent acceptance remains later.
+
+LLM-58 adds [owned worktree and typed handoff contracts](worktree-handoffs.md): domain
+records, application composition, local Git adapter and private file-backed control
+provenance outside agent worktrees. It reuses current authorization/LLM-56 pins and
+the actual runner ownership/result interface, with no start/resume or database
+migration. Loaded metadata is inspection-only; UUIDs alone do not authenticate a
+session, and the original budget cannot renew. Existing worker/funding stays off;
+LLM-61 lifecycle and LLM-64 integration/merged-source cleanup remain separate.

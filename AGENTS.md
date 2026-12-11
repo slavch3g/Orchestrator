@@ -114,9 +114,12 @@ exceptional work without flattening/downgrading. Supervised nested branching rem
   Child success does not authorize the next child or parent integration. No direct
   integration pushes; creating the parent at its validated base is permitted.
   LLM-11 is integrated and cleaned up. Current LLM-13 child
-  `llm-56-policy-packets` targets only `llm-13-orchestration`, created from validated
+  `llm-58-worktrees` targets only `llm-13-orchestration`, created from validated
   develop. Other LLM-13 children need separate authorization; parent completion
   requires their integration, full regression, independent REV and its own merge/cleanup.
+  LLM-56 is merged and cleaned up. LLM-58 adds internal
+  [worktree/handoff provenance](docs/worktree-handoffs.md); trusted control records
+  stay outside agent worktrees, and UUIDs/reports alone never prove independence.
   Main is the stable default release branch; develop-to-main release PRs require
   explicit founder approval of exact head/base. No autonomous release/activation.
 - Before commits inspect `git config --show-origin --get-regexp '^user\.'`,
