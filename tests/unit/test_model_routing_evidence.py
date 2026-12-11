@@ -2,12 +2,13 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from orchestrator.application.model_routing import RoutingDenied
 from orchestrator.application.routing_evidence import execution_evidence
 from orchestrator.application.scheduler import request_hash
 from orchestrator.domain.jobs import JobRecord, LeaseIdentity
-from orchestrator.domain.model_routing import RoutingDecision
+from orchestrator.domain.model_routing import RoutingDecision, RoutingExecutionEvidence
 from orchestrator.domain.runner import ExecutionRequest
 from orchestrator.domain.scheduler import SchedulerEvent
 from tests.unit.test_model_routing import NOW, router
@@ -78,7 +79,9 @@ def audited() -> tuple[RoutingDecision, JobRecord, ExecutionRequest, SchedulerEv
 def test_planned_selected_and_reported_remain_distinct_with_unknown_consumption() -> None:
     decision, job, execution, event = audited()
     record = execution_evidence(decision, job, execution, event)
-    assert record.planned_reasoning == "xhigh" and record.selected_reasoning == "medium"
+    assert record.planned_reasoning == "xhigh" and record.job_selected_reasoning == "medium"
+    assert record.execution_status == "blocked"
+    assert record.executed_model is None and record.executed_reasoning is None
     assert record.reported_reasoning is None and record.actual_consumption is None
     assert not record.authorizes_execution
     reported = event.model_copy(
@@ -88,6 +91,32 @@ def test_planned_selected_and_reported_remain_distinct_with_unknown_consumption(
         execution_evidence(decision, job, execution, reported).reported_model == "runner-reported"
     )
     assert execution_evidence(decision, job, execution, reported).actual_consumption is None
+
+
+def test_completed_status_and_runner_report_do_not_prove_executed_model() -> None:
+    decision, job, execution, event = audited()
+    event = event.model_copy(
+        update={
+            "action": "completed",
+            "reported_model": "runner-reported",
+            "reported_reasoning": "medium",
+        }
+    )
+    record = execution_evidence(decision, job, execution, event)
+    assert record.job_selected_model == execution.model
+    assert record.reported_model == "runner-reported"
+    assert record.execution_status == "unverified"
+    assert record.executed_model is None and record.executed_reasoning is None
+    assert record.actual_consumption is None
+    assert "selected_model" not in record.model_dump()
+
+
+@pytest.mark.parametrize("field", ["executed_model", "executed_reasoning"])
+def test_job_selection_cannot_be_deserialized_as_verified_execution(field: str) -> None:
+    decision, job, execution, event = audited()
+    record = execution_evidence(decision, job, execution, event)
+    with pytest.raises(ValidationError):
+        RoutingExecutionEvidence.model_validate(dict(record.model_dump(), **{field: "claimed"}))
 
 
 @pytest.mark.parametrize(

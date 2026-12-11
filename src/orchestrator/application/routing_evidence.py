@@ -57,9 +57,10 @@ def execution_evidence(
         attempt_id=request.attempt_id,
         planned_model=planned.model if planned else None,
         planned_reasoning=planned.reasoning if planned else None,
-        selected_model=execution.model,
-        selected_reasoning=execution.reasoning,
+        job_selected_model=execution.model,
+        job_selected_reasoning=execution.reasoning,
         reported_model=event.reported_model,
         reported_reasoning=event.reported_reasoning,
+        execution_status="blocked" if event.action == "blocked" else "unverified",
         reasons=event.reasons,
     )

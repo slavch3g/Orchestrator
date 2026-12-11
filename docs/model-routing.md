@@ -37,6 +37,12 @@ The router recomputes recommendations from current configuration; a supplied
 recommendation cannot authorize execution. Only known support, role quality at
 or above both floors, adequate complexity/reasoning and required features qualify.
 The runtime allowlist remains the reviewed `codex` / `gpt-6.1-sol` envelope.
+The runtime report must confirm the complete V1 runner contract: validated
+version, subscription authentication, model/reasoning selection, permission
+profiles, headless operation, structured events/results, session resume,
+cancellation, deadlines, monotonic timing and quota telemetry. Recovery support
+is part of this baseline even for an initial attempt; missing flags defer the
+candidate and never relax funding/dispatch checks.
 Reasoning must exactly match its reviewed tier; relabeling Ultra as Extra High is
 rejected. Max/Ultra, exceptional technical needs, nested and non-low-risk tasks
 cannot become autonomous candidates even if a manifest lists them. Requirements
@@ -85,7 +91,12 @@ do not treat a replayed record as permission. `execution_evidence` joins it to t
 existing durable scheduler event, job and exact hashed execution request. It
 rejects unrelated scope, manifest, attempt, model, base and request changes, and
 separates planned, job-selected and runner-reported metadata. Existing scheduler
-journal and credit settlement records remain authoritative; no second ledger is
+journal evidence explicitly names `job_selected_model`/`job_selected_reasoning`.
+It labels blocked events `blocked` and other events `unverified`; a completed
+status or reported model string is not proof of actual model execution.
+`executed_model`/`executed_reasoning` remain unknown under the current disabled
+funding contract, including when a job selected a model or the runner reported one.
+The existing scheduler journal and credit settlement records remain authoritative; no second ledger is
 created. Current final consumption/funding attribution remain unknown rather
 than inferred from duration or activity. Evidence comparison is read-only and
 cannot settle credits or activate dispatch.

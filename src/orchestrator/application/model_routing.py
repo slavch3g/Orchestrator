@@ -154,17 +154,25 @@ class BoundedModelRouter:
             ):
                 raise RoutingDenied("runtime observation stale")
             capability = observation.capability
-            if capability is None or not all(
-                (
-                    capability.validated_version,
-                    capability.subscription_authentication,
-                    capability.model_selection,
-                    capability.reasoning_selection,
-                    capability.permission_profiles,
-                    capability.quota_telemetry,
-                    capability.cancellation,
-                    capability.deadlines,
-                    capability.monotonic_timing,
+            if (
+                capability is None
+                or not capability.version
+                or not all(
+                    (
+                        capability.validated_version,
+                        capability.subscription_authentication,
+                        capability.model_selection,
+                        capability.reasoning_selection,
+                        capability.permission_profiles,
+                        capability.headless,
+                        capability.structured_events,
+                        capability.structured_results,
+                        capability.session_resume,
+                        capability.quota_telemetry,
+                        capability.cancellation,
+                        capability.deadlines,
+                        capability.monotonic_timing,
+                    )
                 )
             ):
                 reasons.append("current_runtime_capability_unsupported")

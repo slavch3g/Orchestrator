@@ -121,16 +121,21 @@ class RoutingDecision(AuthorizationContract):
 
 
 class RoutingExecutionEvidence(AuthorizationContract):
-    """Join to an existing scheduler audit; reported metadata is not authority."""
+    """Job selection and runner reports are not proof a model actually executed."""
 
     scheduler_event_id: UUID
     attempt_id: UUID
     planned_model: str | None
     planned_reasoning: str | None
-    selected_model: str
-    selected_reasoning: str
+    job_selected_model: str
+    job_selected_reasoning: str
     reported_model: str | None
     reported_reasoning: str | None
+    execution_status: Literal["blocked", "unverified"]
+    # Current funding is disabled and the journal cannot verify executed model.
+    # Neither a completed status nor runner-reported metadata fills these fields.
+    executed_model: None = None
+    executed_reasoning: None = None
     reasons: tuple[str, ...]
     # Current scheduler/provider contracts cannot verify final charged usage.
     actual_consumption: None = None

@@ -3,7 +3,7 @@ set -eu
 
 # Routing is an additional deterministic check, not merge/scope authorization.
 case "$PR_BASE" in
-  develop|main|batch/*|llm-11-scheduler|llm-15-integrations) ;;
+  develop|main|batch/*|llm-11-scheduler|llm-13-orchestration|llm-15-integrations) ;;
   llm-17-model-routing)
     case "$PR_HEAD" in
       llm-52-model-capabilities|llm-53-quota-routing) ;;
@@ -47,4 +47,22 @@ if [ "$PR_HEAD" = llm-52-model-capabilities ] && [ "$PR_BASE" != llm-17-model-ro
 fi
 if [ "$PR_HEAD" = llm-53-quota-routing ] && [ "$PR_BASE" != llm-17-model-routing ]; then
   echo 'LLM-53 child must target llm-17-model-routing'; exit 1
+fi
+case "$PR_HEAD" in
+  llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle)
+    if [ "$PR_BASE" != llm-13-orchestration ]; then
+      echo 'LLM-13 child must target its authorized parent'; exit 1
+    fi ;;
+esac
+if [ "$PR_BASE" = llm-13-orchestration ]; then
+  case "$PR_HEAD" in
+    llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle) ;;
+    *) echo 'LLM-13 child route requires explicit authorization'; exit 1 ;;
+  esac
+fi
+if [ "$PR_HEAD" = llm-13-orchestration ] && [ "$PR_BASE" != develop ]; then
+  echo 'Supervised LLM-13 parent must target develop'; exit 1
+fi
+if [ "$PR_HEAD" = llm-17-model-routing ] && [ "$PR_BASE" != develop ]; then
+  echo 'Supervised LLM-17 parent must target develop'; exit 1
 fi
