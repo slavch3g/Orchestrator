@@ -572,28 +572,34 @@ def test_lost_journal_ack_never_resubmits(queue_engine: Engine) -> None:
 
 
 def test_slow_control_gate_reserves_time_to_interrupt_owned_runner(queue_engine: Engine) -> None:
-    import time
-
     s, c, r, e, _ = prepare(queue_engine)
-    r = r.model_copy(
-        update={"deadline": datetime.now(UTC) + timedelta(seconds=0.3), "time_budget_seconds": 0.3}
-    )
     handle = prime_running(s, c, r)
-    original = s._evaluate
 
-    def slow(*args: Any) -> Any:
-        time.sleep(0.35)
-        return original(*args)
+    class Clock:
+        mono = 100.0
+        wall = datetime.now(UTC)
 
-    async def verify() -> None:
-        start = time.monotonic()
-        with patch.object(s, "_evaluate", side_effect=slow):
-            result = await s.continue_owned(c.attempt.identity, r, handle, e)
-        assert time.monotonic() - start < 0.32
-        assert result.action == "stop" and result.process_stopped is True
-        assert s.runner.interrupted == 1  # type: ignore[attr-defined]
+        def utcnow(self) -> datetime:
+            return self.wall
 
-    asyncio.run(verify())
+        def monotonic(self) -> float:
+            return self.mono
+
+    clock = Clock()
+    s.clock = clock
+    deadline = s._deadline(r)
+
+    def timed_out_control(*args: Any) -> Any:
+        # Deterministic overrun of the control cutoff, leaving precisely the
+        # shared cleanup allowance. No assertion about PostgreSQL wall latency.
+        clock.mono = deadline - 1.5
+        raise SchedulerUnavailable("simulated_control_timeout")
+
+    with patch.object(s, "_evaluate", side_effect=timed_out_control):
+        result = asyncio.run(s.continue_owned(c.attempt.identity, r, handle, e))
+    assert deadline - clock.monotonic() == 1.5
+    assert result.action == "stop" and result.process_stopped is True
+    assert s.runner.interrupted == 1  # type: ignore[attr-defined]
     assert s.claim("other", uuid4()) is None
 
 
