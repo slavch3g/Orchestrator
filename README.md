@@ -1,5 +1,9 @@
 # Orchestrator
 
+LLM-52 adds [configured DEV/REV model recommendations](docs/model-recommendations.md).
+Recommendations explain technical fit, quality floors and uncertainty; they do
+not authorize execution. Live worker execution remains disabled.
+
 Private, single-project foundation for budget-aware DEV/REV software development.
 V1 supports **Orchestrator itself only**. Linear owns authorized work; GitHub owns
 code, reviews and CI. This is the LLM-8 bootstrap, based on the approved LLM-7 design.
