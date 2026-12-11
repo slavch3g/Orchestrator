@@ -1,11 +1,14 @@
-"""Durable exact-operation ownership; no external calls inside transactions."""
+"""Durable exact-operation ownership and mutation-scoped cleanup fences."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, Engine, insert, select, update
 
 from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.integration_completion import (
+    CleanupStopProof,
     IntegrationPlan,
     IntegrationRecord,
     IntegrationRejected,
@@ -183,7 +186,13 @@ class PostgresIntegrationStore:
             )
             return value
 
-    def save(self, old: IntegrationRecord, value: IntegrationRecord) -> IntegrationRecord:
+    def save(
+        self,
+        old: IntegrationRecord,
+        value: IntegrationRecord,
+        *,
+        ownership_transition: str | None = None,
+    ) -> IntegrationRecord:
         value = IntegrationRecord.model_validate(value.model_dump())
         with queue_transaction(self.engine) as c:
             c.execute(
@@ -196,6 +205,58 @@ class PostgresIntegrationStore:
             )
             if raw is None or IntegrationRecord.model_validate(raw) != old:
                 raise IntegrationConflict("integration_version_changed")
+            previous = (old.cleanup_owner, old.cleanup_fence, old.cleanup_state)
+            following = (value.cleanup_owner, value.cleanup_fence, value.cleanup_state)
+            if previous != following:
+                valid = (
+                    (
+                        ownership_transition == "claim"
+                        and old.cleanup_state == "idle"
+                        and old.phase != "cleanup"
+                        and value.phase == "cleanup"
+                        and value.cleanup_owner is not None
+                        and value.cleanup_fence == old.cleanup_fence + 1
+                        and value.cleanup_state == "active"
+                    )
+                    or (
+                        ownership_transition == "quarantine"
+                        and old.cleanup_state == "active"
+                        and following == (old.cleanup_owner, old.cleanup_fence, "reconciling")
+                    )
+                    or (
+                        ownership_transition == "reconcile"
+                        and old.cleanup_state == "reconciling"
+                        and following == (None, old.cleanup_fence, "idle")
+                    )
+                    or (
+                        ownership_transition == "complete"
+                        and old.cleanup_state == "active"
+                        and value.phase == "done"
+                        and following == (None, old.cleanup_fence, "idle")
+                    )
+                )
+                if not valid:
+                    raise IntegrationConflict("cleanup_ownership_transition_rejected")
+            if value.phase == "cleanup" and (
+                value.cleanup_state != "active" or value.cleanup_owner is None
+            ):
+                raise IntegrationConflict("cleanup_owner_required")
+            if ownership_transition == "reconcile":
+                proof = value.cleanup_stop_proof
+                if (
+                    proof is None
+                    or (
+                        proof.operation_id,
+                        proof.owner_id,
+                        proof.fencing_token,
+                        proof.record_version,
+                    )
+                    != (old.plan.operation_id, old.cleanup_owner, old.cleanup_fence, old.version)
+                    or not proof.remote_stopped
+                    or not proof.local_stopped
+                    or not 0 <= (database_now(c) - proof.observed_at).total_seconds() < 30
+                ):
+                    raise IntegrationRejected("exact_cleanup_stop_verification_required")
             if value.plan != old.plan or value.version != old.version + 1 or old.phase == "done":
                 raise IntegrationRejected("immutable_integration_identity_or_history")
             if (
@@ -238,3 +299,94 @@ class PostgresIntegrationStore:
                 )
             )
             return value
+
+    def claim_cleanup(self, old: IntegrationRecord, owner: UUID) -> IntegrationRecord:
+        if old.cleanup_state != "idle":
+            raise IntegrationConflict("cleanup_already_owned_reconcile_required")
+        return self.save(
+            old,
+            old.model_copy(
+                update={
+                    "version": old.version + 1,
+                    "phase": "cleanup",
+                    "error": None,
+                    "founder_decision": False,
+                    "cleanup_owner": owner,
+                    "cleanup_fence": old.cleanup_fence + 1,
+                    "cleanup_state": "active",
+                }
+            ),
+            ownership_transition="claim",
+        )
+
+    def quarantine_cleanup(self, old: IntegrationRecord) -> IntegrationRecord:
+        if old.cleanup_state == "reconciling":
+            return old
+        if old.cleanup_state != "active":
+            raise IntegrationConflict("cleanup_not_active")
+        return self.save(
+            old,
+            old.model_copy(
+                update={
+                    "version": old.version + 1,
+                    "phase": "blocked",
+                    "error": "cleanup_stop_verification_required",
+                    "cleanup_state": "reconciling",
+                }
+            ),
+            ownership_transition="quarantine",
+        )
+
+    def reconcile_cleanup(
+        self, old: IntegrationRecord, proof: CleanupStopProof
+    ) -> IntegrationRecord:
+        proof = CleanupStopProof.model_validate(proof.model_dump())
+        with queue_transaction(self.engine) as c:
+            now = database_now(c)
+        if (
+            old.cleanup_state != "reconciling"
+            or (proof.operation_id, proof.owner_id, proof.fencing_token, proof.record_version)
+            != (old.plan.operation_id, old.cleanup_owner, old.cleanup_fence, old.version)
+            or not proof.remote_stopped
+            or not proof.local_stopped
+            or not 0 <= (now - proof.observed_at).total_seconds() < 30
+        ):
+            raise IntegrationRejected("exact_cleanup_stop_verification_required")
+        return self.save(
+            old,
+            old.model_copy(
+                update={
+                    "version": old.version + 1,
+                    "cleanup_owner": None,
+                    "cleanup_state": "idle",
+                    "cleanup_stop_proof": proof,
+                    "phase": "blocked",
+                    "error": "cleanup_reconciled",
+                }
+            ),
+            ownership_transition="reconcile",
+        )
+
+    @contextmanager
+    def cleanup_mutation(self, expected: IntegrationRecord) -> Iterator[None]:
+        # Same slot-first order as lease/reconciliation writes. Keep the locks
+        # through the external mutation, not merely through its authorization.
+        with queue_transaction(self.engine) as c:
+            c.execute(
+                select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update()
+            ).one()
+            raw = c.scalar(
+                select(integrations.c.payload)
+                .where(integrations.c.operation_id == expected.plan.operation_id)
+                .with_for_update()
+            )
+            if (
+                raw is None
+                or IntegrationRecord.model_validate(raw) != expected
+                or expected.phase != "cleanup"
+                or expected.cleanup_state != "active"
+                or expected.cleanup_owner is None
+            ):
+                raise IntegrationConflict("stale_cleanup_owner_or_fence")
+            self._guard(c, expected.plan, current=False)
+            yield

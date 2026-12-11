@@ -55,3 +55,24 @@ Migration 0064 follows 0062, with explicit operator upgrade, schema parity and
 immutable history checks. No application startup migration is introduced. Future
 LLM-15 integration must bridge DTOs and reconcile independent migration heads;
 this child does not modify the concurrent development worktree.
+
+REV1 correction adds durable cleanup execution ownership: a unique owner and
+monotonically increasing fence, without expiry-based takeover. Concurrent `run`
+returns active ownership as history; it cannot advance cleanup. Every remote
+source deletion and each local worktree, branch and tracking-ref deletion must
+enter the supplied context guard. It locks the execution slot and exact operation,
+checks owner/fence/version and historical stopped attempts, then holds those
+locks through the destructive call. The typed GitHub adapter must enter this
+context at its conditional mutation boundary; calling it without entering is
+insufficient. Existing atomic route/authority/generation requirements still apply.
+
+Interrupted or ambiguous cleanup retains its owner and confirmed merge. Explicit
+recovery first quarantines that exact owner, fencing further callbacks, then uses
+a trusted StopVerifier-style port to authenticate exact operation/owner/fence/
+quarantine-version and termination of old remote/local destructive execution,
+including outstanding requests. A disconnected database session or an idle snapshot
+is insufficient stop evidence. After verified reconciliation a fresh owner receives
+a strictly higher fence; original merge and generation facts remain immutable.
+A stale coordinator's exception handler can only CAS its own record and cannot
+write or publish over a newer owner. Migration0064_fence follows0064 and protects
+ownership progression/history; legacy active cleanup without identity fails closed.

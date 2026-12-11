@@ -135,7 +135,10 @@ class Boundary:
         permit: IntegrationPermit,
         authorize: Any,
     ) -> None:
-        authorize()
+        with authorize():
+            self._delete(expected)
+
+    def _delete(self, expected: RemoteIntegrationState) -> None:
         if self.race == "replacement":
             self.source = "f" * 40
             self.generation = "replacement"
@@ -292,11 +295,11 @@ def test_adversarial_boundaries_and_recovery(
         assert b.merges == 1
         if failure == "dirty":
             (path / "preserve.txt").unlink()
-            assert app.run(plan).phase == "done" and b.merges == 1
+            assert app.run(plan, cleanup_verifier=Stopped(e)).phase == "done" and b.merges == 1
     else:
         assert b.merges == 1 and result.merge is None
         b.ack_lost = False
-        assert app.run(plan).phase == "done" and b.merges == 1
+        assert app.run(plan, cleanup_verifier=Stopped(e)).phase == "done" and b.merges == 1
 
 
 def test_dev_self_approval_and_substituted_receipt(
@@ -366,7 +369,7 @@ def test_concurrent_claim_and_authority_loss_recovery(queue_engine: Engine, tmp_
     # Cleanup has its own current trusted permission; historical review is provenance,
     # never renewed execution or content-modifying authority.
     b.ack_lost = False
-    assert app.run(plan).phase == "done" and b.merges == 1
+    assert app.run(plan, cleanup_verifier=Stopped(e)).phase == "done" and b.merges == 1
 
 
 def test_lifecycle_invalidation_at_conditional_merge_boundary(
@@ -389,7 +392,7 @@ def test_specific_founder_blocker_preserves_merge_and_status(
 ) -> None:
     from orchestrator.domain.integration_completion import FounderDecisionRequired
 
-    _, plan, b, app = prepared(tmp_path, queue_engine)
+    e, plan, b, app = prepared(tmp_path, queue_engine)
     current = b.current
 
     def decision(plan: IntegrationPlan, action: Any) -> IntegrationPermit:
@@ -402,7 +405,7 @@ def test_specific_founder_blocker_preserves_merge_and_status(
     assert result.merge is not None and result.phase == "blocked"
     assert b.statuses[-1] == ("In Progress", "For approval")
     monkeypatch.setattr(b, "current", current)
-    assert app.run(plan).phase == "done" and b.merges == 1
+    assert app.run(plan, cleanup_verifier=Stopped(e)).phase == "done" and b.merges == 1
 
 
 def test_batch_route_requires_exact_completed_manifest_set(
@@ -437,3 +440,196 @@ def test_same_sha_remote_recreation_after_merge_is_preserved(
     result = app.run(plan)
     assert result.phase == "blocked" and result.merge is not None
     assert b.source == plan.head and b.deletes == 0 and b.merges == 1
+
+
+class Stopped:
+    def __init__(self, e: Environment) -> None:
+        self.e = e
+
+    def verify(self, record: Any) -> Any:
+        from orchestrator.domain.integration_completion import CleanupStopProof
+
+        return CleanupStopProof(
+            operation_id=record.plan.operation_id,
+            owner_id=record.cleanup_owner,
+            fencing_token=record.cleanup_fence,
+            record_version=record.version,
+            remote_stopped=True,
+            local_stopped=True,
+            observed_at=self.e.clock.utcnow(),
+        )
+
+
+def takeover(app: IntegrationCompletion, e: Environment, plan: IntegrationPlan) -> Any:
+    active = app.store.get(plan.operation_id)
+    quarantined = app.store.quarantine_cleanup(active)
+    reconciled = app.store.reconcile_cleanup(quarantined, Stopped(e).verify(quarantined))
+    claimed = app.store.claim_cleanup(reconciled, uuid4())
+    assert claimed.cleanup_fence == active.cleanup_fence + 1
+    assert claimed.merge == active.merge
+    return claimed
+
+
+def test_concurrent_coordinators_cannot_take_active_cleanup(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Event
+
+    _, plan, b, app = prepared(tmp_path, queue_engine)
+    entered, release = Event(), Event()
+    original = b.delete_source_if_current
+
+    def pause(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        assert release.wait(5)
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(b, "delete_source_if_current", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(app.run, plan)
+        try:
+            assert entered.wait(5)
+            active = app.store.get(plan.operation_id)
+            concurrent = pool.submit(app.run, plan).result(timeout=2)
+            assert concurrent == active and b.deletes == 0
+            assert app.store.get(plan.operation_id) == active
+        finally:
+            release.set()
+        assert running.result(timeout=5).phase == "done"
+    assert b.deletes == 1 and b.merges == 1
+
+
+@pytest.mark.parametrize("error", ["stale_guard", "stale_exception"])
+def test_stale_owner_before_remote_delete_cannot_mutate_or_overwrite(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str
+) -> None:
+    e, plan, b, app = prepared(tmp_path, queue_engine)
+    original = b.delete_source_if_current
+    newer: list[Any] = []
+
+    def supersede(*args: Any, **kwargs: Any) -> None:
+        newer.append(takeover(app, e, plan))
+        if error == "stale_exception":
+            raise OSError("stale coordinator error")
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(b, "delete_source_if_current", supersede)
+    result = app.run(plan)
+    assert result == newer[0] == app.store.get(plan.operation_id)
+    assert result.phase == "cleanup" and result.error is None
+    assert result.cleanup_state == "active"
+    assert b.deletes == 0 and b.source == plan.head
+    assert app.run(plan) == result
+
+
+@pytest.mark.parametrize("boundary", [1, 2, 3])
+def test_stale_owner_at_each_local_destructive_boundary(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: int
+) -> None:
+    from contextlib import contextmanager
+
+    e, plan, b, app = prepared(tmp_path, queue_engine)
+    original = app.local.cleanup_if_current
+    git_call = e.h.worktrees._git
+    writes: list[tuple[str, ...]] = []
+    newer: list[Any] = []
+
+    def observe(path: Path, *args: str) -> str:
+        if args[:2] == ("worktree", "remove") or args[:2] == ("update-ref", "-d"):
+            writes.append(args)
+        return git_call(path, *args)
+
+    def fenced(p: Any, m: Any, w: Any, authorize: Any) -> None:
+        calls = 0
+
+        @contextmanager
+        def stale() -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == boundary:
+                newer.append(takeover(app, e, plan))
+            with authorize():
+                yield
+
+        original(p, m, w, stale)
+
+    monkeypatch.setattr(e.h.worktrees, "_git", observe)
+    monkeypatch.setattr(app.local, "cleanup_if_current", fenced)
+    result = app.run(plan)
+    assert result == newer[0] == app.store.get(plan.operation_id)
+    assert len(writes) == boundary - 1  # Only earlier, still-owned boundaries wrote.
+    assert result.merge is not None and b.merges == 1 and b.deletes == 1
+    if boundary == 1:
+        dev = e.h.records.read("dev", dev_identity(e), DEVRecord)
+        assert Path(dev.session.worktree.path).exists()
+    elif boundary == 2:
+        assert git(e.h.repo, "rev-parse", "refs/heads/" + plan.source) == plan.head
+    else:
+        assert git(e.h.repo, "rev-parse", "refs/remotes/origin/" + plan.source) == plan.head
+
+
+def test_interrupted_cleanup_requires_exact_verified_stop_before_restart(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, plan, b, app = prepared(tmp_path, queue_engine)
+    original = b.delete_source_if_current
+
+    class Crash(BaseException):
+        pass
+
+    def crash(*args: Any, **kwargs: Any) -> None:
+        original(*args, **kwargs)
+        raise Crash()
+
+    monkeypatch.setattr(b, "delete_source_if_current", crash)
+    with pytest.raises(Crash):
+        app.run(plan)
+    active = app.store.get(plan.operation_id)
+    assert active.cleanup_state == "active" and active.merge is not None
+    assert app.run(plan) == active and b.deletes == 1
+    quarantined = app.store.quarantine_cleanup(active)
+    proof = Stopped(e).verify(quarantined)
+    for changes in (
+        {"owner_id": uuid4()},
+        {"fencing_token": active.cleanup_fence + 1},
+        {"record_version": active.version},
+        {"remote_stopped": False},
+        {"local_stopped": False},
+        {"observed_at": e.clock.utcnow() - timedelta(seconds=40)},
+    ):
+        with pytest.raises(IntegrationRejected):
+            app.store.reconcile_cleanup(quarantined, proof.model_copy(update=changes))
+        assert app.store.get(plan.operation_id) == quarantined
+    monkeypatch.setattr(b, "delete_source_if_current", original)
+    result = app.run(plan, cleanup_verifier=Stopped(e))
+    assert result.phase == "done" and result.cleanup_fence == active.cleanup_fence + 1
+    assert result.cleanup_stop_proof is not None
+    assert result.merge == active.merge and b.merges == b.deletes == 1
+
+
+def test_mutation_context_serializes_quarantine_with_destructive_action(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import TimeoutError as FutureTimeout
+
+    _, plan, b, app = prepared(tmp_path, queue_engine)
+    newer: list[Any] = []
+
+    def locked(expected: Any, merge: Any, p: Any, permit: Any, authorize: Any) -> None:
+        active = app.store.get(plan.operation_id)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with authorize():
+                future = pool.submit(app.store.quarantine_cleanup, active)
+                with pytest.raises(FutureTimeout):
+                    future.result(timeout=0.1)
+                b._delete(expected)
+            newer.append(future.result(timeout=2))
+
+    monkeypatch.setattr(b, "delete_source_if_current", locked)
+    result = app.run(plan)
+    assert result == newer[0] == app.store.get(plan.operation_id)
+    assert result.cleanup_state == "reconciling" and b.deletes == 1
+    # The in-flight, still-owned remote write finished before quarantine could
+    # commit; every following local write is rejected by the old callback.
+    dev = app.records.read("dev", dev_identity(b.e), DEVRecord)
+    assert Path(dev.session.worktree.path).exists()

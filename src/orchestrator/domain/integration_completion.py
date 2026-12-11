@@ -108,6 +108,16 @@ class CleanupProof(AuthorizationContract):
     observed_at: AwareDatetime
 
 
+class CleanupStopProof(AuthorizationContract):
+    operation_id: UUID
+    owner_id: UUID
+    fencing_token: int = Field(strict=True, gt=0)
+    record_version: int = Field(strict=True, gt=0)
+    remote_stopped: bool
+    local_stopped: bool
+    observed_at: AwareDatetime
+
+
 class IntegrationRecord(AuthorizationContract):
     plan: IntegrationPlan
     version: int = Field(strict=True, gt=0)
@@ -116,11 +126,21 @@ class IntegrationRecord(AuthorizationContract):
     source_generation: str | None = None
     merge: MergeProof | None = None
     cleanup: CleanupProof | None = None
+    cleanup_owner: UUID | None = None
+    cleanup_fence: int = Field(default=0, strict=True, ge=0)
+    cleanup_state: Literal["idle", "active", "reconciling"] = "idle"
+    cleanup_stop_proof: CleanupStopProof | None = None
     error: str | None = None
     founder_decision: bool = False
 
     @model_validator(mode="after")
     def consistent_outcomes(self) -> "IntegrationRecord":
+        if (self.cleanup_state == "idle") != (self.cleanup_owner is None):
+            raise ValueError("exact cleanup owner required while reserved")
+        if self.cleanup_owner is not None and (self.cleanup_fence < 1 or self.merge is None):
+            raise ValueError("cleanup execution requires confirmed merge and fence")
+        if self.phase == "done" and self.cleanup_state != "idle":
+            raise ValueError("completed cleanup must release ownership")
         if self.phase == "merging" and (not self.merge_requested or not self.source_generation):
             raise ValueError("durable merge intent required")
         if self.phase in {"merged", "cleanup", "done"} and self.merge is None:

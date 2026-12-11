@@ -1,12 +1,15 @@
 """Lifecycle-bound merge/cleanup orchestration. LLM-15 owns GitHub/status transports."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from typing import Protocol
+from uuid import uuid4
 
 from orchestrator.domain.handoffs import DEVRecord, REVRecord, WorktreeRecord
 from orchestrator.domain.integration_completion import (
     CleanupProof,
+    CleanupStopProof,
     FounderDecisionRequired,
     IntegrationChecks,
     IntegrationPermit,
@@ -25,6 +28,9 @@ from orchestrator.persistence.integration_completion import (
 from orchestrator.persistence.worktree_records import FileWorktreeRecords
 
 REQUIRED_CHECKS = frozenset({"quality", "tests (3.12.16)", "tests (3.15)"})
+
+
+CleanupGuard = Callable[[], AbstractContextManager[None]]
 
 
 class IntegrationAuthority(Protocol):
@@ -58,8 +64,14 @@ class IntegrationGitHubPort(Protocol):
         merge: MergeProof,
         plan: IntegrationPlan,
         permit: IntegrationPermit,
-        authorize: Callable[[], None],
+        authorize: CleanupGuard,
     ) -> None: ...
+
+
+class CleanupStopVerifier(Protocol):
+    # Trusted internal control port: authenticate actual remote/local stop, never
+    # an agent-supplied receipt or a database connection merely disappearing.
+    def verify(self, record: IntegrationRecord) -> CleanupStopProof: ...
 
 
 class IntegrationLocalPort(Protocol):
@@ -68,7 +80,7 @@ class IntegrationLocalPort(Protocol):
         plan: IntegrationPlan,
         merge: MergeProof,
         worktree: WorktreeRecord,
-        authorize: Callable[[], None],
+        authorize: CleanupGuard,
     ) -> None: ...
     def inspect(
         self, plan: IntegrationPlan, merge: MergeProof, worktree: WorktreeRecord
@@ -202,7 +214,9 @@ class IntegrationCompletion:
     def _save(self, old: IntegrationRecord, **values: object) -> IntegrationRecord:
         return self.store.save(old, old.model_copy(update={"version": old.version + 1, **values}))
 
-    def run(self, plan: IntegrationPlan) -> IntegrationRecord:
+    def run(
+        self, plan: IntegrationPlan, *, cleanup_verifier: CleanupStopVerifier | None = None
+    ) -> IntegrationRecord:
         plan = IntegrationPlan.model_validate(plan.model_dump())
         try:
             record = self.store.get(plan.operation_id)
@@ -217,6 +231,17 @@ class IntegrationCompletion:
         if record.phase == "done":
             self.status.publish(record)
             return record  # Historical completion, no new branch action.
+        if record.cleanup_state != "idle":
+            if cleanup_verifier is None:
+                return record  # An active or orphaned owner is never a retry grant.
+            self._permit(plan, "recover")
+            try:
+                record = self.store.quarantine_cleanup(record)
+                stop_proof = cleanup_verifier.verify(record)
+                self._permit(plan, "recover")
+                record = self.store.reconcile_cleanup(record, stop_proof)
+            except IntegrationConflict:
+                return self.store.get(plan.operation_id)
         try:
             self.status.publish(record)
             if record.merge is None:
@@ -274,15 +299,17 @@ class IntegrationCompletion:
                     )
                 record = self._save(record, phase="merged", merge=proof, error=None)
             assert record.merge is not None
-            record = self._save(record, phase="cleanup", error=None, founder_decision=False)
+            record = self.store.claim_cleanup(record, uuid4())
             assert record.merge is not None
             self.status.publish(record)
             permit = self._permit(plan, "cleanup")
             _, dev, _ = self._receipts(plan, current=False)
 
-            def authorize_cleanup() -> None:
-                self._permit(plan, "cleanup")
-                self.store.validated(plan, current=False)
+            @contextmanager
+            def authorize_cleanup() -> Iterator[None]:
+                with self.store.cleanup_mutation(record):
+                    self._permit(plan, "cleanup")
+                    yield
 
             remote = self._remote(plan)
             if not remote.merged or remote.merge is None:
@@ -322,21 +349,31 @@ class IntegrationCompletion:
             ):
                 raise IntegrationRejected("cleanup_not_verified")
             cleanup_proof = local.model_copy(update={"remote_absent": True})
-            record = self._save(record, phase="done", cleanup=cleanup_proof, error=None)
+            record = self.store.save(
+                record,
+                record.model_copy(
+                    update={
+                        "version": record.version + 1,
+                        "phase": "done",
+                        "cleanup": cleanup_proof,
+                        "error": None,
+                        "cleanup_owner": None,
+                        "cleanup_state": "idle",
+                    }
+                ),
+                ownership_transition="complete",
+            )
         except IntegrationConflict:
-            record = self.store.get(plan.operation_id)  # Competing owner: inspection only.
+            return self.store.get(plan.operation_id)  # Competing owner: inspection only.
         except Exception as exc:
-            latest = self.store.get(plan.operation_id)
-            if latest.phase == "done":
-                raise IntegrationRejected("final_status_publication_unknown") from None
             try:
                 record = self._save(
-                    latest,
+                    record,
                     phase="blocked",
                     error=type(exc).__name__,
                     founder_decision=isinstance(exc, FounderDecisionRequired),
                 )
             except IntegrationConflict:
-                record = self.store.get(plan.operation_id)
+                return self.store.get(plan.operation_id)
         self.status.publish(record)
         return record

@@ -1,6 +1,7 @@
 """Conservative cleanup of exact, stopped, privately owned DEV worktrees."""
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
 
@@ -40,7 +41,7 @@ class GitSourceCleanup:
         plan: IntegrationPlan,
         merge: MergeProof,
         worktree: WorktreeRecord,
-        authorize: Callable[[], None],
+        authorize: Callable[[], AbstractContextManager[None]],
     ) -> None:
         if (
             plan.source in {"main", "develop"}
@@ -81,23 +82,28 @@ class GitSourceCleanup:
                     path, "status", "--porcelain=v1", "--untracked-files=all", "--ignored"
                 ):
                     raise IntegrationRejected("ignored_files_preserved")
-                authorize()
-                self.git._git(self.git.repository, "worktree", "remove", str(path))
+                with authorize():
+                    self.git._git(self.git.repository, "worktree", "remove", str(path))
             elif owners:
                 raise IntegrationRejected("missing_registered_worktree_preserved")
-            authorize()
             if head is not None:
-                self.git._git(
-                    self.git.repository, "update-ref", "-d", "refs/heads/" + plan.source, plan.head
-                )
+                with authorize():
+                    self.git._git(
+                        self.git.repository,
+                        "update-ref",
+                        "-d",
+                        "refs/heads/" + plan.source,
+                        plan.head,
+                    )
             if tracking is not None:
-                self.git._git(
-                    self.git.repository,
-                    "update-ref",
-                    "-d",
-                    "refs/remotes/origin/" + plan.source,
-                    plan.head,
-                )
+                with authorize():
+                    self.git._git(
+                        self.git.repository,
+                        "update-ref",
+                        "-d",
+                        "refs/remotes/origin/" + plan.source,
+                        plan.head,
+                    )
             self._target(plan, merge)
 
     def inspect(
