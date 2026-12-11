@@ -2,9 +2,9 @@
 
 from alembic import context
 
-from orchestrator.persistence import queue_tables  # noqa: F401
-from orchestrator.persistence.authorization_tables import metadata
+from orchestrator.persistence import authorization_tables, queue_tables  # noqa: F401
 from orchestrator.persistence.database import create_database_engine
+from orchestrator.persistence.quota_tables import metadata
 from orchestrator.settings import DatabaseSettings
 
 target_metadata = metadata

@@ -108,3 +108,12 @@ fails closed without releasing a reservation. The decision is a current snapshot
 LLM-49 must integrate checks at dispatch/continuation, not cache it as permission.
 Authenticated founder approval commands remain a control-service boundary; no
 agent-facing approval endpoint or live dispatch is exposed. See [authorization](authorization.md).
+
+
+LLM-46 adds deterministic subscription quota decisions and durable pause/reset
+barriers in migration 0006. All five-hour/weekly windows, the fixed 3% reserve,
+freshness and explicit conservative in-flight/request/granularity bounds must pass.
+Missing data or bounds deny; stop latches retain exact unresolved reservations
+across restart. Funding stays subscription-only. This internal policy never calls
+a provider, dispatches, releases leases or enables paid credits. Future LLM-49 must
+compose the current authorization/lease/quota gates. See [quota policy](quota-policy.md).
