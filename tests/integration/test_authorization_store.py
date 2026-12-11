@@ -1,7 +1,7 @@
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -24,14 +24,20 @@ from orchestrator.persistence.authorization_tables import (
 )
 from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
+from orchestrator.persistence.transactions import database_now
 from tests.integration.test_job_queue import spec
 from tests.unit.test_authorization import exception, manifest
+
+
+def observed_now(engine: Engine) -> datetime:
+    with engine.connect() as c:
+        return database_now(c)
 
 
 def setup(
     engine: Engine, **changes: Any
 ) -> tuple[PostgresAuthorizationStore, ApprovedManifest, JobClaim]:
-    now = datetime.now(UTC)
+    now = observed_now(engine)
     m = manifest(now)
     store = PostgresAuthorizationStore(engine)
     assert store.approve_manifest(m) == m.digest
@@ -109,7 +115,7 @@ def test_new_subissue_and_unlisted_task_never_inherit_parent_approval(
 
 def test_revised_manifest_explicitly_adds_task_and_supersedes_old(queue_engine: Engine) -> None:
     s, m, claim = setup(queue_engine)
-    now = datetime.now(UTC)
+    now = observed_now(queue_engine)
     revised = manifest(
         now,
         batch_id=m.batch_id,
@@ -128,7 +134,7 @@ def test_revised_manifest_explicitly_adds_task_and_supersedes_old(queue_engine: 
 
 
 def test_explicit_revision_authorizes_named_new_task(queue_engine: Engine) -> None:
-    now = datetime.now(UTC)
+    now = observed_now(queue_engine)
     m = manifest(now)
     s = PostgresAuthorizationStore(queue_engine)
     s.approve_manifest(m)
@@ -165,7 +171,7 @@ def test_unavailable_or_invalid_batch_permission_preserves_reservation(
         with queue_engine.begin() as c:
             c.execute(update(jobs).values(batch_id=uuid4()))
     else:
-        original_now = datetime.now(UTC)
+        original_now = observed_now(queue_engine)
         # Exercise authoritative clock validation without mutating immutable
         # approvals or sleeping/exhausting a real execution allowance.
         from unittest.mock import patch
@@ -193,7 +199,7 @@ def test_exceptional_attempt_approval_and_revocation(queue_engine: Engine, effor
     s, m, claim = setup(queue_engine, reasoning=effort)
     with pytest.raises(AuthorizationDenied, match="exceptional_approval_required"):
         s.check_attempt(claim.attempt.identity)
-    e = exception(m, claim.job, claim.attempt, datetime.now(UTC))
+    e = exception(m, claim.job, claim.attempt, observed_now(queue_engine))
     s.approve_exception(e)
     assert s.check_attempt(claim.attempt.identity).exceptional_approval_id == e.approval_id
     s.revoke(e.approval_id)
@@ -256,7 +262,7 @@ def test_database_disconnect_and_lost_commit_ack_never_grant_permission(
 
 def test_revision_race_has_one_winner(queue_engine: Engine) -> None:
     s, m, claim = setup(queue_engine)
-    revision = manifest(datetime.now(UTC), batch_id=m.batch_id, revision=2)
+    revision = manifest(observed_now(queue_engine), batch_id=m.batch_id, revision=2)
 
     def approve() -> str:
         try:
@@ -279,7 +285,7 @@ def test_invalid_identity_denied_before_database(queue_engine: Engine) -> None:
 
 def test_approval_content_revision_and_revocation_are_monotonic(queue_engine: Engine) -> None:
     s, m, claim = setup(queue_engine, reasoning="max")
-    e = exception(m, claim.job, claim.attempt, datetime.now(UTC))
+    e = exception(m, claim.job, claim.attempt, observed_now(queue_engine))
     s.approve_exception(e)
     for table in (manifests, exceptional_approvals):
         with pytest.raises(DBAPIError, match="immutable"):
@@ -301,7 +307,7 @@ def test_exceptional_retry_needs_new_exact_permission(queue_engine: Engine) -> N
     from tests.integration.test_leases import Verifier
 
     s, m, claim = setup(queue_engine, reasoning="max")
-    e = exception(m, claim.job, claim.attempt, datetime.now(UTC))
+    e = exception(m, claim.job, claim.attempt, observed_now(queue_engine))
     s.approve_exception(e)
     assert s.check_attempt(claim.attempt.identity)
     leases = PostgresLeaseStore(queue_engine)
@@ -321,7 +327,7 @@ def test_exceptional_retry_needs_new_exact_permission(queue_engine: Engine) -> N
     with pytest.raises(AuthorizationDenied, match="exceptional_approval_required"):
         s.check_attempt(retry.attempt.identity)
     assert snapshot(queue_engine) == before
-    new = exception(m, retry.job, retry.attempt, datetime.now(UTC))
+    new = exception(m, retry.job, retry.attempt, observed_now(queue_engine))
     s.approve_exception(new)
     assert s.check_attempt(retry.attempt.identity).exceptional_approval_id == new.approval_id
     assert new.approval_id != e.approval_id
@@ -395,7 +401,7 @@ def test_deadline_crossed_during_authorization_rolls_back_allowance(queue_engine
     from orchestrator.persistence.authorization_tables import authorized_attempts
 
     s, m, claim = setup(queue_engine)
-    observed = datetime.now(UTC)
+    observed = observed_now(queue_engine)
     with patch(
         "orchestrator.persistence.authorization.database_now",
         side_effect=[observed, claim.attempt.lease_expires_at],
@@ -410,7 +416,7 @@ def test_deadline_crossed_during_authorization_rolls_back_allowance(queue_engine
 @pytest.mark.parametrize("kind", ["manifest", "exceptional"])
 def test_revoked_approval_cannot_be_deleted_and_reinserted(queue_engine: Engine, kind: str) -> None:
     s, m, claim = setup(queue_engine, reasoning="max")
-    e = exception(m, claim.job, claim.attempt, datetime.now(UTC))
+    e = exception(m, claim.job, claim.attempt, observed_now(queue_engine))
     s.approve_exception(e)
     assert s.check_attempt(claim.attempt.identity)
     table = manifests if kind == "manifest" else exceptional_approvals
@@ -441,7 +447,7 @@ def test_superseded_revision_and_pointer_cannot_be_deleted_or_reset(queue_engine
     from sqlalchemy.dialects.postgresql import insert
 
     s, m, claim = setup(queue_engine)
-    newer = manifest(datetime.now(UTC), batch_id=m.batch_id, revision=2)
+    newer = manifest(observed_now(queue_engine), batch_id=m.batch_id, revision=2)
     s.approve_manifest(newer)
     with queue_engine.connect() as c:
         pointer = dict(c.execute(select(batches)).mappings().one())
@@ -471,7 +477,7 @@ def test_history_truncate_cascade_rejected_without_state_loss(
     queue_engine: Engine, table: str
 ) -> None:
     s, m, claim = setup(queue_engine, reasoning="max")
-    e = exception(m, claim.job, claim.attempt, datetime.now(UTC))
+    e = exception(m, claim.job, claim.attempt, observed_now(queue_engine))
     s.approve_exception(e)
     assert s.check_attempt(claim.attempt.identity)
     before = snapshot(queue_engine)

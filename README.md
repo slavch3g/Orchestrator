@@ -97,7 +97,8 @@ preserving approval/attempt history. The integration test exercises downgrade/re
 test database; never run it against development or hosted data. Provider/worker
 dispatch integration remains disabled and belongs to later tickets.
 Revision `0006` adds persistent subscription quota pause/stop decisions;
-[quota bounds, reset and restart rules](docs/quota-policy.md). No dispatch is enabled.
+[quota bounds, reset and restart rules](docs/quota-policy.md). Revision `0007` adds
+subscription-wide barriers and rejects zero-validity dispatch snapshots. No dispatch is enabled.
 
 ## Structure and checks
 

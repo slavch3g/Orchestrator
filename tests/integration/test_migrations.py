@@ -33,6 +33,7 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
                         "attempt_checkpoints",
                         "authorization_batches",
                         "quota_states",
+                        "subscription_quota_state",
                         "authorized_attempts",
                         "approved_manifests",
                         "exceptional_approvals",
@@ -48,7 +49,7 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
         command.check(config)
         with engine.connect() as connection:
             assert schemas <= set(inspect(connection).get_schema_names())
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0006"
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0007"
             assert connection.execute(
                 text("SELECT slot_id, active_attempt_id FROM orchestration.execution_slot")
             ).one() == (1, None)

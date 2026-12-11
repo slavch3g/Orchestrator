@@ -81,8 +81,11 @@ def decide_quota(
     if observed is not None and telemetry.observed_at < observed:
         return deny("telemetry_out_of_order")
     age = now - telemetry.observed_at
-    if age < timedelta(0) or age > MAX_AGE:
+    if age < timedelta(0) or age >= MAX_AGE:
         return deny("telemetry_stale")
+    # Promote valid observation times even for explicit restriction/unknown data;
+    # invalid/future timestamps never advance the shared watermark.
+    observed = telemetry.observed_at
     if not telemetry.complete or not telemetry.windows:
         return deny("telemetry_unknown")
     if telemetry.ordinary_usage_allowed is not True:
@@ -105,8 +108,6 @@ def decide_quota(
             or w.resets_at > telemetry.observed_at + timedelta(minutes=expected)
         ):
             return deny("windows_inconsistent")
-    # Invalid/future samples must not poison the trusted observation watermark.
-    observed = telemetry.observed_at
     elapsed_resets = [w.resets_at for w in telemetry.windows if w.resets_at <= now]
     if elapsed_resets:
         return deny("reset_requires_refresh", max(elapsed_resets))
@@ -118,12 +119,6 @@ def decide_quota(
             raise ValueError
     except (ValidationError, ValueError, TypeError, AttributeError):
         return deny("consumption_unknown")
-    if resume is not None and now < resume:
-        return result("stop" if context.operation == "continue" else "pause", "awaiting_reset")
-    if resume is not None and telemetry.observed_at < resume:
-        return deny("reset_requires_refresh")
-    if refresh is not None and telemetry.observed_at < refresh:
-        return deny("refresh_required")
     blocked = []
     exhausted = False
     for w in telemetry.windows:
@@ -145,6 +140,12 @@ def decide_quota(
             exhausted = exhausted or w.used_percent >= 100
     if blocked:
         return deny("quota_exhausted" if exhausted else "reserve_reached", max(blocked))
+    if resume is not None and now < resume:
+        return result("stop" if context.operation == "continue" else "pause", "awaiting_reset")
+    if resume is not None and telemetry.observed_at < resume:
+        return deny("reset_requires_refresh")
+    if refresh is not None and telemetry.observed_at <= refresh:
+        return deny("refresh_required")
     # Clearing a pause needs fresh post-barrier telemetry, never merely a timer.
     resume = refresh = None
     if context.reservation == "reconciling":

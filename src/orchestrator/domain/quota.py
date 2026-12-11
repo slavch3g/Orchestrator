@@ -49,6 +49,7 @@ QuotaReason = Literal[
     "telemetry_unknown",
     "telemetry_stale",
     "telemetry_out_of_order",
+    "telemetry_conflict",
     "subscription_unavailable",
     "provider_restricted",
     "windows_inconsistent",
@@ -78,6 +79,14 @@ class QuotaDecision(QuotaContract):
     reconciliation_required: bool
     funding_mode: Literal["subscription"] = "subscription"
     metered_fallback: Literal[False] = False
+
+    @model_validator(mode="after")
+    def positive_dispatch_validity(self) -> "QuotaDecision":
+        if self.action == "dispatch" and (
+            self.valid_until is None or self.valid_until <= self.evaluated_at
+        ):
+            raise ValueError("dispatch must have positive remaining validity")
+        return self
 
 
 class QuotaContext(QuotaContract):
@@ -109,3 +118,10 @@ class QuotaRejected(Exception):
 
 class QuotaUnavailable(Exception):
     """No authoritative control data/commit outcome. Stop locally and reconcile."""
+
+
+class SubscriptionQuotaState(QuotaContract):
+    subscription_id: Literal[1] = 1
+    version: int = Field(strict=True, ge=0)
+    decision: QuotaDecision | None = None
+    observation_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")

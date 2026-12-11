@@ -16,7 +16,7 @@ Reset timestamps must follow observation, fit the declared duration and remain i
 the future. A passed reset requires a new sample, never an assumed zero usage.
 
 Telemetry must be complete, ordinary included usage explicitly available, and free
-of provider restrictions. Observations must be at most 30 seconds old, not from the
+of provider restrictions. Observations must be strictly less than 30 seconds old, not from the
 future and not older than the persisted observation watermark. Invalid runtime
 values, unknown telemetry or unavailable control data fail closed. No clock-skew
 allowance silently makes future observations valid.
@@ -87,3 +87,39 @@ out-of-order observations, persistent barriers, separate-process restart, compet
 reservations, stale owners, exact verified retry, stop-latch erasure/reset attacks,
 late writes, DB disconnect/commit ambiguity and downgrade safety. No live provider
 or paid model request is used by these tests.
+
+
+## Subscription-wide protection — correction 1
+
+Migration 0007 adds one fixed subscription_quota_state singleton for V1, separate
+from job quota_states and exact-attempt stop latches. All assessments lock the
+existing execution slot and shared subscription row before job state. Observation
+watermarks, reset eligibility and refresh barriers are shared by every job, new
+job, re-enqueue and process after restart. Job expiry, terminal state, availability
+or reservation status never supplies or clears subscription quota evidence.
+The subscription assessment uses a neutral context, then the job assessment must
+honor both the shared barriers and its own lifecycle/stop constraints.
+
+Canonical hashes detect contradictory observations with the same timestamp;
+UTC normalization and scope sorting make window ordering immaterial. Contradictions
+fail closed, preserving the more restrictive computed reset barrier. Freshness
+and out-of-order checks precede watermark advancement; invalid/future samples do
+not poison it. Restriction/unknown observations establish a shared refresh barrier,
+and recovery requires a strictly newer observation. Replayed positive data cannot
+clear it. Newly exhausted windows can extend an already-active reset pause.
+
+Legacy 0006 job barriers are conservatively merged at upgrade and require fresh
+subscription evidence; no positive authorization is inferred from old job state.
+The shared singleton cannot be deleted/truncated through normal DML and version,
+evaluation time and observation watermark cannot move backwards. Isolated test
+owner cleanup resets the singleton explicitly inside the guarded transaction.
+No subscription/account registry or cross-project routing is introduced.
+
+Telemetry age == 30 seconds is expired. Domain and SQL checks reject dispatch
+snapshots with valid_until <= evaluated_at. Both subscription and job dispatch
+snapshots must still have valid_until > the final authoritative DB-time recheck.
+If a late write crosses either boundary, only a denial correction is persisted;
+no expired positive correction is returned. Persisted decisions remain audit
+snapshots that can subsequently expire, so callers must check validity at use time.
+These protections do not replace current authorization, fencing, reconciliation
+or the fixed 3% reserve, and do not enable live/metered dispatch.

@@ -99,7 +99,9 @@ def test_exact_reserve_and_inflight_rounding_boundaries(
         )
 
 
-@pytest.mark.parametrize(("age", "action"), [(30, "dispatch"), (30.0001, "pause"), (-0.1, "pause")])
+@pytest.mark.parametrize(
+    ("age", "action"), [(29.999999, "dispatch"), (30, "pause"), (30.0001, "pause"), (-0.1, "pause")]
+)
 def test_telemetry_freshness_boundary(age: float, action: str) -> None:
     s = telemetry(NOW - timedelta(seconds=age))
     assert decide_quota(context(), s, bounds(s), NOW).action == action

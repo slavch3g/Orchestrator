@@ -1,6 +1,6 @@
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -17,7 +17,7 @@ from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.leases import PostgresLeaseStore
 from orchestrator.persistence.quota import PostgresQuotaStore
 from orchestrator.persistence.transactions import database_now
-from tests.integration.test_authorization_store import snapshot
+from tests.integration.test_authorization_store import observed_now, snapshot
 from tests.integration.test_job_queue import spec
 from tests.integration.test_leases import Verifier
 from tests.unit.test_quota_policy import bounds, telemetry, usage
@@ -33,7 +33,7 @@ def queued(
 
 def test_paused_state_survives_separate_process_and_never_claims(queue_engine: Engine) -> None:
     q, s, job = queued(queue_engine)
-    data = usage(telemetry(datetime.now(UTC)), primary=99)
+    data = usage(telemetry(observed_now(queue_engine)), primary=99)
     before = snapshot(queue_engine)
     state = s.check_job(job.job_id, data, bounds(data))
     assert state.decision.action == "pause" and state.decision.resume_after
@@ -69,7 +69,7 @@ finally: e.dispose()
 
 
 def test_reset_requires_fresh_data_then_eligibility_without_claim(queue_engine: Engine) -> None:
-    now = datetime.now(UTC)
+    now = observed_now(queue_engine)
     q, s, job = queued(queue_engine, expires_at=now + timedelta(days=4))
     data = usage(telemetry(now), primary=99)
     state = s.check_job(job.job_id, data, bounds(data))
@@ -77,7 +77,10 @@ def test_reset_requires_fresh_data_then_eligibility_without_claim(queue_engine: 
     later = state.decision.resume_after + timedelta(seconds=1)
     with patch("orchestrator.persistence.quota.database_now", return_value=later):
         assert s.check_job(job.job_id, None, None).decision.action == "pause"
-        fresh = telemetry(later)
+    with patch(
+        "orchestrator.persistence.quota.database_now", return_value=later + timedelta(seconds=1)
+    ):
+        fresh = telemetry(later + timedelta(seconds=1))
         resumed = s.check_job(job.job_id, fresh, bounds(fresh))
     assert resumed.decision.action == "dispatch"
     persisted = q.get_job(job.job_id)
@@ -136,7 +139,7 @@ def test_other_job_cannot_dispatch_while_reservation_held(queue_engine: Engine) 
     claim = q.claim("worker", uuid4())
     assert claim
     second = q.enqueue(spec(issue_id="LLM-46"))
-    data = telemetry(datetime.now(UTC))
+    data = telemetry(observed_now(queue_engine))
     before = snapshot(queue_engine)
     assert s.check_job(second.job_id, data, bounds(data)).decision.action == "defer"
     assert snapshot(queue_engine) == before
@@ -192,7 +195,7 @@ def test_db_disconnect_and_ambiguous_commit_fail_closed(queue_engine: Engine) ->
 
 def test_late_db_write_cannot_return_expired_dispatch(queue_engine: Engine) -> None:
     q, s, job = queued(queue_engine)
-    data = telemetry(datetime.now(UTC))
+    data = telemetry(observed_now(queue_engine))
     with patch(
         "orchestrator.persistence.quota.database_now",
         side_effect=[data.observed_at, data.observed_at + timedelta(seconds=31)],
