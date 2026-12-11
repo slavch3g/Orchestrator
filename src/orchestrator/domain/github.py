@@ -35,7 +35,7 @@ class GitHubGrant(IntakeContract):
     repository: str
     actor_role: Literal["DEV", "REV", "CONTROL"]
     credential_subject: str = Field(min_length=1, max_length=100)
-    actions: frozenset[Literal["open_pr", "inspect", "squash", "cleanup"]]
+    actions: frozenset[Literal["open_pr", "inspect", "squash", "cleanup", "recover"]]
     route: RoutePlan
     head_sha: Sha
     base_sha: Sha
@@ -158,6 +158,12 @@ class CleanupEvidence(IntakeContract):
     local_verified_absent: bool
     checkpoint: str = Field(max_length=4000)
     manifest_refresh_required: bool = False
+    observed_remote_absent: bool | None = None
+    observed_local_absent: bool | None = None
+    final_verified_at: AwareDatetime | None = None
+    operation_id: UUID | None = None
+    manifest: ManifestReference | None = None
+    cleanup_attempt_id: str | None = None
 
 
 class IntegrationResult(IntakeContract):

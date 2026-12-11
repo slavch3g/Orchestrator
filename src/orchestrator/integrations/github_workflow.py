@@ -19,6 +19,7 @@ from orchestrator.domain.linear_sync import (
     IssueProjection,
     SyncResult,
 )
+from orchestrator.integrations.github import CurrentGitHubAuthority
 from orchestrator.integrations.linear_sync import CurrentSyncRecords, LinearSyncAdapter
 
 
@@ -37,8 +38,10 @@ class SyncGitHubWorkflow:
         writer: WorkflowRecordsWriter,
         sync: LinearSyncAdapter,
         clock: Callable[[], datetime],
+        authority: CurrentGitHubAuthority,
     ) -> None:
         self._source, self._writer, self._sync, self._clock = source, writer, sync, clock
+        self._authority = authority
 
     def _current(self, grant: GitHubGrant) -> AuthorizedIssueProjection:
         current = self._source.current(grant.identity)
@@ -101,12 +104,33 @@ class SyncGitHubWorkflow:
             raise GitHubRejected("confirmed exact-candidate workflow verification required")
 
     def _publish(
-        self, current: AuthorizedIssueProjection, proposed: IssueProjection, grant: GitHubGrant
+        self,
+        current: AuthorizedIssueProjection,
+        proposed: IssueProjection,
+        grant: GitHubGrant,
+        *,
+        recovery: bool = False,
+        final: CleanupEvidence | None = None,
     ) -> SyncResult:
         proposed = canonical_projection(proposed)
         old = canonical_projection(current.projection)
         validate_history(old, proposed)
-        desired_state(proposed)
+        status, _ = desired_state(proposed)
+        if status == "Done":
+            if final is None:
+                if proposed != old:
+                    raise GitHubRejected("fresh final cleanup evidence required before Done")
+                # No projection write from cached completion. Explicit recovery or
+                # cleanup_finished supplies final scoped verification for writes.
+                self._sync.verify_synchronized(grant.identity, grant.manifest)
+                return SyncResult(
+                    changed=False,
+                    status="Done",
+                    phase=None,
+                    observed_content_sha256=current.grant.approved_content_sha256,
+                    manifest_refresh_required=False,
+                )
+            self._validate_final(grant, final, "recover" if recovery else "cleanup")
         if proposed != old:
             if self._current(grant) != current or not self._writer.compare_and_record(
                 current, proposed, grant
@@ -114,6 +138,8 @@ class SyncGitHubWorkflow:
                 raise GitHubRejected(
                     "workflow history changed; verified GitHub fact remains pending reconciliation"
                 )
+        if recovery:
+            return self._sync.recover(grant.identity, grant.manifest)
         return self._sync.reconcile(grant.identity, grant.manifest)
 
     def merged(
@@ -171,6 +197,103 @@ class SyncGitHubWorkflow:
             }
         )
         return self._publish(current, proposed, grant)
+
+    def recover(self, grant: GitHubGrant, evidence: CleanupEvidence) -> SyncResult:
+        """Replay only durable facts; no merge/cleanup intent or authorization creation."""
+        from orchestrator.application.github import validate_grant
+
+        validate_grant(grant, "recover", self._clock())
+        self._merge_scope(grant, evidence.merge)
+        if self._authority.current(grant.identity, grant.operation_id) != grant:
+            raise GitHubRejected("recovery authority changed")
+        current = self._current(grant)
+        if not current.grant.allow_recovery:
+            raise GitHubRejected("explicit current metadata recovery authority required")
+        old = canonical_projection(current.projection)
+        proof = old.integration
+        merge = evidence.merge
+        if (
+            old.stage != "merged"
+            or proof is None
+            or not proof.merged()
+            or (proof.head_sha, proof.base_sha, proof.merge_sha)
+            != (merge.head_sha, merge.base_sha, merge.merge_sha)
+            or old.pending_decision_id is not None
+            or old.pending_decision
+        ):
+            raise GitHubRejected("recovery requires exact already-recorded merge facts")
+        if (
+            proof.cleanup_attempt_id is not None
+            and proof.cleanup_attempt_id != grant.cleanup_attempt_id
+        ):
+            raise GitHubRejected("recovery cleanup attempt mismatch")
+        desired_state(old)
+        if proof.complete():
+            if proof.cleanup_attempt_id != grant.cleanup_attempt_id:
+                raise GitHubRejected("recovery cleanup attempt mismatch")
+            if evidence.remote_verified_absent and evidence.local_verified_absent:
+                self._validate_final(grant, evidence, "recover")
+            else:
+                invalidated = old.model_copy(
+                    update={
+                        "revision": old.revision + 1,
+                        "cleanup_activity": "blocked",
+                        "integration": proof.model_copy(
+                            update={
+                                "remote_cleanup_verified": False,
+                                "local_cleanup_verified": False,
+                            }
+                        ),
+                    }
+                )
+                return self._publish(current, invalidated, grant, recovery=True)
+        # Reconciliation rechecks persisted history and mirror integrity, fencing
+        # old pending writers. Changed acceptance still requires explicit refresh.
+        return self._sync.recover(grant.identity, grant.manifest)
+
+    def _merge_scope(self, grant: GitHubGrant, merge: SquashEvidence) -> None:
+        fresh(merge.observed_at, self._clock())
+        if (
+            (
+                merge.repository,
+                merge.pr_number,
+                merge.source_branch,
+                merge.target_branch,
+                merge.head_sha,
+                merge.base_sha,
+            )
+            != (
+                grant.repository,
+                grant.pr_number,
+                grant.route.head_branch,
+                grant.route.base_branch,
+                grant.head_sha,
+                grant.base_sha,
+            )
+            or merge.merge_parent_sha != grant.base_sha
+            or merge.head_tree_sha != merge.merge_tree_sha
+            or not merge.target_contains_merge
+        ):
+            raise GitHubRejected("final workflow merge scope/provenance mismatch")
+
+    def _validate_final(
+        self, grant: GitHubGrant, evidence: CleanupEvidence, action: str = "cleanup"
+    ) -> None:
+        from orchestrator.application.github import validate_grant
+
+        self._merge_scope(grant, evidence.merge)
+        if evidence.final_verified_at is None or (
+            evidence.operation_id,
+            evidence.manifest,
+            evidence.cleanup_attempt_id,
+        ) != (grant.operation_id, grant.manifest, grant.cleanup_attempt_id):
+            raise GitHubRejected("fresh final scoped cleanup evidence required")
+        fresh(evidence.final_verified_at, self._clock())
+        validate_grant(grant, action, self._clock())
+        if self._authority.current(grant.identity, grant.operation_id) != grant:
+            raise GitHubRejected("final cleanup authority changed")
+        if not (evidence.remote_verified_absent and evidence.local_verified_absent):
+            raise GitHubRejected("final cleanup absence not verified")
 
     def cleanup_started(self, grant: GitHubGrant, merge: SquashEvidence) -> tuple[bool, SyncResult]:
         current = self._current(grant)
@@ -231,18 +354,40 @@ class SyncGitHubWorkflow:
         if record is None:
             raise GitHubRejected("recorded cleanup intent required")
         passed = evidence.remote_verified_absent and evidence.local_verified_absent
+        if passed:
+            self._validate_final(grant, evidence)
         outcome = "passed" if passed else "failed"
         if record.outcome is not None:
             if record.outcome != outcome:
-                raise GitHubRejected("terminal cleanup outcome cannot be rewritten")
-            return self._publish(current, old, grant)
+                if record.outcome != "passed" or passed:
+                    raise GitHubRejected("terminal cleanup outcome cannot be rewritten")
+                invalidated = old.model_copy(
+                    update={
+                        "revision": old.revision + 1,
+                        "cleanup_activity": "blocked",
+                        "integration": proof.model_copy(
+                            update={
+                                "remote_cleanup_verified": False,
+                                "local_cleanup_verified": False,
+                            }
+                        ),
+                    }
+                )
+                return self._publish(current, invalidated, grant)
+            return self._publish(current, old, grant, final=evidence if passed else None)
         # No worker timing/model was supplied by these workflow ports. Preserve
         # unknown measurement rather than manufacturing duration from status.
         finished = record.model_copy(
             update={
                 "revision": record.revision + 1,
                 "outcome": outcome,
-                "evidence": (*record.evidence, evidence.checkpoint),
+                "evidence": (
+                    *record.evidence,
+                    evidence.checkpoint,
+                    f"Observed remote absent={evidence.observed_remote_absent}; "
+                    f"local absent={evidence.observed_local_absent}; "
+                    f"final scoped verification={evidence.final_verified_at}",
+                ),
             }
         )
         proposed = old.model_copy(
@@ -263,4 +408,4 @@ class SyncGitHubWorkflow:
                 ),
             }
         )
-        return self._publish(current, proposed, grant)
+        return self._publish(current, proposed, grant, final=evidence if passed else None)

@@ -10,7 +10,7 @@ from orchestrator.domain.intake import acceptance_content_digest
 from orchestrator.domain.linear_sync import AuthorizedIssueProjection, IssueProjection
 from orchestrator.integrations.github_workflow import SyncGitHubWorkflow
 from orchestrator.integrations.linear_sync import LinearSyncAdapter
-from tests.unit.test_github_operations import GitHub, grant
+from tests.unit.test_github_operations import Authority, GitHub, grant
 from tests.unit.test_linear_sync import (
     IDENTITY,
     NOW,
@@ -96,7 +96,8 @@ def test_bridge_uses_persisted_sync_exact_evidence_cleanup_lifecycle_and_explici
         update={"route": permission.route.model_copy(update={"head_branch": "llm-55-linear-sync"})}
     )
     records = Records(source)
-    bridge = SyncGitHubWorkflow(source, records, sync, lambda: NOW)
+    authority = Authority()
+    bridge = SyncGitHubWorkflow(source, records, sync, lambda: NOW, authority)
     with pytest.raises(SyncConflict, match="persisted"):
         bridge.preflight(permission, evidence)
     assert sync.reconcile(IDENTITY, permission.manifest).manifest_refresh_required
@@ -137,8 +138,16 @@ def test_bridge_uses_persisted_sync_exact_evidence_cleanup_lifecycle_and_explici
     bridge.cleanup_started(permission, merge)
     permission = approve(source, client, permission)
     complete = partial.model_copy(
-        update={"local_verified_absent": True, "checkpoint": "both verified"}
+        update={
+            "local_verified_absent": True,
+            "checkpoint": "both verified",
+            "final_verified_at": NOW,
+            "operation_id": permission.operation_id,
+            "manifest": permission.manifest,
+            "cleanup_attempt_id": permission.cleanup_attempt_id,
+        }
     )
+    authority.value = permission
     result = bridge.cleanup_finished(permission, complete)
     assert result.status == "Done" and result.phase is None and result.manifest_refresh_required
     assert source.value.projection.integration.cleanup_attempt_id == "cleanup-next"
@@ -161,7 +170,8 @@ def test_workflow_facts_cannot_bypass_authoritative_review_or_pending_decisions(
     )
     sync = LinearSyncAdapter(source, client, lambda: NOW, client.checkpoints)
     records = Records(source)
-    bridge = SyncGitHubWorkflow(source, records, sync, lambda: NOW)
+    authority = Authority()
+    bridge = SyncGitHubWorkflow(source, records, sync, lambda: NOW, authority)
     source.advance(
         stage="approval",
         pending_decision="Unresolved exact scope",

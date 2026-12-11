@@ -97,7 +97,7 @@ def validate_grant(grant: GitHubGrant, action: str, now: datetime) -> None:
         or grant.repository != ORCHESTRATOR_REPOSITORY
         or action not in grant.actions
         or not grant.valid_from <= now < grant.expires_at
-        or not grant.content_authorization_current
+        or (action != "recover" and not grant.content_authorization_current)
         or not Path(grant.worktree).is_absolute()
         or not 0 < (grant.expires_at - grant.valid_from).total_seconds() <= 1800
     ):

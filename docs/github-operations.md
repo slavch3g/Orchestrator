@@ -135,3 +135,33 @@ No new migration is introduced here. The mandatory future reconciliation of
 full round-trip/parity and independent integrated parent review before develop.
 Shared overlaps: route script/tests, AGENTS, README and architecture, plus existing
 migration reconciliation files. The left worktree and Fiezy remain untouched.
+
+
+### Explicit workflow recovery and final cleanup verification
+
+A workflow CAS is authoritative even when Linear projection publication fails.
+A separate, current `recover` GitHub grant and `allow_recovery` synchronization
+permission authorize `recover_workflow` to replay only already-recorded exact
+head/base/merge facts. Recovery performs read-only GitHub/local inspection and
+never merges or deletes branches, creates an execution grant, or refreshes an
+acceptance digest. Existing pending checkpoint generations remain fenced;
+advancing a pending intent requires immutable-history validation and retains its
+last confirmed mirror anchor. Deleted/corrupted managed history still fails.
+The resulting full description digest must be explicitly approved in a new
+manifest before further execution or cleanup operations.
+
+Cleanup success requires fresh final PR/squash, remote/local absence, target
+safety, dependency and exact-operation authority readback. A rejected or failed
+readback clears current verification, while partial observed absence remains
+separate audit evidence. The workflow bridge independently checks final evidence
+scope/freshness and current operation authority before recording success. Its
+trusted records writer must serialize authority validation with the CAS for new
+operations/success; closing an already-authorized failed attempt records audit
+facts without granting a new action. Historical passed attempts remain immutable
+when current cleanup verification is invalidated. Recovery of a pending Done
+projection requires fresh final verification; unsafe state publishes a blocked
+projection while preserving historical outcomes.
+
+The mandatory `0055_sync_checkpoints` reconciliation with the scheduler migration
+chain remains a future parent integration gate. No scheduler integration or live
+synchronization activation is included.

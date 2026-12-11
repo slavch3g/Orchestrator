@@ -306,6 +306,9 @@ class Local:
 
 
 class Workflow:
+    def recover(self, permission: GitHubGrant, evidence: CleanupEvidence) -> SyncResult:
+        return synchronized()
+
     def __init__(self) -> None:
         self.states: dict[str, str] = {}
         self.results: list[CleanupEvidence] = []

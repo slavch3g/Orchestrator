@@ -82,6 +82,8 @@ class LocalCleanupPort(Protocol):
 
 
 class GitHubWorkflowPort(Protocol):
+    def recover(self, grant: GitHubGrant, evidence: CleanupEvidence) -> SyncResult: ...
+
     def preflight(self, grant: GitHubGrant, review: ReviewEvidence) -> None: ...
     def merged(
         self, grant: GitHubGrant, merge: SquashEvidence, review: ReviewEvidence
@@ -207,6 +209,63 @@ class GitHubOperationsAdapter:
             raise GitHubRejected("local source differs from reviewed squash content")
         return state
 
+    def _final_cleanup(
+        self, grant: GitHubGrant, merge: SquashEvidence, action: str
+    ) -> CleanupEvidence:
+        pr = self._github.pr(merge.pr_number)
+        validate_pr(pr, grant, self._clock())
+        actual = self._github.squash_evidence(pr)
+        validate_squash(actual, pr, self._clock())
+        if (
+            actual.model_dump(exclude={"observed_at"}) != merge.model_dump(exclude={"observed_at"})
+            or pr.state != "merged"
+        ):
+            raise GitHubRejected("final merge readback changed")
+        state = self._local_state(grant, merge)
+        remote = self._github.branch_sha(merge.source_branch) is None
+        local = not state.exists and not state.tracking_exists
+        if self._github.source_dependencies(merge.source_branch):
+            raise GitHubRejected("final source dependencies changed")
+        self._unchanged(grant, action)
+        return CleanupEvidence(
+            merge=merge,
+            remote_verified_absent=remote,
+            local_verified_absent=local,
+            observed_remote_absent=remote,
+            observed_local_absent=local,
+            final_verified_at=self._clock(),
+            operation_id=grant.operation_id,
+            manifest=grant.manifest,
+            cleanup_attempt_id=grant.cleanup_attempt_id,
+            checkpoint="fresh final scoped cleanup readback",
+        )
+
+    def recover_workflow(
+        self, identity: IssueIdentity, manifest: ManifestReference, operation_id: UUID
+    ) -> SyncResult:
+        grant = self._grant(identity, manifest, operation_id, "recover")
+        if grant.pr_number is None:
+            raise GitHubRejected("exact recovery PR required")
+        pr = self._github.pr(grant.pr_number)
+        validate_pr(pr, grant, self._clock())
+        merge = self._github.squash_evidence(pr)
+        validate_squash(merge, pr, self._clock())
+        if pr.state != "merged":
+            raise GitHubRejected("recovery requires merged PR")
+        # This path never invokes merge or branch deletion. Even completed facts
+        # need fresh scoped absence evidence before a Done projection is replayed.
+        try:
+            evidence = self._final_cleanup(grant, merge, "recover")
+        except (GitHubRejected, OSError, ConnectionError) as error:
+            evidence = CleanupEvidence(
+                merge=merge,
+                remote_verified_absent=False,
+                local_verified_absent=False,
+                checkpoint=f"Recovery final verification failed: {error}",
+            )
+        self._unchanged(grant, "recover")
+        return self._workflow.recover(grant, evidence)
+
     def cleanup(
         self, identity: IssueIdentity, manifest: ManifestReference, operation_id: UUID
     ) -> CleanupEvidence:
@@ -238,11 +297,16 @@ class GitHubOperationsAdapter:
         remote = False
         local = False
         messages = []
+        observed_remote = None
+        observed_local = None
+        final = None
         try:
             remote_sha = self._github.branch_sha(merge.source_branch)
             remote = remote_sha is None
+            observed_remote = remote
             state = self._local_state(grant, merge)
             local = not state.exists and not state.tracking_exists
+            observed_local = local
             if self._github.source_dependencies(merge.source_branch):
                 raise GitHubRejected("live source PR/dependency must be preserved")
             if remote_sha is not None and remote_sha != merge.head_sha:
@@ -256,6 +320,7 @@ class GitHubOperationsAdapter:
                 except (OSError, ConnectionError):
                     messages.append("remote deletion acknowledgement missing")
             remote = self._github.branch_sha(merge.source_branch) is None
+            observed_remote = remote
             if remote:
                 self._unchanged(grant, "cleanup")
                 state = self._local_state(grant, merge)
@@ -266,14 +331,22 @@ class GitHubOperationsAdapter:
                         messages.append("local cleanup acknowledgement missing")
                 observed = self._local_state(grant, merge)
                 local = not observed.exists and not observed.tracking_exists
-        except GitHubRejected as error:
+                observed_local = local
+            final = self._final_cleanup(grant, merge, "cleanup")
+            remote, local = final.remote_verified_absent, final.local_verified_absent
+        except (GitHubRejected, OSError, ConnectionError) as error:
+            remote = local = False
             messages.append(str(error))
-        if not active and not (remote and local):
-            raise GitHubRejected("prior completed cleanup no longer verified")
         result = CleanupEvidence(
             merge=merge,
             remote_verified_absent=remote,
             local_verified_absent=local,
+            observed_remote_absent=observed_remote,
+            observed_local_absent=observed_local,
+            final_verified_at=final.final_verified_at if final else None,
+            operation_id=grant.operation_id if final else None,
+            manifest=grant.manifest if final else None,
+            cleanup_attempt_id=grant.cleanup_attempt_id if final else None,
             checkpoint="; ".join(messages)
             or (
                 "cleanup verified"
@@ -281,7 +354,22 @@ class GitHubOperationsAdapter:
                 else "cleanup incomplete; retry needs fresh bounded attempt"
             ),
         )
-        sync = self._workflow.cleanup_finished(grant, result)
+        try:
+            sync = self._workflow.cleanup_finished(grant, result)
+        except GitHubRejected as error:
+            if not (result.remote_verified_absent and result.local_verified_absent):
+                raise
+            # A final bridge/control rejection cannot leave cached success in
+            # publication. Preserve only observed partial facts in the audit.
+            result = result.model_copy(
+                update={
+                    "remote_verified_absent": False,
+                    "local_verified_absent": False,
+                    "final_verified_at": None,
+                    "checkpoint": f"Final workflow revalidation rejected: {error}",
+                }
+            )
+            sync = self._workflow.cleanup_finished(grant, result)
         return result.model_copy(
             update={"manifest_refresh_required": sync.manifest_refresh_required}
         )
