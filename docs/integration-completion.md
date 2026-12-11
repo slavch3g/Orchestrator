@@ -19,7 +19,9 @@ write. Settled, exact DEV/REV attempts and private handoff digests are rechecked
 fresh successful push and PR checks must match both commits and the current
 route generation. A retarget after review requires another independent review.
 
-The typed GitHub port belongs to LLM-15. It must authenticate observations and
+The typed GitHub transport belongs to LLM-15. Correction B supplies the
+[orchestration binding](orchestration-github.md) without another cleanup owner.
+It must authenticate observations and
 serialize exact head, base, route, authority, branch generation and dependency
 preconditions at conditional merge/delete boundaries. A native head-only merge
 or unconditional branch deletion is insufficient. Unsupported transports must
@@ -54,7 +56,9 @@ intent blocks its source/target until trusted reconciliation, not a second merge
 Migration 0064 follows 0062, with explicit operator upgrade, schema parity and
 immutable history checks. No application startup migration is introduced. Future
 LLM-15 integration must bridge DTOs and reconcile independent migration heads;
-this child does not modify the concurrent development worktree.
+the concurrent development worktree remains untouched. Correction B joins both
+accepted heads through new no-op revision0065_parent_integration; no accepted
+migration is rewritten.
 
 REV1 correction adds durable cleanup execution ownership: a unique owner and
 monotonically increasing fence, without expiry-based takeover. Concurrent `run`
@@ -76,3 +80,14 @@ a strictly higher fence; original merge and generation facts remain immutable.
 A stale coordinator's exception handler can only CAS its own record and cannot
 write or publish over a newer owner. Migration0064_fence follows0064 and protects
 ownership progression/history; legacy active cleanup without identity fails closed.
+
+
+Correction B binds the existing GitHub facade to the coordinator via
+`orchestration_port(identity, plan, transport)`. The transport must be the same
+scoped object and implement the additional serialized generation/guard methods;
+legacy DTOs or native head-only writes cannot substitute for them. The coordinator
+continues to own all durable merge intent, cleanup owner/fence and stop recovery.
+The real `GitSourceCleanup` remains the local port, including each separate
+worktree/ref mutation guard. Existing Linear/status synchronization remains a
+mandatory trusted port; the binding retains LLM-15 workflow preflight and never
+creates grants or marks missing cleanup as Done.

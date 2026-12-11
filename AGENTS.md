@@ -113,10 +113,11 @@ exceptional work without flattening/downgrading. Supervised nested branching rem
   upstream. A final batch PR targets develop after full batch checks/review.
   Child success does not authorize the next child or parent integration. No direct
   integration pushes; creating the parent at its validated base is permitted.
-  LLM-11 is integrated and cleaned up. Current LLM-13 child
-  `llm-61-correction-lifecycle` targets only `llm-13-orchestration`, created from validated
-  develop. Other LLM-13 children need separate authorization; parent completion
-  requires their integration, full regression, independent REV and its own merge/cleanup.
+  LLM-11 and the original LLM-13 children are integrated and cleaned up.
+  Current authorized Correction B `llm-13-integration-correction-b` targets only
+  `llm-13-orchestration`, from verified parent9ae84127. Correction A PR23 is merged
+  and cleaned up. Other children require separate authorization; parent completion
+  requires integrated regression, independent REV and its own merge/cleanup.
   LLM-56 is merged and cleaned up. LLM-58 adds internal
   [worktree/handoff provenance](docs/worktree-handoffs.md); trusted control records
   stay outside agent worktrees, and UUIDs/reports alone never prove independence.
@@ -286,8 +287,11 @@ automatically substantive debugging. Clear phase after completed integration.
   model comparisons, first-pass review acceptance, rework and future estimates.
   Unknown measurements must not be used as apparent speed/cost evidence.
 
-LLM-61 PR #18 is integrated and its source is cleaned up. Authorized LLM-64
-`llm-64-integration-cleanup` targets only `llm-13-orchestration`, from validated
-`47cd69d0b861ef52cef88dd892303e1af8c543ac`. Its internal integration coordinator
-requires conditional trusted ports, independent exact receipts and separate
-verified cleanup. This DEV handoff grants no merge, parent PR or pilot activation.
+LLM-61 and LLM-64 are integrated and cleaned up. Correction A PR23 was
+independently reviewed, squash merged9ae84127 and its exact source cleaned.
+Current authorized Correction B llm-13-integration-correction-b targets only
+llm-13-orchestration from9ae84127. Reconcile current develop, preserve both
+accepted lanes, composed policy pins, database time and monotonic allowances.
+No Correction B merge, final parent PR, RIGHT edits, live funding/probes or activation.
+LLM-15 and LLM-17 parents are integrated into develop; their accepted functionality
+remains mandatory. Existing conditional transport/status/authority gates remain.

@@ -184,3 +184,55 @@ its LLM-13 parent without importing the GitHub cleanup adapter or its migrations
 The authorization port supplies database UTC for persisted decisions; local
 monotonic allowances remain separate. Historical manifests remain inspectable
 with their original hash and fail closed for execution until explicitly refreshed.
+
+
+## Scoped integrations — LLM-15
+
+LLM-54 adds an unmounted, explicitly invoked read-only intake library with scoped
+manifest projections and SUP discovery proposals. It has no execution/queue write
+capability and imports no unmerged scheduler/authorization implementation.
+See [Linear intake boundaries](linear-intake.md).
+LLM-55 projects current authoritative issue history into phases, logs and effort
+rollups, preserving immutable estimates and cleanup completion gates. Its scoped
+write interface requires authenticated serialization/current-authority checks;
+no live transport or dispatch is wired. See [synchronization contract](linear-sync.md).
+Its correction adds a narrow PostgreSQL audit checkpoint store independent of
+scheduler records: durable pre-write intent and post-readback confirmation anchor
+immutable history even when remote managed markers are removed. Merge completion
+also binds named passed DEV/REV/cleanup evidence to exact head/base and merge.
+LLM-57 adds typed exact-route/head/base/CI/REV checks and separate remote/local
+cleanup through scoped ports, with a bridge into persisted LLM-55 synchronization.
+Write transports and control/worker activation remain disabled; no scheduler code
+is imported. See [GitHub operation boundaries](github-operations.md).
+
+## Minimum control boundary — LLM-59
+
+The explicit authenticated API factory supports plan, exact-manifest authorization,
+pause, cancel, status and bounded evidence reads. Current trusted credential records
+separate owner approval, operator and reader scopes from worker identity. PostgreSQL
+append-only control events atomically preserve accepted state/evidence and globally
+consume request IDs; expected versions fence concurrent consequential commands.
+These are control metadata, not scheduler jobs, leases or the unmerged authorization
+ledger. Existing Linear/GitHub approval, refresh and recovery contracts are unchanged.
+The worker connects outbound over verified HTTPS; no database/shell/merge interface
+or execution dispatch is exposed. Private hosted configuration rejects public DB
+URLs. Local scaffold and worker CLI remain inactive. [Contract and readiness](hosted-control.md).
+At the child handoff, migration 0059 followed 0055 independently of the scheduler.
+The final parent now reconciles these histories through the merge revision below;
+no live worker or external integration is activated.
+
+The reconciliation revision 0015_scheduler_integrations has both 0009 and
+0059_control_events as parents. Neither migration history is rewritten. Metadata
+registers scheduler/authorization/quota/credit and control/sync audit tables together.
+The integrated schema does not activate workers, scheduling, external writes or hosting.
+
+
+LLM-13 Correction B preserves both imported lanes at exact develop d04ca34 and
+parent9ae84127. The existing GitHub facade now exposes an explicit orchestration
+binding for the same scoped transport/grants and independent receipt source.
+Serialized generation checks and the coordinator's durable owner/fence context
+cover deletion; no new cleanup owner or authorization store is created. Local Git
+cleanup and status synchronization remain the existing mandatory ports. New no-op
+migration0065_parent_integration joins0064_fence and0015_scheduler_integrations
+without editing accepted migrations. This composition does not activate a worker,
+funding, provider probes or the LLM-22 pilot.
