@@ -54,8 +54,13 @@ def require_unique(identities: tuple[IssueIdentity, ...]) -> None:
 
 def issue_content_digest(issue: LinearIssue) -> str:
     """Freeze exact title/description; unrelated metadata does not change scope."""
+    return acceptance_content_digest(issue.title, issue.description)
+
+
+def acceptance_content_digest(title: str, description: str) -> str:
+    """Shared exact-content algorithm; managed synchronization text is included."""
     value = json.dumps(
-        {"title": issue.title, "description": issue.description},
+        {"title": title, "description": description},
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,

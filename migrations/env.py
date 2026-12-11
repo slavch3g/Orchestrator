@@ -2,11 +2,11 @@
 
 from alembic import context
 
-from orchestrator.persistence.base import Base
 from orchestrator.persistence.database import create_database_engine
+from orchestrator.persistence.sync_checkpoints import sync_checkpoints
 from orchestrator.settings import DatabaseSettings
 
-target_metadata = Base.metadata
+target_metadata = sync_checkpoints.metadata
 
 
 def run_migrations() -> None:

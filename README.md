@@ -7,6 +7,8 @@ Authorized LLM-10 adds an explicitly invoked subscription-backed Codex adapter.
 There is no automatic job dispatch, approval, PR merge or deployment service.
 LLM-54 adds an explicitly invoked [scoped read-only Linear intake adapter](docs/linear-intake.md),
 with manifest identity/dependency checks and SUP discovery proposals; no queue is activated.
+LLM-55 adds [scoped phase/evidence/effort reconciliation](docs/linear-sync.md)
+through injected authoritative-record and conditional-write boundaries; no live sync is activated.
 
 ## Reproducible local setup
 
@@ -90,6 +92,9 @@ Review generated migrations. Revision `0001` creates the `orchestration`, `memor
 CASCADE. The integration test exercises downgrade/re-upgrade only on the guarded
 test database; never run it against development or hosted data. Live schema,
 state/lease guards, fixtures for jobs and runtime tables belong to later tickets.
+LLM-55 revision `0055_sync_checkpoints` adds only internal trusted sync intents
+under `audit`, with history deletion guards and nonempty-downgrade refusal.
+Run migrations explicitly; synchronization and dispatch remain disabled.
 
 ## Structure and checks
 
