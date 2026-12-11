@@ -83,7 +83,8 @@ and the approved parent. It retains locked installs, formatting/lint, strict myp
 both Python versions and real PostgreSQL upgrade/parity/round-trip tests. Shared
 files that may overlap LLM-48/LLM-11 integration are `AGENTS.md`, `README.md`,
 `docs/architecture.md`, `docs/development-workflow.md`, `.github/workflows/ci.yml`,
-`.github/scripts/validate-pr-route.sh` and `tests/unit/test_pr_routes.py`. Reconcile
+`.github/scripts/validate-pr-route.sh`, `.github/pull_request_template.md` and
+`tests/unit/test_pr_routes.py`. Reconcile
 both parents' route allowlists without dropping either set of tests/gates when
 later integration is explicitly authorized. Route acceptance grants no work or
 merge authority. Independent exact-head/base REV remains required.
