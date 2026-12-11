@@ -33,7 +33,9 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             inspector = inspect(connection)
             assert set(inspector.get_table_names(schema="public")) <= {"alembic_version"}
             for schema in schemas & set(inspector.get_schema_names()):
-                allowed = {"linear_sync_checkpoints"} if schema == "audit" else set()
+                allowed = (
+                    {"linear_sync_checkpoints", "control_events"} if schema == "audit" else set()
+                )
                 assert set(inspector.get_table_names(schema=schema)) <= allowed
             if (
                 "audit" in inspector.get_schema_names()
@@ -52,11 +54,12 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             assert schemas <= set(inspect(connection).get_schema_names())
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0055_sync_checkpoints"
+                == "0059_control_events"
             )
-            assert inspect(connection).get_table_names(schema="audit") == [
-                "linear_sync_checkpoints"
-            ]
+            assert set(inspect(connection).get_table_names(schema="audit")) == {
+                "control_events",
+                "linear_sync_checkpoints",
+            }
         command.downgrade(config, "base")
         with engine.connect() as connection:
             assert not schemas & set(inspect(connection).get_schema_names())

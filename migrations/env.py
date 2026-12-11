@@ -2,10 +2,12 @@
 
 from alembic import context
 
+from orchestrator.persistence.control_events import control_events
 from orchestrator.persistence.database import create_database_engine
 from orchestrator.persistence.sync_checkpoints import sync_checkpoints
 from orchestrator.settings import DatabaseSettings
 
+assert control_events.metadata is sync_checkpoints.metadata
 target_metadata = sync_checkpoints.metadata
 
 

@@ -20,3 +20,24 @@ review current/estimated workspace usage and backups/restore. Hobby is active;
 the existing $5 compute email alert was verified in Linear on 9 December 2026.
 It is a notification, not a cap. No plan upgrade, paid Railway Agent use, or
 incremental AI API spending is authorized. The latter remains $0.
+
+
+## LLM-59 implementation and observed availability — 11 Dec 2026
+
+`create_private_control_app` now assembles the authenticated API with a server-only
+PostgreSQL store, provided trusted credential records and current safety facts.
+`PrivateDatabaseSettings` accepts only `.railway.internal` PostgreSQL endpoints on
+the standard port, with no URL query override or local `.env` loading. This is a
+configuration guard, not evidence that a deployed database lacks public proxies.
+The HTTP surface exposes no SQL, connection URL, credentials or provider tools.
+Migrations are operator commands; startup never migrates or launches a worker.
+
+Read-only Railway project inventory found **no accessible Orchestrator project**.
+No other project's services/configuration/data were inspected or changed. Essential
+hosted control, private database/TCP exposure, authenticated owner OAuth/MCP, and
+live worker-to-control connectivity are **unavailable or unverified**, not passed.
+No provisioning, secret acquisition, live provider probe, deployment or spending
+was performed. Existing local Codex capability evidence is not hosted availability.
+Do not activate this factory until separately authorized resources/authentication,
+TLS/proxy trust, private networking, restore and actual runner availability are
+verified. See [minimum control contract](../../docs/hosted-control.md).
