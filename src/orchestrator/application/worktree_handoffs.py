@@ -60,6 +60,12 @@ class _OwnedSession:
     hard_cutoff: float
 
 
+@dataclass(frozen=True)
+class _AttemptAllowance:
+    packet_hash: str
+    hard_cutoff: float
+
+
 class WorktreeHandoffs:
     def __init__(
         self,
@@ -79,6 +85,8 @@ class WorktreeHandoffs:
         )
         self.clock = clock or SystemSchedulerClock()
         self._owned: dict[int, _OwnedSession] = {}
+        self._allowances: dict[UUID, _AttemptAllowance] = {}
+        self._requests: dict[UUID, ExecutionRequest] = {}
 
     def _current(self, context: PacketContext, *, initial: bool = False) -> None:
         packet = context.packet
@@ -159,7 +167,32 @@ class WorktreeHandoffs:
             checkout = dev.report.candidate_sha
         elif dev_record_id is not None:
             raise HandoffRejected("DEV_cannot_use_REV_provenance")
-        return self.worktrees.create(packet, checkout, self.clock.utcnow())
+        now = self.clock.utcnow()
+        elapsed = (now - context.claim.attempt.claimed_at).total_seconds()
+        remaining = min(
+            (packet.attempt.deadline - now).total_seconds(),
+            packet.attempt.time_budget_seconds - elapsed,
+        )
+        if elapsed < 0 or remaining <= 0:
+            raise HandoffRejected("original_attempt_allowance_exhausted")
+        allowance = _AttemptAllowance(packet.digest, self.clock.monotonic() + remaining)
+        worktree = self.worktrees.create(packet, checkout, now)
+        # A failed/restarted preparation cannot create a new local clock anchor.
+        self._allowances.setdefault(packet.attempt.attempt_id, allowance)
+        self._remaining(context)
+        return worktree
+
+    def _remaining(self, context: PacketContext) -> float:
+        allowance = self._allowances.get(context.attempt.attempt_id)
+        if allowance is None or allowance.packet_hash != context.packet.digest:
+            raise HandoffRejected("original_allowance_unknown_reconcile_required")
+        remaining = min(
+            allowance.hard_cutoff - self.clock.monotonic(),
+            (context.attempt.deadline - self.clock.utcnow()).total_seconds(),
+        )
+        if remaining <= 0:
+            raise HandoffRejected("original_attempt_allowance_exhausted")
+        return remaining
 
     def execution_request(
         self, context: PacketContext, worktree: WorktreeRecord
@@ -174,7 +207,11 @@ class WorktreeHandoffs:
             raise HandoffRejected("worktree_packet_ownership_mismatch")
         self.worktrees.inspect(worktree, clean=True)
         packet = context.packet
-        return ExecutionRequest(
+        remaining = self._remaining(context)
+        existing = self._requests.get(packet.attempt.attempt_id)
+        if existing is not None:
+            return existing  # Exact identity for adapter ownership; cutoff still checked above.
+        request = ExecutionRequest(
             attempt_id=packet.attempt.attempt_id,
             role=packet.attempt.role,
             issue_id=packet.task_data.issue_id,
@@ -184,10 +221,13 @@ class WorktreeHandoffs:
             model=packet.attempt.model,
             reasoning=packet.attempt.reasoning,
             deadline=packet.attempt.deadline,
-            time_budget_seconds=packet.attempt.time_budget_seconds,
+            time_budget_seconds=remaining,
             funding_mode="subscription",
             sandbox="read-only" if packet.attempt.role == "REV" else packet.attempt.sandbox,
+            monotonic_deadline=self._allowances[packet.attempt.attempt_id].hard_cutoff,
         )
+        self._requests[packet.attempt.attempt_id] = request
+        return request
 
     def bind_runner(
         self, context: PacketContext, worktree: WorktreeRecord, handle: Any
@@ -215,14 +255,12 @@ class WorktreeHandoffs:
                 registered_at=self.clock.utcnow(),
             )
             self.records.write("sessions", receipt.record_id, receipt)
-        now = self.clock.utcnow()
-        remaining = min(
-            (context.attempt.deadline - now).total_seconds(),
-            context.attempt.time_budget_seconds
-            - (now - context.claim.attempt.claimed_at).total_seconds(),
-        )
         self._owned[id(handle)] = _OwnedSession(
-            receipt, context, handle, request, self.clock.monotonic() + max(0, remaining)
+            receipt,
+            context,
+            handle,
+            request,
+            self._allowances[context.attempt.attempt_id].hard_cutoff,
         )
         return receipt
 
@@ -261,6 +299,25 @@ class WorktreeHandoffs:
             raise HandoffRejected("stale_or_substituted_runner_result")
         return result
 
+    @staticmethod
+    def _bind_output(result: ExecutionResult, report: DEVHandoff | REVHandoff) -> None:
+        if result.payload is None or result.payload.handoff is None:
+            raise HandoffRejected("runner_structured_handoff_missing")
+        try:
+            # Parse the actual adapter-collected content, never a caller digest.
+            actual = type(report).model_validate(result.payload.handoff)
+        except (ValidationError, TypeError, ValueError):
+            raise HandoffRejected("runner_structured_handoff_malformed") from None
+        if actual != report:
+            raise HandoffRejected("runner_structured_handoff_substituted")
+        successful = (
+            report.outcome == "completed"
+            if isinstance(report, DEVHandoff)
+            else report.verdict == "PASS"
+        )
+        if successful and result.payload.status != "completed":
+            raise HandoffRejected("incomplete_structured_output_cannot_pass")
+
     async def accept_dev(self, handle: Any, report: DEVHandoff) -> DEVRecord:
         owned = self._session(handle)
         report = DEVHandoff.model_validate(report.model_dump(warnings="none"))
@@ -271,6 +328,7 @@ class WorktreeHandoffs:
             raise HandoffRejected("DEV_handoff_context_mismatch")
         self._preserve_submission(owned, report)
         result = await self._result(owned)
+        self._bind_output(result, report)
         head = self.worktrees.inspect(owned.receipt.worktree, clean=report.outcome == "completed")
         if report.candidate_sha is not None and report.candidate_sha != head:
             raise HandoffRejected("stale_DEV_candidate")
@@ -323,6 +381,7 @@ class WorktreeHandoffs:
         ):
             raise HandoffRejected("reviewed_head_or_base_substituted")
         result = await self._result(owned)
+        self._bind_output(result, report)
         if self.worktrees.inspect(owned.receipt.worktree, clean=True) != report.reviewed_head_sha:
             raise HandoffRejected("review_source_changed")
         self._trusted_dev(owned.receipt.packet, report.dev_record_id)

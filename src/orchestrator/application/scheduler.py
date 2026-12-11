@@ -92,7 +92,9 @@ class SchedulerRunner(Protocol):
 
 def request_hash(request: ExecutionRequest) -> str:
     # Preserve binding without persisting instructions/private transcripts.
-    return hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+    # Preserve the historical digest for requests without the new local bound.
+    exclude = {"monotonic_deadline"} if request.monotonic_deadline is None else None
+    return hashlib.sha256(request.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
 class Scheduler:

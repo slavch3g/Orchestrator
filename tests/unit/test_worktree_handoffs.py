@@ -21,12 +21,20 @@ from orchestrator.domain.handoffs import (
     HandoffSubmission,
     REVHandoff,
     ReviewFinding,
+    REVRecord,
+    SessionRecord,
     ValidationResult,
     WorktreeRecord,
 )
 from orchestrator.domain.jobs import AttemptRecord, JobClaim, JobRecord, LeaseIdentity
 from orchestrator.domain.policy import PacketAttempt, PolicyRejected, ReviewTarget, TaskSnapshot
-from orchestrator.domain.runner import ExecutionRequest, ExecutionResult, ModelMetadata, Outcome
+from orchestrator.domain.runner import (
+    AgentPayload,
+    ExecutionRequest,
+    ExecutionResult,
+    ModelMetadata,
+    Outcome,
+)
 from orchestrator.integrations.git_worktrees import GitWorktrees
 from orchestrator.persistence.worktree_records import FileWorktreeRecords
 from orchestrator.policies import load_policy
@@ -126,6 +134,21 @@ class Runner:
         if self.on_collect:
             self.on_collect()
         return self.results[handle.request.attempt_id]
+
+    def output(self, handle: Any, report: DEVHandoff | REVHandoff) -> None:
+        """Set actual adapter output independently of the acceptance argument."""
+        result = self.results[handle.request.attempt_id]
+        self.results[handle.request.attempt_id] = result.model_copy(
+            update={
+                "payload": AgentPayload(
+                    status="completed",
+                    summary="fixture",
+                    evidence=[],
+                    checkpoint=None,
+                    handoff=report.model_dump(mode="json"),
+                )
+            }
+        )
 
 
 class Harness:
@@ -274,6 +297,7 @@ class Harness:
         git(path, "add", "change.txt")
         git(path, "commit", "-m", "LLM-58 fixture candidate")
         report = self.report(context, git(path, "rev-parse", "HEAD"))
+        self.runner.output(handle, report)
         record = asyncio.run(self.service.accept_dev(handle, report))
         return context, worktree, handle, record
 
@@ -323,6 +347,7 @@ def test_real_git_worktrees_trusted_DEV_and_independent_read_only_REV(tmp_path: 
         blockers=(),
         limitations=(),
     )
+    h.runner.output(rh, report)
     record = asyncio.run(h.service.accept_rev(rh, report))
     assert record.report.verdict == "PASS" and not record.grants_merge_authority
     assert dev.runner_elapsed_seconds == 1 and dev.report.measured_seconds is None
@@ -639,6 +664,7 @@ def test_incomplete_review_and_structured_changes_are_preserved_without_PASS(
     incomplete = report.model_copy(
         update={"verdict": "INCOMPLETE", "blockers": ("CI evidence unavailable",)}
     )
+    h.runner.output(handle, incomplete)
     record = asyncio.run(h.service.accept_rev(handle, incomplete))
     assert record.report.verdict == "INCOMPLETE" and not record.grants_merge_authority
 
@@ -649,7 +675,7 @@ def test_clean_restart_cannot_rebind_session_or_renew_time(tmp_path: Path) -> No
     worktree = h.service.prepare(context)
     handle = h.bind(context, worktree)
     restarted = WorktreeHandoffs(h.worktrees, h.records, h.authority, h.runner, h.clock)
-    with pytest.raises(HandoffRejected, match="session_already_bound"):
+    with pytest.raises(HandoffRejected, match="original_allowance_unknown"):
         restarted.bind_runner(context, worktree, handle)
     with pytest.raises(HandoffRejected):
         asyncio.run(restarted.accept_dev(handle, h.report(context, h.base)))
@@ -670,6 +696,7 @@ def test_candidate_changing_during_REV_collection_invalidates_the_verdict(tmp_pa
         git(path, "commit", "-m", "LLM-58 fixture new candidate")
 
     h.runner.on_collect = change_candidate
+    h.runner.output(handle, review_report(context, dev))
     with pytest.raises(HandoffRejected, match="candidate_changed"):
         asyncio.run(h.service.accept_rev(handle, review_report(context, dev)))
 
@@ -756,3 +783,141 @@ def test_checkout_hooks_and_external_filters_cannot_execute(tmp_path: Path) -> N
     git(h.repo, "config", "filter.unsafe.smudge", "touch unapproved")
     with pytest.raises(HandoffRejected, match="filters"):
         h.service.prepare(h.context())
+
+
+@pytest.mark.parametrize("role", ["DEV", "REV"])
+@pytest.mark.parametrize(
+    "attack", ["missing", "no-handoff", "malformed", "digest-only", "substituted", "checkpoint"]
+)
+def test_actual_collected_output_must_authenticate_the_exact_report(
+    tmp_path: Path, role: str, attack: str
+) -> None:
+    h = Harness(tmp_path)
+    record_type: type[DEVRecord] | type[REVRecord]
+    if role == "DEV":
+        context = h.context()
+        worktree = h.service.prepare(context)
+        handle = h.bind(context, worktree)
+        report: DEVHandoff | REVHandoff = h.report(context, h.base).model_copy(
+            update={"changed_files": ()}
+        )
+        namespace, record_type = "dev", DEVRecord
+    else:
+        _, _, _, dev = h.completed_dev()
+        context = h.review(dev)
+        worktree = h.service.prepare(context, dev_record_id=dev.record_id)
+        handle = h.bind(context, worktree)
+        report = review_report(context, dev)
+        namespace, record_type = "reviews", REVRecord
+    h.runner.output(handle, report)
+    result = h.runner.results[context.attempt.attempt_id]
+    assert result.payload
+    payload = result.payload
+    if attack == "missing":
+        replacement = None
+    elif attack == "no-handoff":
+        replacement = payload.model_copy(update={"handoff": None})
+    elif attack == "malformed":
+        replacement = payload.model_copy(update={"handoff": {"context": "invalid"}})
+    elif attack == "digest-only":
+        replacement = payload.model_copy(update={"handoff": {"digest": "f" * 64}})
+    elif attack == "checkpoint":
+        replacement = payload.model_copy(update={"status": "checkpoint"})
+    else:
+        actual = report.model_copy(update={"limitations": ("actual runner warning",)})
+        if isinstance(actual, REVHandoff):
+            actual = actual.model_copy(
+                update={"verdict": "INCOMPLETE", "blockers": ("review unfinished",)}
+            )
+        replacement = payload.model_copy(update={"handoff": actual.model_dump(mode="json")})
+    h.runner.results[context.attempt.attempt_id] = result.model_copy(
+        update={"payload": replacement}
+    )
+    with pytest.raises(HandoffRejected, match="structured"):
+        if isinstance(report, DEVHandoff):
+            asyncio.run(h.service.accept_dev(handle, report))
+        else:
+            asyncio.run(h.service.accept_rev(handle, report))
+    assert not h.records.all(namespace, record_type)
+    submissions = h.records.all("submissions", HandoffSubmission)
+    assert any(submission.report == report for submission in submissions)
+    assert Path(worktree.path).exists()
+
+
+def test_preparation_and_binding_consume_one_original_allowance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = Harness(tmp_path)
+    context = h.context()
+    create = h.worktrees.create
+
+    def delayed_create(*args: Any, **kwargs: Any) -> WorktreeRecord:
+        h.clock.mono += 20
+        h.clock.wall += timedelta(seconds=20)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(h.worktrees, "create", delayed_create)
+    h.clock.wall += timedelta(seconds=10)
+    h.clock.mono += 10
+    worktree = h.service.prepare(context)
+    h.clock.mono += 10
+    h.clock.wall += timedelta(seconds=10)
+    request = h.service.execution_request(context, worktree)
+    assert request.time_budget_seconds == 560
+    assert request.monotonic_deadline == 700
+    assert request.deadline == context.attempt.deadline
+    handle = h.runner.attach(request)
+    h.clock.mono += 25
+    h.clock.wall += timedelta(seconds=25)
+    assert h.service.execution_request(context, worktree) is request
+    receipt = h.service.bind_runner(context, worktree, handle)
+    from orchestrator.application.scheduler import request_hash
+
+    assert receipt.request_hash == request_hash(request)
+    assert h.service._owned[id(handle)].hard_cutoff == 700
+    h.clock.wall -= timedelta(seconds=60)  # UTC rollback cannot renew the monotonic allowance.
+    h.clock.mono = 700
+    with pytest.raises(HandoffRejected, match="allowance_exhausted"):
+        h.service.execution_request(context, worktree)
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["preparation", "request", "binding", "renewal", "renewal-budget", "strip-bound", "restart"],
+)
+def test_exhausted_or_reconstructed_attempt_cannot_dispatch_or_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    h = Harness(tmp_path)
+    context = h.context()
+    if stage == "preparation":
+        create = h.worktrees.create
+
+        def delayed(*args: Any, **kwargs: Any) -> WorktreeRecord:
+            h.clock.mono += 601
+            return create(*args, **kwargs)
+
+        monkeypatch.setattr(h.worktrees, "create", delayed)
+        with pytest.raises(HandoffRejected, match="allowance_exhausted"):
+            h.service.prepare(context)
+        assert h.worktrees.recover(context.attempt.attempt_id)
+        return
+    worktree = h.service.prepare(context)
+    request = h.service.execution_request(context, worktree)
+    handle = h.runner.attach(request)
+    if stage == "renewal":
+        handle.request = request.model_copy(update={"monotonic_deadline": 900})
+    elif stage == "renewal-budget":
+        handle.request = request.model_copy(update={"time_budget_seconds": 1800})
+    elif stage == "strip-bound":
+        handle.request = request.model_copy(update={"monotonic_deadline": None})
+    elif stage == "restart":
+        h.service = WorktreeHandoffs(h.worktrees, h.records, h.authority, h.runner, h.clock)
+    else:
+        h.clock.mono += 601
+    with pytest.raises(HandoffRejected):
+        if stage == "request":
+            h.service.execution_request(context, worktree)
+        else:
+            h.service.bind_runner(context, worktree, handle)
+    assert not h.records.all("sessions", SessionRecord)

@@ -46,6 +46,13 @@ integrity and independently recheck fresh authority; the original short-lived
 authorization observation is never reused as live permission. All operations retain
 the original deadline/budget and local monotonic cutoff.
 
+Preparation subtracts elapsed time since the original claim and pins a monotonic
+cutoff before Git work starts. Request construction uses only the remaining
+allowance and caches that exact request. Binding retains its identity and cutoff;
+the runner also enforces that cutoff when delayed start consumes more time. Request
+reconstruction, UTC rollback and restart cannot renew the allowance. A restarted
+coordinator without the original clock anchor requires control reconciliation.
+
 The caller obtains `execution_request` and separately invokes the existing runner
 through authorized control. `bind_runner` accepts only an object that the trusted
 adapter currently owns for that exact generated request and unchanged initial
@@ -69,6 +76,13 @@ blockers/limitations and explicit unknown runtime measurements. Reports are
 revalidated even when constructed/copied. The coordinator collects results from
 the actual owned adapter, verifies attempt/request/model/deadline and current
 authority, checks actual Git HEAD/changed files and records trusted provenance.
+The runner's parsed `AgentPayload.handoff` must contain the full structured report.
+Acceptance validates that collected object against the role schema and compares
+every field with the submitted report. Missing/malformed output, digest-only claims,
+substituted reports and fabricated PASS verdicts reject. A completed DEV or PASS
+also requires the collected payload's completed status. Submissions are preserved
+before collection, including rejected output and interruption/checkpoint evidence,
+without a successful DEV/REV receipt.
 Agent measurements cannot replace runner metadata. Reported command results remain
 untrusted evidence claims, not independently verified CI or merge authority.
 

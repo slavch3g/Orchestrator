@@ -235,6 +235,7 @@ def test_success_timing_metadata_and_allowlisted_events(
     async def verify() -> None:
         clock = TestClock()
         transport = FakeTransport(clock.utcnow())
+        transport.payload["handoff"] = {"verdict": "INCOMPLETE", "evidence": ["actual output"]}
 
         def jump_wall_clock() -> None:
             clock.mono += 4.25
@@ -255,6 +256,7 @@ def test_success_timing_metadata_and_allowlisted_events(
         assert result.metadata.reported_reasoning == "low"
         assert result.metadata.source == "thread/start"
         assert result.payload and result.payload.summary == "synthetic result"
+        assert result.payload.handoff == transport.payload["handoff"]
         assert result.checkpoint and not result.checkpoint.requires_reconciliation
         assert transport.closed and result.process_stopped
         assert events[0].kind == "attempt_started" and events[-1].kind == "attempt_finished"
@@ -827,5 +829,43 @@ def test_utc_deadline_limits_longer_requested_budget(
         assert result.outcome == Outcome.TIMED_OUT
         assert result.deadline == request.deadline
         assert result.elapsed_seconds < 0.20
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("expired", ["monotonic", "utc"])
+def test_original_allowance_exhaustion_rejects_before_runner_dispatch(
+    request_factory: Callable[..., ExecutionRequest], expired: str
+) -> None:
+    async def verify() -> None:
+        clock = TestClock()
+        transport = FakeTransport(clock.utcnow())
+        adapter = RunnerHarness(lambda: transport, clock)
+        request = request_factory(
+            monotonic_deadline=clock.mono if expired == "monotonic" else clock.mono + 30,
+            deadline=clock.wall if expired == "utc" else clock.wall + timedelta(seconds=30),
+        )
+        with pytest.raises(ProviderError, match="allowance_exhausted"):
+            await adapter.start(request)
+        assert not transport.calls and not adapter._handles
+
+    asyncio.run(verify())
+
+
+def test_delayed_runner_start_keeps_original_monotonic_cutoff(
+    request_factory: Callable[..., ExecutionRequest],
+) -> None:
+    async def verify() -> None:
+        clock = TestClock()
+        request = request_factory(monotonic_deadline=101, time_budget_seconds=60)
+        clock.mono = 100.95  # Most of the original allowance elapsed before start.
+        transport = FakeTransport(clock.utcnow())
+        transport.auto_complete = False
+        adapter = RunnerHarness(lambda: transport, clock)
+        started = time.monotonic()
+        result = await adapter.collect_result(await adapter.start(request))
+        assert result.outcome == Outcome.TIMED_OUT
+        assert time.monotonic() - started < 0.3
+        assert result.deadline == request.deadline and transport.closed
 
     asyncio.run(verify())

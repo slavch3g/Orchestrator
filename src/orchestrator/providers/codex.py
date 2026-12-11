@@ -354,6 +354,11 @@ class CodexAdapter:
             if existing.request != request:
                 raise ProviderError("attempt_id_conflict")
             return existing
+        if request.monotonic_deadline is not None and (
+            self._clock.monotonic() >= request.monotonic_deadline
+            or self._clock.utcnow() >= request.deadline
+        ):
+            raise ProviderError("attempt_allowance_exhausted")
         if self._active is not None or self._unsafe_stop is not None or self._unsafe_probe_stop:
             raise ProviderError("execution_slot_unavailable")
         handle = ExecutionHandle(request)
@@ -437,6 +442,8 @@ class CodexAdapter:
         started = self._clock.utcnow()
         mono = self._clock.monotonic()
         budget = min(request.time_budget_seconds, (request.deadline - started).total_seconds())
+        if request.monotonic_deadline is not None:
+            budget = min(budget, request.monotonic_deadline - mono)
         state = _Attempt(
             handle,
             started,
@@ -558,7 +565,7 @@ class CodexAdapter:
             attempt_id=request.attempt_id,
             outcome=outcome,
             started_at=started,
-            deadline=started + timedelta(seconds=max(0, budget)),
+            deadline=request.deadline,
             ended_at=self._clock.utcnow(),
             elapsed_seconds=elapsed,
             deadline_overrun_seconds=overrun,
