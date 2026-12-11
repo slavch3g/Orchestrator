@@ -193,3 +193,8 @@ LLM-61 adds the internal [persistent correction lifecycle](docs/correction-lifec
 one combined three-correction limit, exact CI before independent REV and verified
 stop/recovery gates. Migration0061 follows LEFT0009; no worker/funding activation,
 live provider request or merge is enabled. Its child targets `llm-13-orchestration`.
+
+LLM-64 adds [exact integration and verified cleanup](docs/integration-completion.md):
+flat authorized routes, durable merge intent, independent receipt/CI gates and
+separate recoverable cleanup outcomes. GitHub/status transports remain LLM-15
+ports; both live funding paths and the unattended pilot remain disabled.

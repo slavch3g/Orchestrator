@@ -14,6 +14,7 @@ from orchestrator.persistence.authorization_tables import (
     exceptional_approvals,
     manifests,
 )
+from orchestrator.persistence.completion_tables import integration_events, integrations
 from orchestrator.persistence.credit_tables import (
     credit_accounts,
     credit_batches,
@@ -49,6 +50,8 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
             # absent from runtime code/GUCs; actual DB identity is checked again.
             assert connection.scalar(text("SELECT current_database()")) == "orchestrator_test"
             credit_history = (
+                integration_events,
+                integrations,
                 credit_settlements,
                 credit_reservations,
                 credit_observations,
@@ -57,6 +60,8 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
                 credit_accounts,
             )
             history = (
+                integration_events,
+                integrations,
                 preparation_events,
                 preparation_intents,
                 lifecycle_events,
@@ -79,6 +84,8 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
             # PostgreSQL DDL is transactional: any failure rolls back the trigger
             # changes too, so no disabled protection can leak from failed cleanup.
             connection.execute(update(execution_slot).values(active_attempt_id=None))
+            connection.execute(delete(integration_events))
+            connection.execute(delete(integrations))
             connection.execute(delete(preparation_events))
             connection.execute(delete(preparation_intents))
             connection.execute(delete(lifecycle_events))

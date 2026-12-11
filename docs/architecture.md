@@ -167,3 +167,10 @@ and PostgreSQL migration0061 owns the issue projection and immutable journal.
 Exact-attempt stop verification remains the lease service's sole release authority.
 Both live funding paths and worker activation remain disabled; LLM-64 integration
 and source cleanup are separately authorized later work.
+
+LLM-64 adds [integration completion](integration-completion.md). Domain plans and
+proofs describe exact routes; the application verifies settled independent
+handoffs and coordinates typed GitHub/local/status ports. PostgreSQL reserves
+sources/targets and persists merge and cleanup separately. Local Git cleanup
+reuses private ownership records and compares exact refs. LLM-15 owns GitHub and
+status transports; no live merge/deletion is enabled by this implementation.
