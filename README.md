@@ -1,5 +1,11 @@
 # Orchestrator
 
+LLM-52 adds [configured DEV/REV model recommendations](docs/model-recommendations.md).
+Recommendations explain technical fit, quality floors and uncertainty; they do
+not authorize execution. Live worker execution remains disabled.
+LLM-53 adds [bounded routing and exact execution evidence](docs/model-routing.md),
+preserving current authorization, quota and disabled funding gates.
+
 Private, single-project foundation for budget-aware DEV/REV software development.
 V1 supports **Orchestrator itself only**. Linear owns authorized work; GitHub owns
 code, reviews and CI. This is the LLM-8 bootstrap, based on the approved LLM-7 design.
@@ -205,3 +211,25 @@ and routing-configuration pins and uses authoritative database time for persiste
 eligibility. See [policy packets](docs/policy-packets.md) and
 [authorization](docs/authorization.md) for legacy compatibility and time domains.
 The cleanup adapter bridge and final develop reconciliation remain separate.
+
+
+## Integrated Linear/GitHub/control boundary — LLM-15
+
+The parent combines [scoped intake](docs/linear-intake.md),
+[phase/evidence synchronization](docs/linear-sync.md),
+[GitHub operations/recovery/cleanup](docs/github-operations.md) and
+[authenticated control/worker interfaces](docs/hosted-control.md).
+All preserve Orchestrator-only manifests, explicit content refresh, immutable
+history, replay denial and current credential/policy checks. Hosted and live write
+transports remain unactivated; the worker CLI remains disabled.
+Migration 0015_scheduler_integrations joins scheduler 0009 and control 0059
+(after 0055) without changing either approved branch. Run migrations explicitly;
+startup never migrates. See [final integration evidence](docs/llm-15-integration.md)
+and [Railway prerequisites](docs/railway-readiness.md).
+
+
+LLM-13 Correction B reconciles current develop into its dedicated child, retains
+both accepted lanes and Correction A policy/time contracts, and joins migration
+heads at0065_parent_integration. The [fenced GitHub binding](docs/orchestration-github.md)
+passes the existing coordinator's durable mutation guard through the shared
+integration boundary. Native unsupported writes, funding and dispatch stay disabled.
