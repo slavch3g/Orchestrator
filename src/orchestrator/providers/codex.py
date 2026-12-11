@@ -1,4 +1,4 @@
-"""Subscription-only Codex App Server adapter; no scheduler or paid fallback."""
+"""Codex adapter with dispatch disabled by unsupported funding controls."""
 
 import asyncio
 import contextlib
@@ -13,6 +13,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
+from orchestrator.domain.funding import FundingAssessment
 from orchestrator.domain.runner import (
     AccountStatus,
     AgentPayload,
@@ -26,6 +27,7 @@ from orchestrator.domain.runner import (
     QuotaWindow,
     RunnerEvent,
 )
+from orchestrator.providers.codex_funding import assess_funding, funding_capabilities
 from orchestrator.providers.codex_transport import (
     READ_PROFILE,
     VALIDATED_CODEX_VERSION,
@@ -172,6 +174,7 @@ class _Attempt:
     output: str | None = None
     account_fingerprint: str | None = field(default=None, repr=False)
     warned: bool = False
+    funding: FundingAssessment | None = None
 
     @property
     def interrupt_deadline(self) -> float:
@@ -241,7 +244,11 @@ class CodexAdapter:
         transport = self._factory()
         version = None
         quota = False
-        limitations: list[str] = []
+        limitations: list[str] = [
+            "subscription_dispatch_disabled",
+            "credit_dispatch_disabled",
+            "trusted_funding_controls_unavailable",
+        ]
         validated = False
         subscription = False
         model_selection = False
@@ -294,6 +301,7 @@ class CodexAdapter:
             deadlines=validated,
             monotonic_timing=True,
             quota_telemetry=quota,
+            funding=funding_capabilities(),
             limitations=tuple(limitations),
         )
 
@@ -475,6 +483,7 @@ class CodexAdapter:
                 if error.code.startswith(
                     (
                         "quota_",
+                        "funding_",
                         "included_",
                         "subscription_",
                         "cli_version_",
@@ -546,6 +555,7 @@ class CodexAdapter:
             elapsed_seconds=elapsed,
             deadline_overrun_seconds=overrun,
             metadata=state.metadata,
+            funding=state.funding,
             payload=payload,
             checkpoint=saved,
             error_code=error_code,
@@ -628,10 +638,17 @@ class CodexAdapter:
         if isinstance(reasoning, str) and reasoning != state.handle.request.reasoning:
             raise ProviderError("model_reasoning_mismatch")
 
+    def _guard_funding(self, state: _Attempt) -> None:
+        state.funding = assess_funding(state.handle.request, self._clock.utcnow())
+        raise ProviderError("funding_capability_gap")
+
     async def _execute(
         self, state: _Attempt, checkpoint: ExecutionCheckpoint | None
     ) -> tuple[Outcome, AgentPayload | None]:
         request, transport = state.handle.request, state.transport
+        # Before even opening a provider process: neither inspected funding path
+        # can enforce the required prospective controls. Resume shares this gate.
+        self._guard_funding(state)
         await self._check_worktree(request)
         version = await transport.open()
         if version != VALIDATED_CODEX_VERSION:

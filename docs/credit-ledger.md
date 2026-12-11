@@ -4,8 +4,10 @@ This internal accounting library records founder permission, conservative resour
 holds and final usage. It has no provider purchase, top-up, debit, API-key fallback,
 live probe or dispatch method. Existing worker/control dispatch stays disabled.
 CreditPermit always reports live_dispatch_enabled=False. Synthetic capability
-fixtures are not evidence of live metered support; LLM-48 must validate the real
-funding path before later integration can use it.
+fixtures are not evidence of live metered support. LLM-48's supported-interface
+assessment establishes no enforceable credit path; [funding capabilities and
+remaining blockers](provider-funding-capabilities.md). Later integration cannot
+use credit permission as a substitute for provider controls.
 
 ## Trusted approval and default OFF
 

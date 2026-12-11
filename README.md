@@ -140,8 +140,8 @@ develop-to-main release PR needs explicit founder approval of exact head/base.
 Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
-Engineering Playbook revision 3 retains the requirement for decomposed children to branch from and
-PR to their parent integration branch. LLM-47 targets `llm-11-scheduler`; LLM-11's
+Engineering Playbook revision 6 retains the requirement for decomposed children to branch from and
+PR to their parent integration branch. LLM-48 targets `llm-11-scheduler`; LLM-11's
 final PR targets develop only after all children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
@@ -152,10 +152,14 @@ notification, not a spending cap. [Architecture and approved sources](docs/archi
 
 ## Explicit Codex adapter — LLM-10
 
-The subscription-only app-server adapter provides typed results/checkpoints,
+The app-server adapter provides typed results/checkpoints,
 requested versus reported model metadata, monotonic timing, UTC audits, bounded
 deadlines/cancellation and fresh-quota guards. It is an explicitly invoked library;
 the worker remains disabled and no unattended batch is authorized. The exact
 validated CLI version is 0.176.0-alpha.10. CI uses deterministic mocks, no model
 credentials or live requests. [Usage and boundaries](docs/codex-runner.md),
-[live capability evidence](docs/llm-10-capabilities.md).
+[live capability evidence](docs/llm-10-capabilities.md). LLM-48 now blocks all
+subscription and credit dispatch before provider startup: enforceable funding
+selection, trusted prospective consumption bounds, reporting latency and
+granularity remain unestablished. [Funding evidence and unattended pilot
+blockers](docs/provider-funding-capabilities.md).

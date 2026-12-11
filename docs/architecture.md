@@ -124,5 +124,11 @@ Default OFF founder snapshots bind current manifest/account/unit/model scope and
 finite cumulative caps. Immutable holds/final settlements and account-wide funding
 evidence prevent revision/replay/double-charge resets; exact verified stop precedes
 release. Existing authorization, quota and fencing remain separate mandatory gates.
-No live funding capability, purchase, debit or dispatch is enabled. LLM-48 remains
-separately authorized future verification. See [credit ledger](credit-ledger.md).
+No live funding capability, purchase, debit or dispatch is enabled. LLM-48 records
+the separately authorized capability verification below. See [credit ledger](credit-ledger.md).
+
+LLM-48 inspects supported interfaces without new provider calls. Independent typed
+subscription/credit capability reports identify unsupported funding selection,
+prospective consumption bounds, latency and granularity. Both production start
+and resume fail closed before provider startup; no application funding path is
+enabled. [Evidence and unattended pilot blocker](provider-funding-capabilities.md).

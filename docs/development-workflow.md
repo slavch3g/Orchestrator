@@ -29,15 +29,15 @@ against that parent. Existing work must be preserved while correcting a PR targe
 LLM-43 is merged into parent `llm-11-scheduler` at validated
 `9407a54ca57dd706804f068a5ef89e344c896405`; LLM-44 is merged at
 `dd37a97bf33a4b88fc3d7f2a19d3c6fe7956ef6d`. Current authorized route:
-`llm-47-credit-ledger` → `llm-11-scheduler`; LLM-43/44/45/46 are merged and cleaned up;
-LLM-48–49 remain separate approvals. Child merge needs exact head/base CI,
+`llm-48-provider-capability` → `llm-11-scheduler`; LLM-43/44/45/46/47 are merged and cleaned up;
+LLM-49 remains a separate approval. Child merge needs exact head/base CI,
 independent REV and authorization checks. Record child head/base/merge provenance.
 After merge clean only the child source; keep the active parent and permanent
-main/develop. A child Done means validated parent integration, never parent Done.
+main/develop. Child Done requires validated parent integration and verified source cleanup.
 
 Only after all seven children, full integrated parent regression and independent
 review of the complete parent diff may LLM-11 open its final PR to develop. Parent
-Done requires that merge; then clean its exact source. In an autonomous batch the
+Done requires that merge and verified cleanup of its exact source. In an autonomous batch the
 parent targets its authorized batch branch; the final fully checked/reviewed batch
 PR still targets develop. Main releases keep explicit founder head/base approval.
 
@@ -56,13 +56,18 @@ fresh passing CI and independent REV before integration. Keep the existing sourc
 work intact. Test mismatched routes with synthetic event fixtures; do not retarget
 an active PR to an unauthorized branch for testing.
 
-Playbook revision 3 (10 December 2026) puts all eight procedure phases in General's
+Playbook revision 6 (11 December 2026) keeps all nine procedure phases in General's
 single-select group: Investigating, Implementing, Debugging, Verifying, Idle,
-Succeeded, Reviewing, For approval. Use scoped IDs and replace the old phase;
+Succeeded, Reviewing, For approval, Clean-up. Use scoped IDs and replace the old phase;
 never combine Succeeded with Reviewing or For approval. Completed DEV handoff uses
 In Review + Succeeded; actual independent REV replaces it with Reviewing. Required
-founder attention replaces any phase with For approval. Clear after integration;
+founder attention replaces any phase with For approval. After merge use In Progress
+and Clean-up while actively cleaning, Idle while pending/blocked; set Done and
+clear phase only after verified remote/local cleanup is recorded. Clear after cleanup;
 preserve prior success in execution logs. Legacy shared labels are retired.
+
+Write diagnostic output expected to exceed three lines to a named file; report
+its location and concise status. Never include credentials/private transcripts.
 
 Git identity is configured locally, never globally: Georgi Slavchev
 <141998846+slavch3g@users.noreply.github.com>. The GitHub connector identity and the
