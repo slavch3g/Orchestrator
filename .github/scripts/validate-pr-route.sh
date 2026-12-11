@@ -5,9 +5,10 @@ set -eu
 case "$PR_BASE" in
   develop|main|batch/*|llm-11-scheduler|llm-15-integrations) ;;
   llm-17-model-routing)
-    if [ "$PR_HEAD" != llm-52-model-capabilities ]; then
-      echo 'LLM-17 child route requires explicit authorization'; exit 1
-    fi ;;
+    case "$PR_HEAD" in
+      llm-52-model-capabilities|llm-53-quota-routing) ;;
+      *) echo 'LLM-17 child route requires explicit authorization'; exit 1 ;;
+    esac ;;
   *) echo 'Unexpected PR target'; exit 1 ;;
 esac
 case "$PR_HEAD" in
@@ -43,4 +44,7 @@ if [ "$PR_BASE" = main ] && [ "$PR_HEAD" != develop ]; then
 fi
 if [ "$PR_HEAD" = llm-52-model-capabilities ] && [ "$PR_BASE" != llm-17-model-routing ]; then
   echo 'LLM-52 child must target llm-17-model-routing'; exit 1
+fi
+if [ "$PR_HEAD" = llm-53-quota-routing ] && [ "$PR_BASE" != llm-17-model-routing ]; then
+  echo 'LLM-53 child must target llm-17-model-routing'; exit 1
 fi

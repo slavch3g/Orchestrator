@@ -3,6 +3,8 @@
 LLM-52 adds [configured DEV/REV model recommendations](docs/model-recommendations.md).
 Recommendations explain technical fit, quality floors and uncertainty; they do
 not authorize execution. Live worker execution remains disabled.
+LLM-53 adds [bounded routing and exact execution evidence](docs/model-routing.md),
+preserving current authorization, quota and disabled funding gates.
 
 Private, single-project foundation for budget-aware DEV/REV software development.
 V1 supports **Orchestrator itself only**. Linear owns authorized work; GitHub owns
