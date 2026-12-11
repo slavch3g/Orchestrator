@@ -1,16 +1,22 @@
 """Read-only bounded selection gates. Scheduler/ledgers retain dispatch authority."""
 
-from collections.abc import Callable
 from datetime import datetime
 from typing import Protocol, get_args
 from uuid import UUID
 
 from pydantic import ValidationError
 
+from orchestrator.application.authorization import require_manifest_policy
 from orchestrator.application.model_recommendations import recommend_models
+from orchestrator.application.policy_packets import pin_batch
 from orchestrator.application.quota import decide_quota
 from orchestrator.application.subscription_quota import assess_subscription
-from orchestrator.domain.authorization import ApprovedManifest, Model, TaskPermission
+from orchestrator.domain.authorization import (
+    ApprovedManifest,
+    AuthorizationDenied,
+    Model,
+    TaskPermission,
+)
 from orchestrator.domain.credits import CreditPermit
 from orchestrator.domain.intake import ORCHESTRATOR_PROJECT, ORCHESTRATOR_REPOSITORY
 from orchestrator.domain.model_capabilities import CapabilityCatalog, ModelCapability
@@ -22,9 +28,11 @@ from orchestrator.domain.model_routing import (
     RoutingRequest,
 )
 from orchestrator.domain.quota import QuotaContext
+from orchestrator.policies import load_policy
 
 
 class RoutingAuthority(Protocol):
+    def current_time(self) -> datetime: ...
     def current_manifest(self, batch_id: UUID) -> ApprovedManifest | None: ...
 
 
@@ -55,10 +63,11 @@ class BoundedModelRouter:
         authority: RoutingAuthority,
         configuration: RoutingConfigurationSource,
         resources: RoutingResources,
-        clock: Callable[[], datetime],
     ) -> None:
         self._authority, self._configuration = authority, configuration
-        self._resources, self._clock = resources, clock
+        self._resources = resources
+        # Persisted approval/expiry decisions share the authority's time domain.
+        self._clock = authority.current_time
 
     def _current(
         self, request: RoutingRequest
@@ -71,13 +80,18 @@ class BoundedModelRouter:
         # or schema-valid provenance strings are execution permission.
         manifest = ApprovedManifest.model_validate(manifest.model_dump())
         config = RoutingConfiguration.model_validate(config.model_dump())
+        try:
+            require_manifest_policy(manifest)
+        except AuthorizationDenied as exc:
+            raise RoutingDenied(str(exc)) from None
         now = self._clock()
         if (
             manifest.batch_id != request.batch_id
             or manifest.revision != request.manifest_revision
             or manifest.digest != request.manifest_hash
             or manifest.base_sha != request.base_sha
-            or manifest.policy_revision != config.digest
+            or manifest.routing_configuration_hash != config.digest
+            or manifest.policy_revision != request.engineering_policy_reference
             or config.digest != request.configuration_hash
             or not manifest.approved_at <= now
             or not manifest.not_before <= now < manifest.expires_at
@@ -304,6 +318,7 @@ class BoundedModelRouter:
             if final_manifest != manifest or final_config != config:
                 raise RoutingDenied("authority changed during routing; refresh required")
             return RoutingDecision(
+                policy_pin=pin_batch(manifest, load_policy()),
                 request=request,
                 evaluated_at=self._clock(),
                 planned_profile=best,

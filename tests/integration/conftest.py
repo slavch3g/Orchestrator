@@ -14,6 +14,7 @@ from orchestrator.persistence.authorization_tables import (
     exceptional_approvals,
     manifests,
 )
+from orchestrator.persistence.completion_tables import integration_events, integrations
 from orchestrator.persistence.credit_tables import (
     credit_accounts,
     credit_batches,
@@ -23,6 +24,12 @@ from orchestrator.persistence.credit_tables import (
     credit_settlements,
 )
 from orchestrator.persistence.database import create_database_engine
+from orchestrator.persistence.lifecycle_tables import (
+    lifecycle_events,
+    lifecycles,
+    preparation_events,
+    preparation_intents,
+)
 from orchestrator.persistence.queue_tables import attempts, checkpoints, execution_slot, jobs
 from orchestrator.persistence.quota_tables import quota_states, subscription_quota_state
 from orchestrator.persistence.scheduler_tables import scheduler_events
@@ -43,6 +50,8 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
             # absent from runtime code/GUCs; actual DB identity is checked again.
             assert connection.scalar(text("SELECT current_database()")) == "orchestrator_test"
             credit_history = (
+                integration_events,
+                integrations,
                 credit_settlements,
                 credit_reservations,
                 credit_observations,
@@ -51,6 +60,12 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
                 credit_accounts,
             )
             history = (
+                integration_events,
+                integrations,
+                preparation_events,
+                preparation_intents,
+                lifecycle_events,
+                lifecycles,
                 scheduler_events,
                 *credit_history,
                 subscription_quota_state,
@@ -69,6 +84,12 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
             # PostgreSQL DDL is transactional: any failure rolls back the trigger
             # changes too, so no disabled protection can leak from failed cleanup.
             connection.execute(update(execution_slot).values(active_attempt_id=None))
+            connection.execute(delete(integration_events))
+            connection.execute(delete(integrations))
+            connection.execute(delete(preparation_events))
+            connection.execute(delete(preparation_intents))
+            connection.execute(delete(lifecycle_events))
+            connection.execute(delete(lifecycles))
             connection.execute(delete(scheduler_events))
             for table in credit_history:
                 connection.execute(delete(table))

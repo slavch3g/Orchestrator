@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from orchestrator.domain.funding import FundingAssessment, FundingCapabilityReport, FundingMode
 
@@ -39,6 +39,9 @@ class ExecutionRequest(Contract):
     deadline: AwareDatetime
     time_budget_seconds: float = Field(default=1800, gt=0, le=1800)
     sandbox: Literal["read-only", "workspace-write"] = "read-only"
+    # Optional worker-local bound for prepared work. Never renew on binding or
+    # transport; control must use the exact request issued on this clock domain.
+    monotonic_deadline: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_scope(self) -> "ExecutionRequest":
@@ -56,6 +59,7 @@ class AgentPayload(Contract):
     summary: str = Field(min_length=1, max_length=4000)
     evidence: list[str] = Field(max_length=20)
     checkpoint: str | None = Field(max_length=4000)
+    handoff: dict[str, JsonValue] | None = None
 
 
 class ModelMetadata(Contract):

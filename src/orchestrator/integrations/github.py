@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 from orchestrator.application.github import (
@@ -27,6 +27,13 @@ from orchestrator.domain.github import (
 )
 from orchestrator.domain.intake import IssueIdentity, ManifestReference
 from orchestrator.domain.linear_sync import SyncResult
+
+if TYPE_CHECKING:
+    from orchestrator.domain.integration_completion import IntegrationPlan
+    from orchestrator.integrations.orchestration_github import (
+        FencedGitHubTransport,
+        OrchestrationGitHubBinding,
+    )
 
 
 class CurrentGitHubAuthority(Protocol):
@@ -107,9 +114,27 @@ class GitHubOperationsAdapter:
         self._authority, self._github, self._reviews = authority, github, reviews
         self._local, self._workflow, self._clock = local, workflow, clock
 
+    def orchestration_port(
+        self, identity: IssueIdentity, plan: "IntegrationPlan", transport: "FencedGitHubTransport"
+    ) -> "OrchestrationGitHubBinding":
+        """Bind the same reviewed transport/authority, never substitute cleanup authority."""
+        from orchestrator.integrations.orchestration_github import OrchestrationGitHubBinding
+
+        if transport is not self._github:
+            raise GitHubRejected("orchestration must use the same scoped GitHub transport")
+        return OrchestrationGitHubBinding(
+            self._authority, transport, self._reviews, self._workflow, identity, plan, self._clock
+        )
+
     def _grant(
         self, identity: IssueIdentity, manifest: ManifestReference, operation_id: UUID, action: str
     ) -> GitHubGrant:
+        from orchestrator.integrations.orchestration_github import FencedGitHubTransport
+
+        if action in {"squash", "cleanup", "recover"} and isinstance(
+            self._github, FencedGitHubTransport
+        ):
+            raise GitHubRejected("fenced transport requires the durable coordinator binding")
         grant = self._authority.current(identity, operation_id)
         if (
             grant is None

@@ -28,6 +28,12 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
                 allowed = (
                     {
                         "scheduler_events",
+                        "source_integrations",
+                        "source_integration_events",
+                        "issue_lifecycles",
+                        "lifecycle_events",
+                        "lifecycle_preparations",
+                        "lifecycle_preparation_events",
                         "jobs",
                         "attempts",
                         "execution_slot",
@@ -62,7 +68,7 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             assert schemas <= set(inspect(connection).get_schema_names())
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0015_scheduler_integrations"
+                == "0065_parent_integration"
             )
             assert set(inspect(connection).get_table_names(schema="audit")) == {
                 "linear_sync_checkpoints",

@@ -49,6 +49,7 @@ class SystemSchedulerClock:
 
 
 class AuthorizationGate(Protocol):
+    def current_time(self) -> datetime: ...
     def check_attempt(self, identity: LeaseIdentity) -> AuthorizationDecision: ...
 
 
@@ -92,7 +93,9 @@ class SchedulerRunner(Protocol):
 
 def request_hash(request: ExecutionRequest) -> str:
     # Preserve binding without persisting instructions/private transcripts.
-    return hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+    # Preserve the historical digest for requests without the new local bound.
+    exclude = {"monotonic_deadline"} if request.monotonic_deadline is None else None
+    return hashlib.sha256(request.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
 class Scheduler:
@@ -114,10 +117,14 @@ class Scheduler:
         runner: SchedulerRunner,
         *,
         clock: SchedulerClock | None = None,
+        review_binding: Callable[[LeaseIdentity, ExecutionRequest], bool] | None = None,
+        dispatch_guard: Callable[[LeaseIdentity, ExecutionRequest], None] | None = None,
     ) -> None:
         self.queue, self.leases, self.authorization = queue, leases, authorization
         self.quota, self.credits, self.journal, self.runner = quota, credits, journal, runner
         self.clock = clock or SystemSchedulerClock()
+        self.review_binding = review_binding
+        self.dispatch_guard = dispatch_guard
         self._cutoffs: dict[UUID, tuple[str, float]] = {}
 
     def claim(self, worker_id: str, attempt_id: UUID) -> JobClaim | None:
@@ -148,7 +155,6 @@ class Scheduler:
                 request.issue_id,
                 request.repository,
                 request.role,
-                request.base_sha,
                 request.model,
                 request.reasoning,
             )
@@ -157,12 +163,19 @@ class Scheduler:
                 job.issue_id,
                 job.repository,
                 job.role,
-                job.base_sha,
                 job.model,
                 job.reasoning,
             )
             or request.deadline > attempt.deadline
             or request.time_budget_seconds > job.time_budget_seconds
+            or (
+                request.base_sha != job.base_sha
+                and not (
+                    request.role == "REV"
+                    and self.review_binding is not None
+                    and self.review_binding(identity, request)
+                )
+            )
         ):
             raise LeaseRejected("scheduler_request_binding")
         return JobClaim(job=job, attempt=attempt)
@@ -172,16 +185,18 @@ class Scheduler:
     ) -> tuple[tuple[str, ...], FundingAssessment | None, QuotaState | None]:
         evidence = BoundaryEvidence.model_validate(evidence)
         reasons: list[str] = []
-        now = self.clock.utcnow()
         try:
             auth = self.authorization.check_attempt(claim.attempt.identity)
             if (
                 auth.attempt_id != request.attempt_id
-                or not auth.evaluated_at <= self.clock.utcnow() < auth.valid_until
+                or (auth.batch_id, auth.manifest_revision, auth.manifest_hash)
+                != (claim.job.batch_id, claim.job.manifest_revision, claim.job.manifest_hash)
+                or not auth.evaluated_at <= self.authorization.current_time() < auth.valid_until
             ):
                 reasons.append("authorization_stale")
         except Exception:
             reasons.append("authorization_denied_or_unavailable")
+        now = self.authorization.current_time()
         quality = evidence.quality
         if quality is None or not (
             quality.accepted
@@ -203,7 +218,11 @@ class Scheduler:
                 request.funding_mode,
             ):
                 reasons.append("funding_mismatch")
-            if not 0 <= (self.clock.utcnow() - funding.evaluated_at).total_seconds() < 30:
+            if (
+                not 0
+                <= (self.authorization.current_time() - funding.evaluated_at).total_seconds()
+                < 30
+            ):
                 reasons.append("funding_stale")
         except (ValidationError, TypeError, ValueError, AttributeError):
             reasons.append("funding_invalid_or_untrusted")
@@ -224,7 +243,7 @@ class Scheduler:
                 reasons.append("quota_" + quota.decision.reason)
             elif (
                 quota.decision.valid_until is None
-                or self.clock.utcnow() >= quota.decision.valid_until
+                or self.authorization.current_time() >= quota.decision.valid_until
             ):
                 reasons.append("quota_expired")
         except Exception:
@@ -235,7 +254,11 @@ class Scheduler:
             else:
                 try:
                     permit = self.credits.validate_reservation(evidence.credit_reservation_id)
-                    if not permit.evaluated_at <= self.clock.utcnow() < permit.valid_until:
+                    if (
+                        not permit.evaluated_at
+                        <= self.authorization.current_time()
+                        < permit.valid_until
+                    ):
                         reasons.append("credit_permission_expired")
                     # Credit permits are accounting snapshots, never an override.
                     if permit.live_dispatch_enabled is not True:
@@ -246,7 +269,12 @@ class Scheduler:
         # snapshot is never cached as permission for dispatch/continuation.
         try:
             auth = self.authorization.check_attempt(claim.attempt.identity)
-            if self.clock.utcnow() >= auth.valid_until:
+            if (
+                auth.attempt_id != request.attempt_id
+                or (auth.batch_id, auth.manifest_revision, auth.manifest_hash)
+                != (claim.job.batch_id, claim.job.manifest_revision, claim.job.manifest_hash)
+                or not auth.evaluated_at <= self.authorization.current_time() < auth.valid_until
+            ):
                 reasons.append("authorization_expired")
         except Exception:
             reasons.append("authorization_denied_or_unavailable")
@@ -270,7 +298,7 @@ class Scheduler:
             issue_id=claim.job.issue_id,
             operation=operation,
             request_hash=request_hash(request),
-            evaluated_at=self.clock.utcnow(),
+            evaluated_at=self.authorization.current_time(),
             deadline=min(request.deadline, claim.attempt.deadline),
             elapsed_seconds=max(0, self.clock.monotonic() - started),
             action="blocked" if operation == "dispatch" else "stop",
@@ -300,11 +328,14 @@ class Scheduler:
             0,
             min(
                 request.time_budget_seconds,
-                (request.deadline - self.clock.utcnow()).total_seconds(),
+                (request.deadline - self.authorization.current_time()).total_seconds(),
                 1800,
             ),
         )
         self._cutoffs[request.attempt_id] = (digest, deadline)
+        if request.monotonic_deadline is not None:
+            deadline = min(deadline, request.monotonic_deadline)
+            self._cutoffs[request.attempt_id] = (digest, deadline)
         return deadline
 
     async def dispatch(
@@ -314,6 +345,7 @@ class Scheduler:
         evidence: BoundaryEvidence,
         *,
         resume_from: UUID | None = None,
+        on_started: Callable[[Any], None] | None = None,
     ) -> SchedulerEvent:
         started = self.clock.monotonic()
         hard = self._deadline(request)
@@ -331,6 +363,11 @@ class Scheduler:
                 lambda: self.leases.require_reconciliation(identity, "worker_restart"), hard
             )
             raise LeaseRejected("scheduler_resume_requires_verified_new_attempt")
+        guard = self.dispatch_guard
+        if guard is not None:
+            if on_started is None:
+                raise LeaseRejected("lifecycle_registration_callback_required")
+            await self._bounded(lambda: guard(identity, request), hard)
         checkpoint = None
         if resume_from is not None:
             checkpoint = await self._bounded(
@@ -350,15 +387,31 @@ class Scheduler:
             return saved
         # Deliberately unreachable with LLM-48 contracts, including mocks. Any
         # future provider enablement must change/review those contracts first.
+        if guard is not None:
+            await self._bounded(lambda: guard(identity, request), hard)
         await self._bounded(
             lambda: self.leases.start(identity, "codex/" + str(identity.attempt_id)), hard
         )
-        handle = await asyncio.wait_for(
-            self.runner.resume(checkpoint, request, reconciled=True)
-            if checkpoint
-            else self.runner.start(request),
-            max(0, hard - self.clock.monotonic()),
-        )
+        handle = None
+        try:
+            if guard is not None:
+                await self._bounded(lambda: guard(identity, request), hard)
+            handle = await asyncio.wait_for(
+                self.runner.resume(checkpoint, request, reconciled=True)
+                if checkpoint
+                else self.runner.start(request),
+                max(0, hard - self.clock.monotonic()),
+            )
+            if on_started is not None:
+                await self._bounded(lambda: on_started(handle), hard)
+        except BaseException:
+            if handle is not None and self.runner.owns_handle(handle, request):
+                await self._stop_owned_after_authority_loss(identity, handle, hard)
+            else:
+                await self._bounded(
+                    lambda: self.leases.require_reconciliation(identity, "ambiguous"), hard
+                )
+            raise
         return await self.continue_owned(identity, request, handle, evidence)
 
     async def _stop_owned_after_authority_loss(

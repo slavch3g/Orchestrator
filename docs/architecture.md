@@ -141,6 +141,50 @@ no worker activation or live provider path is enabled. Exact verified recovery
 retains the singleton on uncertainty. [Integration, tests and remaining pilot
 blockers](scheduler-integration.md). Parent final acceptance remains separate.
 
+## LLM-56 pinned policy preparation
+
+The source-controlled Playbook6 snapshot and its reviewed content hash live in
+`orchestrator.policies`; domain owns immutable packet/pin contracts and application
+owns deterministic compilation. [Policy packet binding](policy-packets.md) covers
+the existing immutable manifest policy reference, exact acceptance hash, claim,
+deadline and independent role/session context. No schema change, provider call,
+current-authority cache, dispatch or workflow lifecycle is introduced. Restricted
+autonomous preparation rejects nested/elevated-risk/exceptional tasks while
+preserving supervised nested work. Both live funding paths and the unattended
+pilot remain blocked. LLM-11 is integrated; LLM-13 parent acceptance remains later.
+
+LLM-58 adds [owned worktree and typed handoff contracts](worktree-handoffs.md): domain
+records, application composition, local Git adapter and private file-backed control
+provenance outside agent worktrees. It reuses current authorization/LLM-56 pins and
+the actual runner ownership/result interface, with no start/resume or database
+migration. Loaded metadata is inspection-only; UUIDs alone do not authenticate a
+session, and the original budget cannot renew. Existing worker/funding stays off;
+LLM-61 lifecycle and LLM-64 integration/merged-source cleanup remain separate.
+
+LLM-61 now implements the internal [persistent DEV–CI–REV lifecycle](correction-lifecycle.md).
+Domain owns bounded records, application composes trusted CI/worktree/runner ports,
+and PostgreSQL migration0061 owns the issue projection and immutable journal.
+Exact-attempt stop verification remains the lease service's sole release authority.
+Both live funding paths and worker activation remain disabled; LLM-64 integration
+and source cleanup are separately authorized later work.
+
+LLM-64 adds [integration completion](integration-completion.md). Domain plans and
+proofs describe exact routes; the application verifies settled independent
+handoffs and coordinates typed GitHub/local/status ports. PostgreSQL reserves
+sources/targets and persists merge and cleanup separately. Local Git cleanup
+reuses private ownership records and compares exact refs. LLM-15 owns GitHub and
+status transports; no live merge/deletion is enabled by this implementation.
+
+
+LLM-13 correction A separates the Engineering Playbook and routing configuration
+pins within the existing immutable manifest. Relevant reviewed LLM-17 routing
+contracts are imported from develop `d04ca34a1c6d566a1901aaabf4f4ce7a540affe1`
+so the correction child can validate packet/router/evidence composition against
+its LLM-13 parent without importing the GitHub cleanup adapter or its migrations.
+The authorization port supplies database UTC for persisted decisions; local
+monotonic allowances remain separate. Historical manifests remain inspectable
+with their original hash and fail closed for execution until explicitly refreshed.
+
 
 ## Scoped integrations — LLM-15
 
@@ -181,3 +225,14 @@ The reconciliation revision 0015_scheduler_integrations has both 0009 and
 0059_control_events as parents. Neither migration history is rewritten. Metadata
 registers scheduler/authorization/quota/credit and control/sync audit tables together.
 The integrated schema does not activate workers, scheduling, external writes or hosting.
+
+
+LLM-13 Correction B preserves both imported lanes at exact develop d04ca34 and
+parent9ae84127. The existing GitHub facade now exposes an explicit orchestration
+binding for the same scoped transport/grants and independent receipt source.
+Serialized generation checks and the coordinator's durable owner/fence context
+cover deletion; no new cleanup owner or authorization store is created. Local Git
+cleanup and status synchronization remain the existing mandatory ports. New no-op
+migration0065_parent_integration joins0064_fence and0015_scheduler_integrations
+without editing accepted migrations. This composition does not activate a worker,
+funding, provider probes or the LLM-22 pilot.

@@ -28,7 +28,7 @@ def audited() -> tuple[RoutingDecision, JobRecord, ExecutionRequest, SchedulerEv
         manifest_revision=request.manifest_revision,
         manifest_hash=request.manifest_hash,
         scope_hash=request.scope_hash,
-        policy_revision=request.configuration_hash,
+        policy_revision=request.engineering_policy_reference,
         base_sha=request.base_sha,
         role=request.role,
         model=selected.model,
@@ -144,3 +144,15 @@ def test_scope_and_request_changes_invalidate_exact_candidate_evidence() -> None
         execution_evidence(
             decision, job, execution.model_copy(update={"instructions": "changed"}), event
         )
+
+
+@pytest.mark.parametrize(
+    "pin_field", ["policy_hash", "routing_configuration_hash", "manifest_hash"]
+)
+def test_evidence_rejects_substituted_composed_pins(pin_field: str) -> None:
+    decision, job, execution, event = audited()
+    changed = decision.model_copy(
+        update={"policy_pin": decision.policy_pin.model_copy(update={pin_field: "f" * 64})}
+    )
+    with pytest.raises(RoutingDenied):
+        execution_evidence(changed, job, execution, event)

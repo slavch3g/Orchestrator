@@ -22,6 +22,7 @@ from orchestrator.domain.runner import (
     QuotaSnapshot,
     QuotaWindow,
 )
+from orchestrator.policies import load_policy
 from orchestrator.providers.codex_funding import assess_funding
 from tests.unit.test_model_recommendations import POLICY, PREFERENCES, profile, task
 
@@ -64,7 +65,8 @@ def approved(config: RoutingConfiguration, now: datetime = NOW) -> ApprovedManif
         batch_id=UUID(int=53),
         revision=1,
         base_sha="a" * 40,
-        policy_revision=config.digest,
+        policy_revision=load_policy().manifest_reference,
+        routing_configuration_hash=config.digest,
         not_before=now - timedelta(seconds=1),
         expires_at=now + timedelta(minutes=30),
         approval_id=uuid4(),
@@ -96,6 +98,7 @@ def request(manifest: ApprovedManifest, config: RoutingConfiguration) -> Routing
         batch_id=manifest.batch_id,
         manifest_revision=manifest.revision,
         manifest_hash=manifest.digest,
+        engineering_policy_reference=manifest.policy_revision,
         configuration_hash=config.digest,
         identity=config.tasks[0].task.identity,
         role="DEV",
@@ -130,6 +133,9 @@ class Authority:
         self.manifest: ApprovedManifest | None = manifest
         self.calls = 0
         self.revoke_after_first = False
+
+    def current_time(self) -> datetime:
+        return NOW
 
     def current_manifest(self, batch_id: UUID) -> ApprovedManifest | None:
         self.calls += 1
@@ -228,7 +234,7 @@ def router(
     manifest = approved(config)
     auth, source, resources = Authority(manifest), Configuration(config), Resources()
     return (
-        BoundedModelRouter(auth, source, resources, lambda: NOW),
+        BoundedModelRouter(auth, source, resources),
         auth,
         source,
         resources,

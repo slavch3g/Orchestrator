@@ -96,3 +96,21 @@ commit. Failed cleanup rolls back transactional DDL. This test-only administrati
 path is absent from runtime code and exposes no GUC/approval bypass. Runtime DML
 cannot remove history; trusted schema owners/admins can still alter/drop triggers
 and must never be treated as untrusted runtime SQL writers.
+
+
+## Composed pins and time domain — LLM-13 correction A
+
+`policy_revision` pins the reviewed Engineering Playbook revision and hash.
+`routing_configuration_hash` independently pins all reviewed routing content.
+Both bind the canonical approved manifest digest used by jobs, decisions, packets,
+routing and persisted evidence. `require_manifest_policy` rejects missing or
+incompatible composition at approval and every evaluation. Legacy records retain
+their original digest for inspection and cannot execute without a newly approved
+revision; the append-only database history is unchanged.
+
+`PostgresAuthorizationStore.current_time()` reads `clock_timestamp()` through a
+bounded database transaction and never falls back to the host clock. Consumers
+use that same domain for persisted eligibility, packet age and expiry. Local
+monotonic execution cutoffs remain independent and never renew. External evidence
+with future timestamps still denies; test CI/permit fixtures must deliberately
+use database time rather than assume host/database clock equality.

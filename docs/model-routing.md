@@ -11,7 +11,7 @@ only execution authority and must repeat its own current checks.
 `RoutingConfiguration` contains the complete reviewed catalog, role quality
 policy, founder preferences, classification facts for the batch, and optimization
 priority. Its canonical digest is bound by the existing
-`ApprovedManifest.policy_revision`. The request must name that digest and exact
+`ApprovedManifest.routing_configuration_hash`. The request must name that digest and exact
 manifest revision/hash, issue UUID/identifier, acceptance scope hash, role and
 repository base. An old free-form policy revision does not satisfy this contract.
 Changing configuration contents, including preferences with unchanged revision
@@ -106,3 +106,12 @@ head; full PostgreSQL upgrade/downgrade/re-upgrade and parity regression remains
 required. The shared CI-route file overlap with LEFT's lifecycle work remains
 an integration note; this child authorizes only its exact parent route. LLM-79
 remains deferred, and existing GitHub-hosted CI is unchanged.
+
+
+LLM-13 correction A composes this immutable routing hash with the separate
+`policy_revision = playbook-6@<engineering hash>` pin. Both participate in the
+canonical manifest digest. Routing requests name both references, and decisions
+and execution evidence carry the same `BatchPolicyPin` as DEV/REV packets.
+Missing, replaced or incompatible references deny; old approvals are inspection
+only and require an explicitly approved new revision. The PostgreSQL authority's
+`current_time()` supplies persisted approval/expiry time, independent of host UTC.

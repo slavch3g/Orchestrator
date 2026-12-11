@@ -1,11 +1,17 @@
 """Read current approval from the existing ledger; no new authorization writes."""
 
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import Engine, select
 
-from orchestrator.domain.authorization import ApprovedManifest, AuthorizationUnavailable
+from orchestrator.application.authorization import require_manifest_policy
+from orchestrator.domain.authorization import (
+    ApprovedManifest,
+    AuthorizationDenied,
+    AuthorizationUnavailable,
+)
 from orchestrator.domain.jobs import QueueUnavailable
 from orchestrator.persistence.authorization_tables import batches, manifests
 from orchestrator.persistence.transactions import database_now, queue_transaction
@@ -14,6 +20,13 @@ from orchestrator.persistence.transactions import database_now, queue_transactio
 class PostgresRoutingAuthority:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+
+    def current_time(self) -> datetime:
+        try:
+            with queue_transaction(self._engine) as connection:
+                return database_now(connection)
+        except QueueUnavailable:
+            raise AuthorizationUnavailable("routing_clock_unavailable") from None
 
     def current_manifest(self, batch_id: UUID) -> ApprovedManifest | None:
         try:
@@ -35,6 +48,7 @@ class PostgresRoutingAuthority:
                 if row is None or row["revoked_at"] is not None:
                     return None
                 manifest = ApprovedManifest.model_validate(row["payload"])
+                require_manifest_policy(manifest)
                 now = database_now(connection)
                 if (
                     manifest.batch_id != batch_id
@@ -46,5 +60,5 @@ class PostgresRoutingAuthority:
                 ):
                     return None
                 return manifest
-        except (QueueUnavailable, ValidationError, ValueError, TypeError):
+        except (QueueUnavailable, ValidationError, AuthorizationDenied, ValueError, TypeError):
             raise AuthorizationUnavailable("current routing approval unavailable") from None

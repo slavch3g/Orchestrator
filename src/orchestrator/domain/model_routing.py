@@ -18,12 +18,13 @@ from orchestrator.domain.model_capabilities import (
     RecommendationRole,
     RecommendationTask,
 )
+from orchestrator.domain.policy import BatchPolicyPin
 from orchestrator.domain.quota import QuotaDecision, SubscriptionQuotaState, WindowConsumption
 from orchestrator.domain.runner import CapabilityReport, QuotaSnapshot
 
 
 class RoutingConfiguration(AuthorizationContract):
-    """Trusted policy contents, bound by ApprovedManifest.policy_revision digest.
+    """Trusted policy contents, bound by ApprovedManifest.routing_configuration_hash.
 
     Changing classification, quality floors, capabilities, preferences or priority
     requires an explicitly approved manifest refresh, not an agent's new digest.
@@ -64,6 +65,7 @@ class RoutingRequest(AuthorizationContract):
     batch_id: UUID
     manifest_revision: int = Field(strict=True, gt=0)
     manifest_hash: Digest
+    engineering_policy_reference: str
     configuration_hash: Digest
     identity: IssueIdentity
     role: RecommendationRole
@@ -102,6 +104,7 @@ class CandidateRoutingEvidence(AuthorizationContract):
 
 
 class RoutingDecision(AuthorizationContract):
+    policy_pin: BatchPolicyPin
     request: RoutingRequest
     evaluated_at: AwareDatetime
     planned_profile: ModelCapability | None
@@ -123,6 +126,7 @@ class RoutingDecision(AuthorizationContract):
 class RoutingExecutionEvidence(AuthorizationContract):
     """Job selection and runner reports are not proof a model actually executed."""
 
+    policy_pin: BatchPolicyPin
     scheduler_event_id: UUID
     attempt_id: UUID
     planned_model: str | None

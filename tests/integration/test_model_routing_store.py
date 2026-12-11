@@ -48,7 +48,6 @@ def test_router_uses_persisted_current_approval_without_changing_ledger(
         PostgresRoutingAuthority(queue_engine),
         fixtures.Configuration(config),
         fixtures.Resources(),
-        lambda: now,
     )
     req = fixtures.request(manifest, config)
     result = service.route(req)

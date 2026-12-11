@@ -149,8 +149,9 @@ Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
 Engineering Playbook revision 6 retains the requirement for decomposed children to branch from and
-PR to their parent integration branch. LLM-49 targets `llm-11-scheduler`; LLM-11's
-final PR targets develop only after all children and full parent CI/independent REV.
+PR to their parent integration branch. LLM-11 and all seven children are integrated
+and cleaned up. Current LLM-58 targets `llm-13-orchestration`; the parent may target
+develop only after its remaining authorized children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
 outbound MacBook worker; [hosted configuration](deploy/railway/README.md) is kept
@@ -178,6 +179,39 @@ quality, account quota and funding, and supports bounded stop and verified
 recovery. Both live paths remain denied; the worker CLI stays disabled.
 [Scheduler integration and validation boundaries](docs/scheduler-integration.md).
 
+## Pinned task packets — LLM-56
+
+The versioned [engineering policy and packet compiler](docs/policy-packets.md)
+bind reviewed Playbook revision6 content to the approved manifest and each exact
+DEV/independent REV attempt, including acceptance, deadline, model/effort and
+funding constraints. Revision5 cleanup completion and revision6 file-first
+diagnostics are included. Unsupported autonomous nested/exceptional tasks reject;
+supervised nested branching remains supported. Packets never grant execution or
+merge authority, and both live funding paths stay disabled. LLM-56 targets its
+dedicated LLM-13 parent; later orchestration children remain separate approvals.
+
+LLM-58 adds [isolated worktrees and typed DEV/REV handoffs](docs/worktree-handoffs.md),
+with actual adapter-owned session provenance, exact candidate/base binding and
+interruption preservation. These internal primitives do not start providers or
+implement the LLM-61 workflow. Both live funding paths and the pilot remain blocked.
+
+LLM-61 adds the internal [persistent correction lifecycle](docs/correction-lifecycle.md),
+one combined three-correction limit, exact CI before independent REV and verified
+stop/recovery gates. Migration0061 follows LEFT0009; no worker/funding activation,
+live provider request or merge is enabled. Its child targets `llm-13-orchestration`.
+
+LLM-64 adds [exact integration and verified cleanup](docs/integration-completion.md):
+flat authorized routes, durable merge intent, independent receipt/CI gates and
+separate recoverable cleanup outcomes. GitHub/status transports remain LLM-15
+ports; both live funding paths and the unattended pilot remain disabled.
+
+
+LLM-13 integration correction A composes separate immutable engineering-policy
+and routing-configuration pins and uses authoritative database time for persisted
+eligibility. See [policy packets](docs/policy-packets.md) and
+[authorization](docs/authorization.md) for legacy compatibility and time domains.
+The cleanup adapter bridge and final develop reconciliation remain separate.
+
 
 ## Integrated Linear/GitHub/control boundary — LLM-15
 
@@ -192,3 +226,10 @@ Migration 0015_scheduler_integrations joins scheduler 0009 and control 0059
 (after 0055) without changing either approved branch. Run migrations explicitly;
 startup never migrates. See [final integration evidence](docs/llm-15-integration.md)
 and [Railway prerequisites](docs/railway-readiness.md).
+
+
+LLM-13 Correction B reconciles current develop into its dedicated child, retains
+both accepted lanes and Correction A policy/time contracts, and joins migration
+heads at0065_parent_integration. The [fenced GitHub binding](docs/orchestration-github.md)
+passes the existing coordinator's durable mutation guard through the shared
+integration boundary. Native unsupported writes, funding and dispatch stay disabled.

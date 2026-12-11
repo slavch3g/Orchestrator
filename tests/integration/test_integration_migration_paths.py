@@ -21,7 +21,15 @@ from tests.integration.test_job_queue import spec
 from tests.unit.test_control_plane import BATCH, NOW, Context, draft
 
 
-@pytest.mark.parametrize("starting_revision", ["0009", "0059_control_events"])
+@pytest.mark.parametrize(
+    "starting_revision",
+    [
+        "0009",
+        "0059_control_events",
+        "0064_fence",
+        "0015_scheduler_integrations",
+    ],
+)
 def test_upgrade_from_each_branch_preserves_existing_data_and_merges_heads(
     monkeypatch: pytest.MonkeyPatch,
     starting_revision: str,
@@ -36,7 +44,7 @@ def test_upgrade_from_each_branch_preserves_existing_data_and_merges_heads(
         command.upgrade(config, starting_revision)
         context = Context()
         original = None
-        if starting_revision == "0009":
+        if starting_revision != "0059_control_events":
             record = PostgresJobQueue(engine).enqueue(spec())
             job_id = record.job_id
         else:
@@ -57,7 +65,7 @@ def test_upgrade_from_each_branch_preserves_existing_data_and_merges_heads(
         with engine.connect() as connection:
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0015_scheduler_integrations"
+                == "0065_parent_integration"
             )
             assert (
                 connection.scalar(
@@ -73,10 +81,15 @@ def test_upgrade_from_each_branch_preserves_existing_data_and_merges_heads(
         # branch heads and their data remain; relative -1 is ambiguous here.
         command.downgrade(config, starting_revision)
         with engine.connect() as connection:
-            assert set(connection.scalars(text("SELECT version_num FROM alembic_version"))) == {
-                "0009",
-                "0059_control_events",
-            }
+            expected = {
+                "0009": {"0009", "0059_control_events"},
+                "0059_control_events": {"0064_fence", "0059_control_events"},
+                "0064_fence": {"0064_fence", "0015_scheduler_integrations"},
+                "0015_scheduler_integrations": {"0064_fence", "0015_scheduler_integrations"},
+            }[starting_revision]
+            assert (
+                set(connection.scalars(text("SELECT version_num FROM alembic_version"))) == expected
+            )
         if job_id is not None:
             assert PostgresJobQueue(engine).get_job(job_id) == record
         if original is not None:

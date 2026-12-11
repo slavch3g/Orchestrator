@@ -24,10 +24,15 @@ def execution_evidence(
     execution = ExecutionRequest.model_validate(execution.model_dump())
     event = SchedulerEvent.model_validate(event.model_dump())
     request = decision.request
+    pin = decision.policy_pin
     candidate = decision.constrained_candidate
     if (
         candidate is None
-        or job.policy_revision != request.configuration_hash
+        or (pin.batch_id, pin.manifest_revision, pin.manifest_hash)
+        != (request.batch_id, request.manifest_revision, request.manifest_hash)
+        or pin.routing_configuration_hash != request.configuration_hash
+        or f"{pin.policy_revision}@{pin.policy_hash}" != request.engineering_policy_reference
+        or job.policy_revision != request.engineering_policy_reference
         or (job.batch_id, job.manifest_revision, job.manifest_hash, job.scope_hash)
         != (request.batch_id, request.manifest_revision, request.manifest_hash, request.scope_hash)
         or (job.issue_id, job.role, job.base_sha, job.repository)
@@ -53,6 +58,7 @@ def execution_evidence(
         raise RoutingDenied("scheduler evidence does not bind exact routing candidate/request")
     planned = decision.planned_profile
     return RoutingExecutionEvidence(
+        policy_pin=pin,
         scheduler_event_id=event.event_id,
         attempt_id=request.attempt_id,
         planned_model=planned.model if planned else None,

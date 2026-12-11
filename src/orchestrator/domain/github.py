@@ -169,3 +169,12 @@ class CleanupEvidence(IntakeContract):
 class IntegrationResult(IntakeContract):
     merge: SquashEvidence
     synchronization: SyncResult
+
+
+class RefObservation(IntakeContract):
+    """Authenticated branch incarnation; absent refs retain their tombstone identity."""
+
+    branch: Branch
+    sha: Sha | None
+    generation: str = Field(min_length=1, max_length=200)
+    observed_at: AwareDatetime

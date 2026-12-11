@@ -49,14 +49,14 @@ if [ "$PR_HEAD" = llm-53-quota-routing ] && [ "$PR_BASE" != llm-17-model-routing
   echo 'LLM-53 child must target llm-17-model-routing'; exit 1
 fi
 case "$PR_HEAD" in
-  llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle)
+  llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle|llm-64-integration-cleanup|llm-13-integration-correction-a|llm-13-integration-correction-b|llm-13-ancestry-reconciliation)
     if [ "$PR_BASE" != llm-13-orchestration ]; then
       echo 'LLM-13 child must target its authorized parent'; exit 1
     fi ;;
 esac
 if [ "$PR_BASE" = llm-13-orchestration ]; then
   case "$PR_HEAD" in
-    llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle) ;;
+    llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle|llm-64-integration-cleanup|llm-13-integration-correction-a|llm-13-integration-correction-b|llm-13-ancestry-reconciliation) ;;
     *) echo 'LLM-13 child route requires explicit authorization'; exit 1 ;;
   esac
 fi
