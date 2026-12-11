@@ -372,6 +372,14 @@ class CodexAdapter:
     async def interrupt(self, handle: ExecutionHandle) -> None:
         handle.cancel.set()
 
+    def owns_handle(self, handle: Any, request: ExecutionRequest) -> bool:
+        """Local ownership, never authorization or process-stop proof."""
+        return (
+            isinstance(handle, ExecutionHandle)
+            and self._handles.get(request.attempt_id) is handle
+            and handle.request == request
+        )
+
     async def collect_result(self, handle: ExecutionHandle) -> ExecutionResult:
         if handle.task is None:
             raise ProviderError("invalid_handle")
@@ -639,8 +647,12 @@ class CodexAdapter:
             raise ProviderError("model_reasoning_mismatch")
 
     def _guard_funding(self, state: _Attempt) -> None:
-        state.funding = assess_funding(state.handle.request, self._clock.utcnow())
+        state.funding = self.funding_assessment(state.handle.request)
         raise ProviderError("funding_capability_gap")
+
+    def funding_assessment(self, request: ExecutionRequest) -> FundingAssessment:
+        """Offline typed boundary assessment; never opens a provider process."""
+        return assess_funding(request, self._clock.utcnow())
 
     async def _execute(
         self, state: _Attempt, checkpoint: ExecutionCheckpoint | None

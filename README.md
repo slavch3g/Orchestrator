@@ -101,6 +101,8 @@ Revision `0006` adds persistent subscription quota pause/stop decisions;
 subscription-wide barriers and rejects zero-validity dispatch snapshots. No dispatch is enabled.
 Revision `0008` adds default-off manual credit permission and bounded accounting;
 [credit ledger and unsupported live-funding boundary](docs/credit-ledger.md).
+Revision `0009` adds immutable scheduler boundary audit and exact-attempt replay
+protection; [scheduler integration](docs/scheduler-integration.md).
 
 ## Structure and checks
 
@@ -141,7 +143,7 @@ Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
 Engineering Playbook revision 6 retains the requirement for decomposed children to branch from and
-PR to their parent integration branch. LLM-48 targets `llm-11-scheduler`; LLM-11's
+PR to their parent integration branch. LLM-49 targets `llm-11-scheduler`; LLM-11's
 final PR targets develop only after all children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
@@ -163,3 +165,9 @@ subscription and credit dispatch before provider startup: enforceable funding
 selection, trusted prospective consumption bounds, reporting latency and
 granularity remain unestablished. [Funding evidence and unattended pilot
 blockers](docs/provider-funding-capabilities.md).
+
+LLM-49 adds an internal scheduler composition and migration0009 for durable
+boundary audit/replay protection. It rechecks current authority, exact ownership,
+quality, account quota and funding, and supports bounded stop and verified
+recovery. Both live paths remain denied; the worker CLI stays disabled.
+[Scheduler integration and validation boundaries](docs/scheduler-integration.md).
