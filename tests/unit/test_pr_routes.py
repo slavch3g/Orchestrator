@@ -221,3 +221,24 @@ def test_ci_runs_for_every_pr_target_and_base_edit() -> None:
 )
 def test_final_llm15_parent_has_only_develop_as_upstream(base: str) -> None:
     assert validate_route("llm-15-integrations", base).returncode != 0
+
+
+@pytest.mark.parametrize(
+    ("head", "base", "allowed"),
+    [
+        ("llm-63-sup-manifest-planning", "llm-30-supervisor", True),
+        ("llm-63-sup-manifest-planning", "develop", False),
+        ("llm-63-sup-manifest-planning", "main", False),
+        ("llm-63-sup-manifest-planning", "batch/example", False),
+        ("llm-63-sup-manifest-planning", "llm-13-orchestration", False),
+        ("llm-63-sup-manifest-planning-extra", "llm-30-supervisor", False),
+        ("llm-66-batch-lifecycle", "llm-30-supervisor", False),
+        ("standalone", "llm-30-supervisor", False),
+        ("llm-30-supervisor", "develop", True),
+        ("llm-30-supervisor", "main", False),
+        ("llm-30-supervisor", "batch/example", False),
+        ("llm-30-supervisor", "llm-13-orchestration", False),
+    ],
+)
+def test_llm63_exact_child_parent_routes(head: str, base: str, allowed: bool) -> None:
+    assert (validate_route(head, base).returncode == 0) == allowed

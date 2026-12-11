@@ -1,5 +1,12 @@
 # Approved architecture baseline — LLM-8 / LLM-10
 
+LLM-63 adds domain SUP planning contracts and an application planner that composes
+the existing routing recommendations, task snapshots and immutable manifest pins.
+The existing authenticated control service owns exact proposal approval; existing
+PostgreSQL JSONB control events persist evidence. Internal approved-manifest
+preparation does not activate scheduling, ledger writes or funding. See
+[SUP planning and approval boundary](supervisor-planning.md).
+
 Approved 9 December 2026 in Linear General / Orchestrator:
 
 - [Project handoff](https://linear.app/ai-reference-library/document/orchestrator-project-handoff-and-architecture-f2ec2ee6cfcb)

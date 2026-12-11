@@ -106,7 +106,9 @@ def test_legacy_hash_survives_inspection_but_cannot_be_authorized_or_pinned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     policy, manifest, claim, _, _, _, _, _ = composed(monkeypatch)
-    historical = manifest.model_dump(mode="json", exclude={"routing_configuration_hash"})
+    historical = manifest.model_dump(
+        mode="json", exclude={"routing_configuration_hash", "planning_hash"}
+    )
     canonical = json.dumps(historical, sort_keys=True, separators=(",", ":"))
     legacy = ApprovedManifest.model_validate(historical)
     assert legacy.digest == hashlib.sha256(canonical.encode()).hexdigest()

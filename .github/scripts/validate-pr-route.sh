@@ -3,6 +3,11 @@ set -eu
 
 # Routing is an additional deterministic check, not merge/scope authorization.
 case "$PR_BASE" in
+  llm-30-supervisor)
+    case "$PR_HEAD" in
+      llm-63-sup-manifest-planning) ;;
+      *) echo 'LLM-30 child route requires explicit authorization'; exit 1 ;;
+    esac ;;
   develop|main|batch/*|llm-11-scheduler|llm-13-orchestration|llm-15-integrations) ;;
   llm-17-model-routing)
     case "$PR_HEAD" in
@@ -11,6 +16,12 @@ case "$PR_BASE" in
     esac ;;
   *) echo 'Unexpected PR target'; exit 1 ;;
 esac
+if [ "$PR_HEAD" = llm-63-sup-manifest-planning ] && [ "$PR_BASE" != llm-30-supervisor ]; then
+  echo 'LLM-63 child must target llm-30-supervisor'; exit 1
+fi
+if [ "$PR_HEAD" = llm-30-supervisor ] && [ "$PR_BASE" != develop ]; then
+  echo 'Supervised LLM-30 parent must target develop'; exit 1
+fi
 case "$PR_HEAD" in
   llm-43-job-queue|llm-44-leases|llm-45-authorization|llm-46-quota-policy|llm-47-credit-ledger|llm-48-provider-capability|llm-49-scheduler-integration)
     if [ "$PR_BASE" != llm-11-scheduler ]; then

@@ -1,5 +1,10 @@
 # Orchestrator
 
+LLM-63 adds [restricted SUP manifest planning and founder approval handoffs](docs/supervisor-planning.md)
+through the existing authenticated control boundary. Proposals bind exact task
+snapshots, dependency order, estimates, models, limits and policy/routing pins;
+funding and execution remain disabled.
+
 LLM-52 adds [configured DEV/REV model recommendations](docs/model-recommendations.md).
 Recommendations explain technical fit, quality floors and uncertainty; they do
 not authorize execution. Live worker execution remains disabled.
