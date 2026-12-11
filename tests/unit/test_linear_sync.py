@@ -148,10 +148,14 @@ class MemoryCheckpoints:
         projection: IssueProjection,
         initial_digest: str,
         expected: SyncCheckpoint | None,
+        *,
+        recovery: bool = False,
     ) -> SyncCheckpoint:
         if expected != self.state:
             raise SyncConflict("concurrent checkpoint change")
-        self.state = prepare_checkpoint(identity, projection, initial_digest, self.state)
+        self.state = prepare_checkpoint(
+            identity, projection, initial_digest, self.state, recovery=recovery
+        )
         return self.state
 
     def confirm(self, expected: SyncCheckpoint) -> SyncCheckpoint:

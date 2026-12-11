@@ -12,6 +12,7 @@ from orchestrator.application.linear_sync import (
     desired_state,
     reconcile_description,
     render_block,
+    validate_history,
 )
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
@@ -48,6 +49,8 @@ class SyncCheckpointStore(Protocol):
         projection: IssueProjection,
         initial_digest: str,
         expected: SyncCheckpoint | None,
+        *,
+        recovery: bool = False,
     ) -> SyncCheckpoint: ...
 
     def confirm(self, expected: SyncCheckpoint) -> SyncCheckpoint: ...
@@ -116,12 +119,25 @@ class LinearSyncAdapter:
             raise SyncConflict("unknown, archived or cross-project sync issue")
 
     def reconcile(self, identity: IssueIdentity, manifest: ManifestReference) -> SyncResult:
+        return self._reconcile(identity, manifest, recovery=False)
+
+    def recover(self, identity: IssueIdentity, manifest: ManifestReference) -> SyncResult:
+        """Explicit metadata-only permission; never approves the resulting content digest."""
+        return self._reconcile(identity, manifest, recovery=True)
+
+    def _reconcile(
+        self, identity: IssueIdentity, manifest: ManifestReference, *, recovery: bool
+    ) -> SyncResult:
         current = self._current(identity, manifest)
+        if recovery and not current.grant.allow_recovery:
+            raise SyncConflict("explicit current metadata recovery authority required")
         projection = canonical_projection(current.projection)
         status, phase = desired_state(projection)
         issue = self._client.issue(identity)
         self._validate_issue(issue, identity)
         checkpoint = self._checkpoints.read(identity)
+        if recovery and checkpoint is None:
+            raise SyncConflict("persisted checkpoint required for recovery")
         if checkpoint is not None and checkpoint.identity != identity:
             raise SyncConflict("checkpoint identity mismatch")
         catalog = self._client.phase_catalog()
@@ -154,6 +170,7 @@ class LinearSyncAdapter:
                 projection,
                 hashlib.sha256(issue.description.encode()).hexdigest(),
                 checkpoint,
+                recovery=recovery,
             )
             projection_digest = hashlib.sha256(projection.model_dump_json().encode()).hexdigest()
             canonical = json.dumps(
@@ -207,3 +224,30 @@ class LinearSyncAdapter:
             observed_content_sha256=digest,
             manifest_refresh_required=digest != current.grant.approved_content_sha256,
         )
+
+    def verify_synchronized(
+        self, identity: IssueIdentity, manifest: ManifestReference
+    ) -> AuthorizedIssueProjection:
+        """Read-only integration gate; no cached mirror or implicit refresh."""
+        current = self._current(identity, manifest)
+        projection = canonical_projection(current.projection)
+        checkpoint = self._checkpoints.read(identity)
+        if checkpoint is None or not checkpoint.confirmed:
+            raise SyncConflict("confirmed persisted synchronization required before integration")
+        validate_history(checkpoint.projection, projection)
+        if checkpoint.projection != projection:
+            raise SyncConflict("current authoritative history is not synchronized")
+        issue = self._client.issue(identity)
+        self._validate_issue(issue, identity)
+        reconcile_description(issue.description, projection, checkpoint=checkpoint)
+        if (
+            acceptance_content_digest(issue.title, issue.description)
+            != current.grant.approved_content_sha256
+        ):
+            raise SyncConflict("explicit approved manifest refresh required before integration")
+        if (
+            self._current(identity, manifest) != current
+            or self._checkpoints.read(identity) != checkpoint
+        ):
+            raise SyncConflict("synchronization authority/checkpoint changed during verification")
+        return current

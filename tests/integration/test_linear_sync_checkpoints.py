@@ -69,7 +69,17 @@ def test_persisted_sync_intents_cas_restart_and_deletion_guards(
         assert next_pending.previous_projection == initial and not next_pending.confirmed
         with pytest.raises(SyncConflict):
             store.confirm(pending)
-        final = store.confirm(next_pending)
+        advanced = next_projection.model_copy(update={"revision": 3, "stage": "paused"})
+        with pytest.raises(SyncConflict, match="requires recovery"):
+            store.prepare(identity, advanced, "b" * 64, next_pending)
+        recovered = restarted.prepare(identity, advanced, "b" * 64, next_pending, recovery=True)
+        assert recovered.previous_projection == initial
+        assert recovered.generation > next_pending.generation
+        with pytest.raises(SyncConflict):
+            store.confirm(next_pending)
+        with pytest.raises(SyncConflict):
+            store.prepare(identity, corrupt, "a" * 64, recovered, recovery=True)
+        final = store.confirm(recovered)
         assert store.read(identity) == final
         statements: list[Executable] = [
             delete(sync_checkpoints),

@@ -169,6 +169,7 @@ class SyncGrant(IntakeContract):
     valid_from: AwareDatetime
     expires_at: AwareDatetime
     allow_sync: bool
+    allow_recovery: bool = False
     approved_content_sha256: Digest
 
 

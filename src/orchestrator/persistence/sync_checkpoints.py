@@ -31,6 +31,8 @@ def prepare_checkpoint(
     projection: IssueProjection,
     initial_digest: str,
     old: SyncCheckpoint | None,
+    *,
+    recovery: bool = False,
 ) -> SyncCheckpoint:
     projection = canonical_projection(projection)
     if old is not None:
@@ -39,13 +41,15 @@ def prepare_checkpoint(
         validate_history(old.projection, projection)
         if old.projection == projection:
             return old
-        if not old.confirmed:
+        if not old.confirmed and not recovery:
             raise SyncConflict("pending sync intent requires recovery before advancing")
     return SyncCheckpoint(
         identity=identity,
         generation=old.generation + 1 if old else 1,
         projection=projection,
-        previous_projection=old.projection if old else None,
+        previous_projection=(old.projection if old.confirmed else old.previous_projection)
+        if old
+        else None,
         initial_description_sha256=old.initial_description_sha256 if old else initial_digest,
         confirmed=False,
     )
@@ -75,6 +79,8 @@ class PostgresSyncCheckpointStore:
         projection: IssueProjection,
         initial_digest: str,
         expected: SyncCheckpoint | None,
+        *,
+        recovery: bool = False,
     ) -> SyncCheckpoint:
         with self._engine.begin() as connection:
             state = connection.scalar(
@@ -87,7 +93,9 @@ class PostgresSyncCheckpointStore:
             old = SyncCheckpoint.model_validate(state) if state is not None else None
             if old != expected:
                 raise SyncConflict("concurrent checkpoint change")
-            result = prepare_checkpoint(identity, projection, initial_digest, old)
+            result = prepare_checkpoint(
+                identity, projection, initial_digest, old, recovery=recovery
+            )
             if old is None:
                 inserted = connection.execute(
                     insert(sync_checkpoints)
