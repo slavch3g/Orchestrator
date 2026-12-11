@@ -1,7 +1,7 @@
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -10,10 +10,16 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
-from sqlalchemy import Engine, delete, func, select, update
+from sqlalchemy import Connection, Engine, delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 
-from orchestrator.domain.authorization import ApprovedManifest, AuthorizationDenied
+from orchestrator.application.authorization import evaluate_authorization
+from orchestrator.domain.authorization import (
+    ApprovedManifest,
+    AuthorizationDecision,
+    AuthorizationDenied,
+    ExceptionalApproval,
+)
 from orchestrator.domain.credits import (
     CreditCapability,
     CreditConflict,
@@ -24,7 +30,7 @@ from orchestrator.domain.credits import (
     CreditTelemetry,
     FinalCreditUsage,
 )
-from orchestrator.domain.jobs import AttemptRecord
+from orchestrator.domain.jobs import AttemptRecord, JobRecord
 from orchestrator.persistence.authorization import PostgresAuthorizationStore
 from orchestrator.persistence.credit_tables import (
     credit_accounts,
@@ -37,10 +43,12 @@ from orchestrator.persistence.credit_tables import (
 from orchestrator.persistence.credits import PostgresCreditStore
 from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.leases import PostgresLeaseStore
+from orchestrator.persistence.queue_tables import attempts, jobs
+from orchestrator.persistence.transactions import database_now
 from tests.integration.test_authorization_store import observed_now, snapshot
 from tests.integration.test_job_queue import spec
 from tests.integration.test_leases import Verifier
-from tests.unit.test_authorization import manifest
+from tests.unit.test_authorization import exception, manifest
 
 
 def prepared(
@@ -51,6 +59,7 @@ def prepared(
     balance: int | None = 1000,
     reasoning: str = "xhigh",
     account: str = "fixture_account",
+    time_budget_seconds: float = 600,
 ) -> tuple[
     PostgresCreditStore,
     CreditPermission,
@@ -74,7 +83,7 @@ def prepared(
             manifest_hash=m.digest,
             model="gpt-6.1-sol",
             policy_revision=m.policy_revision,
-            time_budget_seconds=600,
+            time_budget_seconds=time_budget_seconds,
             max_attempts=2,
             reasoning=reasoning,
         )
@@ -495,3 +504,158 @@ def test_settlement_history_cannot_be_rewritten_to_replenish_cap(queue_engine: E
     with pytest.raises(DBAPIError, match="cannot reset"):
         with queue_engine.begin() as c:
             c.execute(update(credit_batches).values(current_revision=0))
+
+
+def authorize_exceptional_credit_attempt(
+    engine: Engine,
+    auth: PostgresAuthorizationStore,
+    m: ApprovedManifest,
+    r: CreditReservationRequest,
+    *,
+    short_window: bool = False,
+) -> ExceptionalApproval:
+    with engine.connect() as c:
+        a = AttemptRecord.model_validate(
+            c.execute(select(attempts).where(attempts.c.attempt_id == r.identity.attempt_id))
+            .mappings()
+            .one()
+        )
+        j = JobRecord.model_validate(
+            c.execute(select(jobs).where(jobs.c.job_id == r.job_id)).mappings().one()
+        )
+    e = exception(
+        m, j, a, observed_now(engine), expires_at=a.deadline if short_window else j.expires_at
+    )
+    auth.approve_exception(e)
+    assert auth.check_attempt(r.identity).exceptional_approval_id == e.approval_id
+    return e
+
+
+@pytest.mark.parametrize("effort", ["max", "ultra"])
+def test_short_exceptional_window_and_exact_expiry_preserve_credit_hold(
+    queue_engine: Engine,
+    effort: str,
+) -> None:
+    # The existing approval contract requires attempt.deadline <= grant.deadline
+    # <= grant.expires_at. Keep that stronger bound rather than weaken it to
+    # manufacture an invalid approval; the grant still expires before funding.
+    store, p, r, q, auth, m = prepared(
+        queue_engine,
+        reasoning=effort,
+        time_budget_seconds=10,
+    )
+    e = authorize_exceptional_credit_attempt(queue_engine, auth, m, r, short_window=True)
+    held = store.reserve(r)
+    permit = store.validate_reservation(r.reservation_id)
+    assert permit.evaluated_at < permit.valid_until == e.expires_at < p.expires_at
+    assert permit.live_dispatch_enabled is False
+    before = snapshot(queue_engine)
+    with patch("orchestrator.persistence.credits.database_now", return_value=e.expires_at):
+        with pytest.raises(CreditDenied):
+            store.reserve(r)
+        with pytest.raises(CreditDenied):
+            store.validate_reservation(r.reservation_id)
+    assert store.get_reservation(r.reservation_id) == held
+    assert snapshot(queue_engine) == before
+    auth.revoke(e.approval_id)
+    with pytest.raises(CreditDenied, match="model_permission_revoked"):
+        store.validate_reservation(r.reservation_id)
+    assert store.get_reservation(r.reservation_id) == held
+
+
+@pytest.mark.parametrize("effort", ["max", "ultra"])
+def test_credit_permit_carries_independently_shorter_authorization_decision(
+    queue_engine: Engine,
+    effort: str,
+) -> None:
+    store, p, r, q, auth, m = prepared(queue_engine, reasoning=effort)
+    authorize_exceptional_credit_attempt(queue_engine, auth, m, r)
+    store.reserve(r)
+    until = observed_now(queue_engine) + timedelta(seconds=5)
+
+    def bounded(
+        m: ApprovedManifest,
+        j: JobRecord,
+        a: AttemptRecord,
+        now: datetime,
+        e: ExceptionalApproval | None,
+    ) -> AuthorizationDecision:
+        # Exercise the decision boundary independently of today's redundant
+        # deadline constraints, retaining every real authorization check first.
+        decision = evaluate_authorization(m, j, a, now, e)
+        assert until < decision.valid_until
+        return decision.model_copy(update={"valid_until": until})
+
+    with patch("orchestrator.persistence.credits.evaluate_authorization", side_effect=bounded):
+        permit = store.validate_reservation(r.reservation_id)
+    assert permit.evaluated_at < permit.valid_until == until
+    assert permit.live_dispatch_enabled is False
+
+
+@pytest.mark.parametrize("effort", ["max", "ultra"])
+@pytest.mark.parametrize("operation", ["new", "replay", "validate"])
+@pytest.mark.parametrize("boundary", ["exact", "elapsed"])
+def test_authorization_expiry_during_credit_transaction_preserves_liabilities(
+    queue_engine: Engine,
+    effort: str,
+    operation: str,
+    boundary: str,
+) -> None:
+    store, p, r, q, auth, m = prepared(queue_engine, reasoning=effort)
+    authorize_exceptional_credit_attempt(queue_engine, auth, m, r)
+    held = store.reserve(r) if operation != "new" else None
+    before = snapshot(queue_engine)
+    with queue_engine.connect() as c:
+        before_holds = list(c.execute(select(credit_reservations)).mappings())
+    bound: list[datetime] = []
+    capacity_done = False
+    capacity = store._capacity
+
+    def bounded(
+        m: ApprovedManifest,
+        j: JobRecord,
+        a: AttemptRecord,
+        now: datetime,
+        e: ExceptionalApproval | None,
+    ) -> AuthorizationDecision:
+        decision = evaluate_authorization(m, j, a, now, e)
+        bound.append(now + timedelta(milliseconds=100))
+        assert bound[0] < decision.valid_until
+        return decision.model_copy(update={"valid_until": bound[0]})
+
+    def process(c: Connection, p: CreditPermission, t: CreditTelemetry, extra: int) -> None:
+        nonlocal capacity_done
+        capacity(c, p, t, extra)
+        if boundary == "elapsed":
+            # Actual PostgreSQL time crosses the bound after _guard, before the
+            # final check; no mocked database clock or non-Postgres substitute.
+            c.execute(
+                text(
+                    "SELECT pg_sleep(GREATEST(0.0, EXTRACT(EPOCH FROM "
+                    "(CAST(:expiry AS timestamptz) - clock_timestamp()))) + 0.01)"
+                ),
+                {"expiry": bound[0]},
+            )
+            assert database_now(c) > bound[0]
+        capacity_done = True
+
+    def clock(c: Connection) -> datetime:
+        # PostgreSQL supplies initial time. Pin only the final boundary to its
+        # exact timestamp for deterministic equality coverage.
+        return bound[0] if boundary == "exact" and capacity_done else database_now(c)
+
+    with (
+        patch("orchestrator.persistence.credits.evaluate_authorization", side_effect=bounded),
+        patch.object(store, "_capacity", side_effect=process),
+        patch("orchestrator.persistence.credits.database_now", side_effect=clock),
+    ):
+        with pytest.raises(CreditDenied, match="credit_authority_expired"):
+            if operation == "validate":
+                store.validate_reservation(r.reservation_id)
+            else:
+                store.reserve(r)
+    assert store.get_reservation(r.reservation_id) == held
+    assert snapshot(queue_engine) == before
+    with queue_engine.connect() as c:
+        assert list(c.execute(select(credit_reservations)).mappings()) == before_holds
+        assert c.scalar(select(func.count()).select_from(credit_settlements)) == 0

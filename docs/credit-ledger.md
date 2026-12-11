@@ -69,9 +69,11 @@ identity/fence, job, batch, authorization ID/revision, account/unit and upper bo
 The existing singleton execution slot is locked first, then current authorization,
 account and batch state. Current manifest/revocation/model/task/lease/deadline and
 funding checks run inside the transaction. An attempt can have only one hold.
-Exact retries are idempotent; changed operation/attempt data conflicts. Late writes
-roll back if authority/telemetry validity expires. A reservation is an accounting
-record, never a dispatch capability; validate_reservation must recheck current
+Exact retries are idempotent; changed operation/attempt data conflicts. The
+authorization decision valid_until (including exceptional-model approval bounds) is carried into both
+the final database-time reservation recheck and permit validity. Equality with any
+expiry denies. Late writes roll back without releasing existing liabilities.
+A reservation is an accounting record, never a dispatch capability; validate_reservation must recheck current
 permission and returns a bounded audit snapshot, still with live dispatch disabled.
 Current quota/reserve and verified funding/stop capability remain separate gates.
 

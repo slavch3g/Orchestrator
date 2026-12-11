@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 from orchestrator.application.authorization import evaluate_authorization
 from orchestrator.domain.authorization import (
     ApprovedManifest,
+    AuthorizationDecision,
     AuthorizationDenied,
     ExceptionalApproval,
 )
@@ -347,7 +348,7 @@ class PostgresCreditStore:
 
     def _guard(
         self, c: Connection, r: CreditReservationRequest
-    ) -> tuple[CreditPermission, CreditTelemetry, AttemptRecord, ApprovedManifest]:
+    ) -> tuple[CreditPermission, CreditTelemetry, AuthorizationDecision]:
         slot = (
             c.execute(select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update())
             .mappings()
@@ -420,7 +421,7 @@ class PostgresCreditStore:
             raise CreditDenied("model_permission_revoked")
         e = ExceptionalApproval.model_validate(exceptional["payload"]) if exceptional else None
         now = database_now(c)
-        evaluate_authorization(m, j, a, now, e)
+        authorization = evaluate_authorization(m, j, a, now, e)
         account = dict(
             c.execute(
                 select(accounts).where(accounts.c.account_ref == r.account_ref).with_for_update()
@@ -488,7 +489,7 @@ class PostgresCreditStore:
             raise CreditDenied("task_scope")
         if not any(x.model == j.model and j.reasoning in x.efforts for x in p.models):
             raise CreditDenied("model_scope")
-        return p, self._funding(account, now), a, m
+        return p, self._funding(account, now), authorization
 
     def _capacity(
         self, c: Connection, p: CreditPermission, t: CreditTelemetry, additional: int
@@ -531,7 +532,7 @@ class PostgresCreditStore:
         r = CreditReservationRequest.model_validate(request.model_dump(warnings="none"))
         try:
             with queue_transaction(self._engine) as c:
-                p, t, a, m = self._guard(c, r)
+                p, t, authorization = self._guard(c, r)
                 previous = (
                     c.execute(
                         select(reservations).where(
@@ -558,7 +559,7 @@ class PostgresCreditStore:
                 else:
                     if c.scalar(
                         select(reservations.c.reservation_id).where(
-                            reservations.c.attempt_id == a.attempt_id
+                            reservations.c.attempt_id == authorization.attempt_id
                         )
                     ):
                         raise CreditConflict("attempt_already_reserved")
@@ -567,7 +568,7 @@ class PostgresCreditStore:
                     c.execute(
                         insert(reservations).values(
                             reservation_id=r.reservation_id,
-                            attempt_id=a.attempt_id,
+                            attempt_id=authorization.attempt_id,
                             batch_id=r.batch_id,
                             authorization_revision=r.authorization_revision,
                             account_ref=r.account_ref,
@@ -580,9 +581,7 @@ class PostgresCreditStore:
                 if database_now(c) >= min(
                     p.expires_at,
                     t.observed_at + timedelta(seconds=30),
-                    a.deadline,
-                    a.lease_expires_at,
-                    m.expires_at,
+                    authorization.valid_until,
                 ):
                     raise CreditDenied("credit_authority_expired_during_write")
             return record
@@ -618,7 +617,7 @@ class PostgresCreditStore:
             raise CreditDenied("reservation_missing")
         try:
             with queue_transaction(self._engine) as c:
-                p, t, a, m = self._guard(c, record.request)
+                p, t, authorization = self._guard(c, record.request)
                 if c.scalar(
                     select(settlements.c.settlement_id).where(
                         settlements.c.reservation_id == reservation_id
@@ -630,9 +629,7 @@ class PostgresCreditStore:
                 until = min(
                     p.expires_at,
                     t.observed_at + timedelta(seconds=30),
-                    a.deadline,
-                    a.lease_expires_at,
-                    m.expires_at,
+                    authorization.valid_until,
                 )
                 if now >= until:
                     raise CreditDenied("credit_authority_expired")
