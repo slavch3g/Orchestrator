@@ -140,3 +140,15 @@ typed funding denial still prevents every start/resume and stops continuation;
 no worker activation or live provider path is enabled. Exact verified recovery
 retains the singleton on uncertainty. [Integration, tests and remaining pilot
 blockers](scheduler-integration.md). Parent final acceptance remains separate.
+
+## LLM-56 pinned policy preparation
+
+The source-controlled Playbook6 snapshot and its reviewed content hash live in
+`orchestrator.policies`; domain owns immutable packet/pin contracts and application
+owns deterministic compilation. [Policy packet binding](policy-packets.md) covers
+the existing immutable manifest policy reference, exact acceptance hash, claim,
+deadline and independent role/session context. No schema change, provider call,
+current-authority cache, dispatch or workflow lifecycle is introduced. Restricted
+autonomous preparation rejects nested/elevated-risk/exceptional tasks while
+preserving supervised nested work. Both live funding paths and the unattended
+pilot remain blocked. LLM-11 is integrated; LLM-13 parent acceptance remains later.

@@ -143,8 +143,9 @@ Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
 Engineering Playbook revision 6 retains the requirement for decomposed children to branch from and
-PR to their parent integration branch. LLM-49 targets `llm-11-scheduler`; LLM-11's
-final PR targets develop only after all children and full parent CI/independent REV.
+PR to their parent integration branch. LLM-11 and all seven children are integrated
+and cleaned up. Current LLM-56 targets `llm-13-orchestration`; the parent may target
+develop only after its remaining authorized children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
 outbound MacBook worker; [hosted configuration](deploy/railway/README.md) is kept
@@ -171,3 +172,14 @@ boundary audit/replay protection. It rechecks current authority, exact ownership
 quality, account quota and funding, and supports bounded stop and verified
 recovery. Both live paths remain denied; the worker CLI stays disabled.
 [Scheduler integration and validation boundaries](docs/scheduler-integration.md).
+
+## Pinned task packets — LLM-56
+
+The versioned [engineering policy and packet compiler](docs/policy-packets.md)
+bind reviewed Playbook revision6 content to the approved manifest and each exact
+DEV/independent REV attempt, including acceptance, deadline, model/effort and
+funding constraints. Revision5 cleanup completion and revision6 file-first
+diagnostics are included. Unsupported autonomous nested/exceptional tasks reject;
+supervised nested branching remains supported. Packets never grant execution or
+merge authority, and both live funding paths stay disabled. LLM-56 targets its
+dedicated LLM-13 parent; later orchestration children remain separate approvals.
