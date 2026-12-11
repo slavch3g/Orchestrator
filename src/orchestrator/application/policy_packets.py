@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 from pydantic import ValidationError
 
-from orchestrator.application.authorization import evaluate_authorization
+from orchestrator.application.authorization import evaluate_authorization, require_manifest_policy
 from orchestrator.domain.authorization import (
     ApprovedManifest,
     AuthorizationDenied,
@@ -34,14 +34,16 @@ def pin_batch(manifest: ApprovedManifest, policy: EngineeringPolicy) -> BatchPol
         manifest = ApprovedManifest.model_validate(manifest.model_dump(warnings="none"))
         if manifest.policy_revision != policy.manifest_reference:
             raise PolicyRejected("manifest_policy_pin_mismatch")
+        routing_hash = require_manifest_policy(manifest)
         return BatchPolicyPin(
             batch_id=manifest.batch_id,
             manifest_revision=manifest.revision,
             manifest_hash=manifest.digest,
             policy_revision=policy.revision,
             policy_hash=policy.digest,
+            routing_configuration_hash=routing_hash,
         )
-    except (ValidationError, TypeError, ValueError, AttributeError):
+    except (ValidationError, AuthorizationDenied, TypeError, ValueError, AttributeError):
         raise PolicyRejected("invalid_policy_or_manifest") from None
 
 

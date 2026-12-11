@@ -12,6 +12,7 @@ from orchestrator.domain.authorization import (
     ExceptionalApproval,
 )
 from orchestrator.domain.jobs import AttemptRecord, JobRecord
+from orchestrator.policies import load_policy
 from tests.integration.test_job_queue import spec
 
 NOW = datetime(2026, 12, 10, 12, tzinfo=UTC)
@@ -22,7 +23,8 @@ def manifest(now: datetime = NOW, **changes: Any) -> ApprovedManifest:
         batch_id=uuid4(),
         revision=1,
         base_sha="c" * 40,
-        policy_revision="3",
+        policy_revision=load_policy().manifest_reference,
+        routing_configuration_hash="a" * 64,
         not_before=now - timedelta(minutes=1),
         expires_at=now + timedelta(minutes=30),
         approval_id=uuid4(),

@@ -144,7 +144,7 @@ class CorrectionLifecycle:
             deadline=request.deadline,
             remaining_seconds=request.time_budget_seconds,
             monotonic_deadline=request.monotonic_deadline,
-            prepared_at=self.handoffs.clock.utcnow(),
+            prepared_at=self.handoffs.authoritative_now(),
         )
         self.store.prepare(intent)
         self._prepared[request.attempt_id] = context
@@ -402,7 +402,7 @@ class CorrectionLifecycle:
                 packet.task_data.issue_id, value.candidate_sha, packet.base_sha
             ).model_dump()
         )
-        age = (self.handoffs.clock.utcnow() - evidence.observed_at).total_seconds()
+        age = (self.handoffs.authoritative_now() - evidence.observed_at).total_seconds()
         if not 0 <= age < 30 or set(evidence.checks) != self.required_checks:
             raise LifecycleRejected("CI_missing_stale_or_wrong_check_set")
         return evidence

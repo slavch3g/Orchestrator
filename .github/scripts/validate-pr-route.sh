@@ -19,14 +19,14 @@ if [ "$PR_BASE" = llm-11-scheduler ]; then
   esac
 fi
 case "$PR_HEAD" in
-  llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle|llm-64-integration-cleanup)
+  llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle|llm-64-integration-cleanup|llm-13-integration-correction-a)
     if [ "$PR_BASE" != llm-13-orchestration ]; then
       echo 'LLM-13 child must target its authorized parent'; exit 1
     fi ;;
 esac
 if [ "$PR_BASE" = llm-13-orchestration ]; then
   case "$PR_HEAD" in
-    llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle|llm-64-integration-cleanup) ;;
+    llm-56-policy-packets|llm-58-worktrees|llm-61-correction-lifecycle|llm-64-integration-cleanup|llm-13-integration-correction-a) ;;
     *) echo 'LLM-13 child route requires explicit authorization'; exit 1 ;;
   esac
 fi

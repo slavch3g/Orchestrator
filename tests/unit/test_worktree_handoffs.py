@@ -83,6 +83,9 @@ class Authority:
         self.contexts: dict[UUID, PacketContext] = {}
         self.clock, self.denied = clock, False
 
+    def current_time(self) -> datetime:
+        return self.clock.utcnow()
+
     def check_attempt(self, identity: LeaseIdentity) -> AuthorizationDecision:
         if self.denied:
             raise AuthorizationDenied("fixture revoked")

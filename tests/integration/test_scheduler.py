@@ -217,7 +217,7 @@ def test_quality_binding(queue_engine: Engine, case: str) -> None:
     assert e.quality
     changes: dict[str, dict[str, Any]] = {
         "false": {"accepted": False},
-        "stale": {"valid_until": datetime.now(UTC)},
+        "stale": {"valid_until": observed_now(queue_engine)},
         "scope": {"scope_hash": "f" * 64},
         "model": {"model": "other"},
         "attempt": {"attempt_id": uuid4()},
