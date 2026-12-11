@@ -1,6 +1,15 @@
 """A narrow guard for destructive migration round-trips in disposable tests."""
 
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
+
+
+class IntegrationSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="ORCHESTRATOR_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
+    test_database_url: SecretStr
 
 
 def require_test_database(value: str) -> str:

@@ -1,5 +1,10 @@
 # Minimum authenticated control plane — LLM-59
 
+Current LLM-15 integration note: `0015_scheduler_integrations` now joins the unchanged
+scheduler 0009 and audit 0059/0055 histories. Earlier child-scope notes below describe
+the pre-integration boundary. Integrated regression and independent parent review
+remain required; live execution and deployment stay disabled.
+
 This change supplies an explicitly assembled, tested control API and outbound
 worker connection. It does not deploy or activate them. The default local liveness
 app, empty MCP server and disabled worker CLI remain unchanged. No scheduler branch,

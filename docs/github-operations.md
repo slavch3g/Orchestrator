@@ -1,5 +1,10 @@
 # GitHub PR operations and cleanup evidence — LLM-57
 
+Current LLM-15 integration note: `0015_scheduler_integrations` now joins the unchanged
+scheduler 0009 and audit 0059/0055 histories. Earlier child-scope notes below describe
+the pre-integration boundary. Integrated regression and independent parent review
+remain required; live execution and deployment stay disabled.
+
 `GitHubOperationsAdapter` is an explicitly invoked library, with no live write
 transport, worker, deployment, paid provider or credential acquisition. It supports
 only Linear Orchestrator project `3d39f6ee-a82d-45c8-bbab-541b3bbc93b6` and GitHub

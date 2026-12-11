@@ -1,15 +1,31 @@
 #!/usr/bin/env bash
 set -eu
 
-# Routing is an additional check; it never grants scope or merge authority.
+# Routing is an additional deterministic check, not merge/scope authorization.
 case "$PR_BASE" in
-  develop|main|batch/*|llm-15-integrations) ;;
+  develop|main|batch/*|llm-11-scheduler|llm-15-integrations) ;;
   *) echo 'Unexpected PR target'; exit 1 ;;
 esac
+case "$PR_HEAD" in
+  llm-43-job-queue|llm-44-leases|llm-45-authorization|llm-46-quota-policy|llm-47-credit-ledger|llm-48-provider-capability|llm-49-scheduler-integration)
+    if [ "$PR_BASE" != llm-11-scheduler ]; then
+      echo 'Child must target its parent'; exit 1
+    fi ;;
+esac
+if [ "$PR_BASE" = llm-11-scheduler ]; then
+  case "$PR_HEAD" in
+    llm-43-job-queue|llm-44-leases|llm-45-authorization|llm-46-quota-policy|llm-47-credit-ledger|llm-48-provider-capability|llm-49-scheduler-integration) ;;
+    *) echo 'Child route requires explicit authorization'; exit 1 ;;
+  esac
+fi
 case "$PR_HEAD" in
   llm-54-linear-intake|llm-55-linear-sync|llm-57-github-operations|llm-59-hosted-control-plane)
     if [ "$PR_BASE" != llm-15-integrations ]; then
       echo 'Child must target its parent'; exit 1
+    fi ;;
+  llm-15-integrations)
+    if [ "$PR_BASE" != develop ]; then
+      echo 'LLM-15 parent must target develop'; exit 1
     fi ;;
 esac
 if [ "$PR_BASE" = llm-15-integrations ]; then

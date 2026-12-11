@@ -15,8 +15,7 @@ from orchestrator.domain.control import ControlCommand
 from orchestrator.persistence.control_events import PostgresControlStore, control_events
 from orchestrator.persistence.database import create_database_engine
 from orchestrator.settings import DatabaseSettings
-from tests.db_safety import require_test_database
-from tests.integration.test_migrations import IntegrationSettings
+from tests.db_safety import IntegrationSettings, require_test_database
 from tests.unit.test_control_plane import BATCH, NOW, Context, draft
 
 

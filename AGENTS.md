@@ -4,8 +4,8 @@ Read README.md, docs/architecture.md, the approved Linear issue, and relevant AD
 before changing code. Linear General / Orchestrator is the source of authorized
 work; GitHub records implementation, reviews, commits and deterministic checks.
 Apply the founder-approved [Engineering Playbook revision 6](https://linear.app/ai-reference-library/document/orchestrator-engineering-playbook-living-policy-register-53c2ff74eded),
-11 December 2026. Its nested branching procedure supersedes direct-to-develop
-wording for decomposed children; it grants no additional issue authorization.
+11 December 2026. Its nested branch procedure supersedes direct-to-develop wording
+for decomposed children; it does not grant authorization for additional issues.
 
 ## Scope and authorization
 
@@ -81,22 +81,29 @@ wording for decomposed children; it grants no additional issue authorization.
 - Keep credentials in ignored local env or approved scoped secret mechanisms.
   No secrets/private transcripts in source, prompts, fixtures, logs or reports.
   Never print credential-helper output. Do not load hosted credentials locally.
+- Approval writes in PostgresAuthorizationStore are trusted internal control
+  operations, never agent tools. A provenance string is not authentication.
+  Check current authority for each attempt/continuation; decision snapshots
+  cannot be cached as permission or used as verified stop evidence.
 - Update affected documentation; report exact commands/results and distinguish
   observed evidence from future or untested capabilities.
 
 ## Git, CI and review
 
-- Branches/commits/PRs must reference a Linear issue. Fetch `origin/develop` and
-  create standalone issue branches from it; standalone PRs target `develop`.
-  For decomposed work, create a dedicated parent integration branch from the
-  authorized upstream (develop for supervised work, batch branch otherwise).
-  Each child branches from the latest validated parent head and PRs exclusively
-  to that parent. LLM-59 targets `llm-15-integrations`, created from validated
-  develop; later children require separate authorization. Preserve the parent
-  until all children integrate and full parent regression plus independent
-  exact-head/base REV pass, then one parent PR to its authorized upstream.
-  Authorized batches finally PR to develop. No direct integration pushes;
-  creating the parent at its validated base is permitted.
+- Branches/commits/PRs must reference a Linear issue. Standalone supervised issues
+  branch from validated origin/develop and PR to develop. For decomposed work,
+  create/push a dedicated parent integration branch from the authorized upstream
+  (develop for supervised work, batch integration branch for autonomous work).
+  Every child branches from the latest validated parent head and PRs only to that
+  parent. LLM-11 scheduler children and LLM-54/55/57/59 are integrated and cleaned up.
+  The authorized final parent llm-15-integrations targets develop after integrated
+  checks and independent exact-head/base REV. Later issues require separate authorization.
+  Preserve existing work and safely retarget a mistaken PR; never reset/discard it.
+  Keep the parent until all children integrate and final full-parent regression
+  plus independent exact-head/base REV pass, then one parent PR to its authorized
+  upstream. A final batch PR targets develop after full batch checks/review.
+  Child success does not authorize the next child or parent integration. No direct
+  integration pushes; creating the parent at its validated base is permitted.
   Main is the stable default release branch; develop-to-main release PRs require
   explicit founder approval of exact head/base. No autonomous release/activation.
 - Before commits inspect `git config --show-origin --get-regexp '^user\.'`,
@@ -107,8 +114,8 @@ wording for decomposed children; it grants no additional issue authorization.
 - CI must pass on the exact candidate SHA: locked install, lint, formatting,
   strict type checks, migration upgrade/parity and tests. Do not weaken CI to
   make a candidate pass. Keep GITHUB_TOKEN read-only; no deployment/agent secrets.
-- Authorized issue PRs may merge only into their approved parent/batch/develop
-  target after deterministic CI,
+- Authorized PRs may merge only into their approved parent/batch/develop target
+  after deterministic CI,
   independent REV and scope/authorization checks; routine per-ticket founder
   approval is not required. This DEV handoff does not self-approve or merge.
   Release merges into main require founder approval. Prefer squash with subject
@@ -119,11 +126,15 @@ wording for decomposed children; it grants no additional issue authorization.
   CI, independent REV, scoped credentials, trusted authorization and exact-SHA
   gates. No server enforcement or overnight authorization is implied. Other
   runtime/cost/safety validations remain required before unattended execution.
-
-- CI must cover approved parent targets and reject mismatched routes. Run PR
-  checks for opened, synchronize, reopened and edited activities. A base edit
-  invalidates prior CI/review evidence even if commit SHAs are unchanged; require
-  fresh exact-head/base CI and independent REV. Test bad routes with fixtures.
+- CI must run on approved parent targets and reject mismatched head/base routes.
+  Record upstream/base/head SHAs, child PRs/merges and eventual parent PR provenance.
+  Target checks route work; they do not prove scope/merge authorization.
+- A PR base change invalidates all prior review and CI evidence, even when the
+  head/base commit SHAs stay identical. Verify the newly authorized target and
+  exact head/base, require fresh passing CI and independent REV before integration.
+  CI must subscribe to opened, synchronize, reopened and edited PR activities so
+  base edits rerun the route guard and full checks. Test unauthorized routes with
+  fixtures; never retarget an active PR to an unauthorized branch as a test.
 
 ## Mandatory post-merge branch cleanup
 
@@ -134,6 +145,8 @@ Squash merges require PR/head and content evidence; ancestry alone is insufficie
 Check for local-only commits and preserve any additional unmerged work, live PR
 or dependency, dirty/active worktree and unrelated changes. Permanent main and
 develop must never be deleted, including as release sources.
+After child integration delete only the child source and preserve its active
+parent. Clean a parent only after its own confirmed authorized upstream merge.
 
 Delete the exact merged GitHub source branch and verify remote absence. If a clean
 source branch is checked out, switch to its target first. Verify it contains only
@@ -153,43 +166,45 @@ handoff is not cleanup authorization for its active source branch.
 ## Linear status and complete labeling system — Playbook revision 6
 
 Status and phase are separate dimensions. General's single-select **Agent phase**
-group contains all nine phases below. Exactly one phase may be assigned while
-work is active; clear after verified integration and cleanup. Leave untouched
-Backlog issues without a phase. Labels never grant authority.
+group now contains all nine phases below, including Reviewing, For approval and Clean-up.
+This supersedes old guidance treating those two as separate shared labels.
+Exactly one phase may be assigned while work is active; clear after integration and cleanup
+and leave untouched Backlog issues without a phase. Labels never grant authority.
 
 | Phase | Meaning |
 | --- | --- |
 | Investigating | Read requirements, inspect evidence and choose an approach. |
 | Implementing | Change scoped code, tests or documentation. |
-| Debugging | Investigate a substantive failure; record symptom, evidence, attempted fix and next diagnostic. |
-| Verifying | Run checks, CI and acceptance validation. |
-| Idle | Work stopped incomplete or blocked; explain checkpoint and next action. |
-| Succeeded | Latest bounded work and applicable checks passed; preserve evidence. Does not mean Done. |
-| Reviewing | Independent REV is actively reviewing; replaces every DEV phase. |
+| Debugging | Investigate a substantive unexpected failure; record symptom, evidence, attempted fix and next diagnostic. |
+| Verifying | Run checks, CI and acceptance validation. This is the existing validation label. |
+| Idle | Work stopped incomplete or blocked; explain completed work, exact blocker and next action. |
+| Succeeded | Latest bounded work and applicable checks passed; preserve evidence in the execution log. Does not mean Done. |
+| Reviewing | Independent REV is actively reviewing; replaces Succeeded or any DEV phase. |
 | For approval | A genuinely required founder decision is pending; replaces every other phase. |
-| Clean-up | Active authorized post-merge source branch/worktree cleanup. |
+| Clean-up | Active authorized post-merge branch/worktree cleanup; use In Progress until verified complete. |
 
 Status: Backlog → Todo → In Progress → In Review → Done. DEV starts In Progress;
 completed DEV handoff is In Review + Succeeded. When independent REV actually
 starts, replace Succeeded with Reviewing. Never self-approve DEV. At review end,
 replace Reviewing: Idle while changes await DEV, actual DEV phase when corrections
-begin (In Progress), or Succeeded for a passed bounded review handoff.
+begin (In Progress), or Succeeded for a passed bounded review handoff. Preserve
+prior successful outcomes in the execution log, not simultaneous phase labels.
 
-For approval requires a specific founder decision (scope, exceptional change,
+For approval is only for a specific founder decision (scope, exceptional change,
 or main release); record decision, recommendation and exact head/base/evidence.
-Replace it only upon explicit resolution; silence, status and labels are not
-consent. Ordinary authorized child integration requires CI, independent REV and
-authorization checks, not per-ticket approval. Never combine Agent phases; never
-use retired standalone Reviewing/For approval labels or Blocked.
+Replace any current phase with it and replace it only upon explicit resolution;
+silence, status or labels are not consent. Ordinary authorized child integration
+requires CI, independent REV and authorization checks, not per-ticket approval.
+Never combine Succeeded, Reviewing or For approval with another phase. Retired
+Reviewing/For approval legacy labels and Blocked must not be used.
 
-Done requires applicable acceptance, checks, independent REV, authorized merge
-and verified local AND remote cleanup. Child integration targets its parent;
-parent completion requires all children, final full regression, independent
-parent REV and its own upstream merge/cleanup. After merge use In Progress +
-Clean-up while actively cleaning, In Progress + Idle while pending/blocked, or
-For approval for a genuinely necessary founder decision. Only after both cleanup
-outcomes are verified and logged, set Done and clear phase together. Preserve
-main/develop and active parent branches. Deployment is separately authorized.
+Done requires applicable acceptance, checks, independent REV, authorized merge and
+verified remote/local cleanup. After merge use In Progress + Clean-up while active,
+Idle while pending/blocked, or For approval for a genuinely required decision.
+Only after cleanup is verified and logged, set Done and clear Agent phase together.
+Child Done requires its parent merge and source cleanup; parent Done requires all children, final
+full regression, independent parent REV and its own upstream merge. Main release
+needs founder approval; deployment remains a separate authorization.
 
 Before every mutation inspect current labels. Use scoped General label IDs from
 the current group; remove the previous phase and add the next in one update,
@@ -197,11 +212,14 @@ preserving unrelated labels and issue fields. Read back to verify persistence.
 Do not infer classification labels or relabel unrelated issues. If Linear is
 unavailable, report it and never claim synchronization succeeded. Every stop must
 be truthful: Succeeded only after required checks/PR/CI evidence, otherwise Idle
-with a precise checkpoint. After two failed recoveries for one blocker, report
-the needed input rather than retrying indefinitely. Brief command/quota waits
-are not automatically substantive debugging.
+with a precise checkpoint. After two failed recoveries for one blocker, report the
+needed input rather than retrying indefinitely. Brief command/quota waits are not
+automatically substantive debugging. Clear phase after completed integration.
 
 ## Agent execution log — every issue-linked attempt
+
+- Write diagnostic output expected to exceed three lines to a named file and
+  report its location with concise status. Exclude credentials/private transcripts.
 
 - Before implementation preserve the original planned DEV and REV minutes and
   planned model/reasoning with estimate date and assumptions. Re-estimates are
@@ -249,5 +267,10 @@ are not automatically substantive debugging.
   model comparisons, first-pass review acceptance, rework and future estimates.
   Unknown measurements must not be used as apparent speed/cost evidence.
 
-- Diagnostic handoffs expected to exceed three lines go to clearly named files.
-  Report the path and concise status; exclude credentials and private transcripts.
+## Current final parent integration — LLM-15
+
+LLM-54/55/57/59 are integrated and cleaned up. The authorized parent source is
+llm-15-integrations and its exclusive upstream target is develop. Reconcile both
+scheduler and audit migration branches without rewriting approved migration history.
+Keep live execution disabled. Parent merge/cleanup, deployment and activation are
+separate gates; this DEV handoff does not approve any of them. Preserve LEFT/Fiezy/main.

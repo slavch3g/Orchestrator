@@ -3,8 +3,115 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
+
+
+def configured_pr_activity_types() -> set[str]:
+    workflow = (Path(__file__).parents[2] / ".github/workflows/ci.yml").read_text()
+    events = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    # The committed types value uses JSON flow syntax (a YAML subset), allowing
+    # this focused trigger regression to use the standard library only.
+    match = re.search(r"(?m)^  pull_request:\n    types: (\[[^\n]+\])$", events)
+    assert match, "pull_request must declare explicit activity types"
+    activity_types = json.loads(match[1])
+    assert isinstance(activity_types, list) and all(
+        isinstance(item, str) for item in activity_types
+    )
+    return set(activity_types)
+
+
+def test_ci_preserves_default_pr_activities_and_includes_base_edits() -> None:
+    assert configured_pr_activity_types() == {"opened", "synchronize", "reopened", "edited"}
+
+
+def validate_route(head: str, base: str) -> subprocess.CompletedProcess[str]:
+    script = Path(__file__).parents[2] / ".github/scripts/validate-pr-route.sh"
+    return subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "PR_HEAD": head, "PR_BASE": base},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+
+
+@pytest.mark.parametrize(
+    ("head", "base", "allowed"),
+    [
+        ("llm-43-job-queue", "llm-11-scheduler", True),
+        ("llm-43-job-queue", "develop", False),
+        ("llm-43-job-queue", "batch/example", False),
+        ("llm-44-unapproved", "llm-11-scheduler", False),
+        ("llm-44-leases", "llm-11-scheduler", True),
+        ("llm-44-leases", "develop", False),
+        ("llm-44-leases", "batch/example", False),
+        ("llm-44-leases", "main", False),
+        ("llm-45-authorization", "llm-11-scheduler", True),
+        ("llm-45-authorization", "develop", False),
+        ("llm-45-authorization", "batch/example", False),
+        ("llm-45-authorization", "main", False),
+        ("llm-46-quota-policy", "llm-11-scheduler", True),
+        ("llm-46-quota-policy", "develop", False),
+        ("llm-46-quota-policy", "batch/example", False),
+        ("llm-46-quota-policy", "main", False),
+        ("llm-47-credit-ledger", "llm-11-scheduler", True),
+        ("llm-47-credit-ledger", "develop", False),
+        ("llm-47-credit-ledger", "batch/example", False),
+        ("llm-47-credit-ledger", "main", False),
+        ("llm-48-unapproved", "llm-11-scheduler", False),
+        ("llm-49-scheduler-integration", "llm-11-scheduler", True),
+        ("llm-49-scheduler-integration", "develop", False),
+        ("llm-49-scheduler-integration", "main", False),
+        ("llm-49-scheduler-integration", "batch/example", False),
+        ("llm-50-unapproved", "llm-11-scheduler", False),
+        ("llm-48-provider-capability", "llm-11-scheduler", True),
+        ("llm-48-provider-capability", "develop", False),
+        ("llm-48-provider-capability", "main", False),
+        ("llm-48-provider-capability", "batch/example", False),
+        ("llm-11-scheduler", "develop", True),
+        ("standalone", "develop", True),
+        ("batch/example", "develop", True),
+        ("parent", "batch/example", True),
+        ("standalone", "unexpected-target", False),
+        ("develop", "main", True),
+        ("llm-43-job-queue", "main", False),
+        ("standalone", "main", False),
+    ],
+)
+def test_ci_rejects_mismatched_nested_targets(head: str, base: str, allowed: bool) -> None:
+    result = validate_route(head, base)
+    assert (result.returncode == 0) == allowed
+
+
+@pytest.mark.parametrize(
+    ("base", "allowed"),
+    [
+        ("llm-11-scheduler", True),
+        ("develop", False),
+        ("batch/example", False),
+        ("unexpected-target", False),
+    ],
+)
+def test_edited_event_checks_current_route_even_with_identical_shas(
+    base: str, allowed: bool
+) -> None:
+    event: dict[str, Any] = {
+        "action": "edited",
+        "pull_request": {
+            "head": {"ref": "llm-43-job-queue", "sha": "a" * 40},
+            "base": {"ref": base, "sha": "a" * 40},
+        },
+    }
+    assert event["action"] in configured_pr_activity_types()
+    # Model the workflow's github.head_ref/base_ref bindings using synthetic
+    # payloads; the active PR's base is never changed for this regression.
+    head = event["pull_request"]["head"]
+    target = event["pull_request"]["base"]
+    assert head["sha"] == target["sha"]
+    result = validate_route(head["ref"], target["ref"])
+    assert (result.returncode == 0) == allowed
 
 
 @pytest.mark.parametrize(
@@ -64,3 +171,10 @@ def test_ci_runs_for_every_pr_target_and_base_edit() -> None:
     assert "branches:" not in events.split("  pull_request:\n", 1)[1]
     assert "bash .github/scripts/validate-pr-route.sh" in workflow
     assert "contents: read" in workflow
+
+
+@pytest.mark.parametrize(
+    "base", ["main", "batch/example", "llm-11-scheduler", "llm-15-integrations"]
+)
+def test_final_llm15_parent_has_only_develop_as_upstream(base: str) -> None:
+    assert validate_route("llm-15-integrations", base).returncode != 0

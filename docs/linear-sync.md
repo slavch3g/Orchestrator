@@ -1,5 +1,10 @@
 # Linear phase, evidence and effort synchronization — LLM-55
 
+Current LLM-15 integration note: `0015_scheduler_integrations` now joins the unchanged
+scheduler 0009 and audit 0059/0055 histories. Earlier child-scope notes below describe
+the pre-integration boundary. Integrated regression and independent parent review
+remain required; live execution and deployment stay disabled.
+
 `LinearSyncAdapter.reconcile(identity, manifest_reference)` projects current
 trusted-control records into a single scoped Linear issue. It does not dispatch,
 approve, merge, delete branches, create issues, or run a worker. It imports no

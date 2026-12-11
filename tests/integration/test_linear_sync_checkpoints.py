@@ -21,8 +21,7 @@ from orchestrator.integrations.linear_sync import LinearSyncAdapter
 from orchestrator.persistence.database import create_database_engine
 from orchestrator.persistence.sync_checkpoints import PostgresSyncCheckpointStore, sync_checkpoints
 from orchestrator.settings import DatabaseSettings
-from tests.db_safety import require_test_database
-from tests.integration.test_migrations import IntegrationSettings
+from tests.db_safety import IntegrationSettings, require_test_database
 from tests.unit.test_linear_sync import (
     IDENTITY,
     MANIFEST,

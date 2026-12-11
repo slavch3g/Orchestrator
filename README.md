@@ -5,15 +5,6 @@ V1 supports **Orchestrator itself only**. Linear owns authorized work; GitHub ow
 code, reviews and CI. This is the LLM-8 bootstrap, based on the approved LLM-7 design.
 Authorized LLM-10 adds an explicitly invoked subscription-backed Codex adapter.
 There is no automatic job dispatch, approval, PR merge or deployment service.
-LLM-54 adds an explicitly invoked [scoped read-only Linear intake adapter](docs/linear-intake.md),
-with manifest identity/dependency checks and SUP discovery proposals; no queue is activated.
-LLM-55 adds [scoped phase/evidence/effort reconciliation](docs/linear-sync.md)
-through injected authoritative-record and conditional-write boundaries; no live sync is activated.
-LLM-57 adds [scoped GitHub operation and cleanup gates](docs/github-operations.md)
-through workflow ports; no live merge/deletion transport is activated.
-LLM-59 adds an explicitly assembled [authenticated control API](docs/hosted-control.md),
-append-only PostgreSQL command evidence and outbound worker connection. Hosting,
-OAuth/MCP availability and live execution remain unverified/disabled.
 
 ## Reproducible local setup
 
@@ -94,12 +85,24 @@ uv run --locked alembic revision --autogenerate -m 'LLM-XX description'
 
 Review generated migrations. Revision `0001` creates the `orchestration`, `memory`,
 `telemetry` and `audit` schemas, with no business tables. Its downgrade refuses
-CASCADE. The integration test exercises downgrade/re-upgrade only on the guarded
-test database; never run it against development or hosted data. Live schema,
-state/lease guards, fixtures for jobs and runtime tables belong to later tickets.
-LLM-55 revision `0055_sync_checkpoints` adds only internal trusted sync intents
-under `audit`, with history deletion guards and nonempty-downgrade refusal.
-Run migrations explicitly; synchronization and dispatch remain disabled.
+CASCADE. Revision `0002` adds the internal persistent jobs/attempts/singleton slot
+and seeds its free row; [queue invariants and boundaries](docs/job-queue.md).
+Revision `0003` adds fenced leases, heartbeat/checkpoint/verification metadata and
+safe reconciliation. Legacy reservations are quarantined; downgrade refuses any
+attempt history. [Lease lifecycle and integration boundaries](docs/leases.md).
+Revision `0004` adds versioned batch manifests, revocation and exact-attempt
+exceptional approvals; [authorization gates and trusted boundaries](docs/authorization.md).
+Revision `0005` closes DELETE/TRUNCATE/reinsertion and ledger mutation paths while
+preserving approval/attempt history. The integration test exercises downgrade/re-upgrade only on the guarded
+test database; never run it against development or hosted data. Provider/worker
+dispatch integration remains disabled and belongs to later tickets.
+Revision `0006` adds persistent subscription quota pause/stop decisions;
+[quota bounds, reset and restart rules](docs/quota-policy.md). Revision `0007` adds
+subscription-wide barriers and rejects zero-validity dispatch snapshots. No dispatch is enabled.
+Revision `0008` adds default-off manual credit permission and bounded accounting;
+[credit ledger and unsupported live-funding boundary](docs/credit-ledger.md).
+Revision `0009` adds immutable scheduler boundary audit and exact-attempt replay
+protection; [scheduler integration](docs/scheduler-integration.md).
 
 ## Structure and checks
 
@@ -125,23 +128,23 @@ tests. `make test` runs the full pytest suite, including actual PostgreSQL migra
 round-trip and schema parity. `make test-unit` needs no database. GitHub Actions
 performs a clean checkout and locked install for lint/types and a 3.12/3.15 test
 matrix with isolated PostgreSQL services. It has read-only repository permission,
-no model credentials and no deployment step. Branch pushes, all PRs (including parent
-targets and base edits) and manual dispatch trigger CI. PR routing rejects unexpected
-targets. See [validation evidence](docs/llm-8-evidence.md).
+no model credentials and no deployment step. Branch pushes, PRs to develop/main/batch
+branches, every PR (including parent targets) and manual dispatch trigger CI. The
+quality job rejects unexpected routes. See [validation evidence](docs/llm-8-evidence.md).
 
 ## Review, architecture and hosting boundary
 
 `develop` is the permanent integration branch, created from the approved bootstrap
-squash `205af74bfdaca810c643bab5f7d03d27437ff2c5`. Authorized issue PRs target develop
-and require passing CI, independent REV and scope/authorization checks. Each
-decomposed child branches from and targets its approved parent integration branch;
-LLM-54 targets `llm-15-integrations`. A final parent PR requires all children plus
-full parent checks and independent review. A separate
+squash `205af74bfdaca810c643bab5f7d03d27437ff2c5`. Standalone issue PRs target develop
+and require passing CI, independent REV and scope/authorization checks. A separate
 develop-to-main release PR needs explicit founder approval of exact head/base.
 `main` remains stable/default. Branch protection is optional: the founder accepted
 Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
+Engineering Playbook revision 6 retains the requirement for decomposed children to branch from and
+PR to their parent integration branch. LLM-49 targets `llm-11-scheduler`; LLM-11's
+final PR targets develop only after all children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
 outbound MacBook worker; [hosted configuration](deploy/railway/README.md) is kept
@@ -151,10 +154,35 @@ notification, not a spending cap. [Architecture and approved sources](docs/archi
 
 ## Explicit Codex adapter — LLM-10
 
-The subscription-only app-server adapter provides typed results/checkpoints,
+The app-server adapter provides typed results/checkpoints,
 requested versus reported model metadata, monotonic timing, UTC audits, bounded
 deadlines/cancellation and fresh-quota guards. It is an explicitly invoked library;
 the worker remains disabled and no unattended batch is authorized. The exact
 validated CLI version is 0.176.0-alpha.10. CI uses deterministic mocks, no model
 credentials or live requests. [Usage and boundaries](docs/codex-runner.md),
-[live capability evidence](docs/llm-10-capabilities.md).
+[live capability evidence](docs/llm-10-capabilities.md). LLM-48 now blocks all
+subscription and credit dispatch before provider startup: enforceable funding
+selection, trusted prospective consumption bounds, reporting latency and
+granularity remain unestablished. [Funding evidence and unattended pilot
+blockers](docs/provider-funding-capabilities.md).
+
+LLM-49 adds an internal scheduler composition and migration0009 for durable
+boundary audit/replay protection. It rechecks current authority, exact ownership,
+quality, account quota and funding, and supports bounded stop and verified
+recovery. Both live paths remain denied; the worker CLI stays disabled.
+[Scheduler integration and validation boundaries](docs/scheduler-integration.md).
+
+
+## Integrated Linear/GitHub/control boundary — LLM-15
+
+The parent combines [scoped intake](docs/linear-intake.md),
+[phase/evidence synchronization](docs/linear-sync.md),
+[GitHub operations/recovery/cleanup](docs/github-operations.md) and
+[authenticated control/worker interfaces](docs/hosted-control.md).
+All preserve Orchestrator-only manifests, explicit content refresh, immutable
+history, replay denial and current credential/policy checks. Hosted and live write
+transports remain unactivated; the worker CLI remains disabled.
+Migration 0015_scheduler_integrations joins scheduler 0009 and control 0059
+(after 0055) without changing either approved branch. Run migrations explicitly;
+startup never migrates. See [final integration evidence](docs/llm-15-integration.md)
+and [Railway prerequisites](docs/railway-readiness.md).

@@ -1,0 +1,13 @@
+"""Internal persistence contract; a reservation does not authorize dispatch."""
+
+from typing import Protocol
+from uuid import UUID
+
+from orchestrator.domain.jobs import AttemptRecord, JobClaim, JobRecord, JobSpec
+
+
+class JobQueue(Protocol):
+    def enqueue(self, spec: JobSpec) -> JobRecord: ...
+    def get_job(self, job_id: UUID) -> JobRecord | None: ...
+    def get_attempt(self, attempt_id: UUID) -> AttemptRecord | None: ...
+    def claim(self, worker_id: str, attempt_id: UUID) -> JobClaim | None: ...
