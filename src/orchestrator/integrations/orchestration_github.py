@@ -6,7 +6,7 @@ Only a transport with serialized exact-ref/generation preconditions can mutate.
 
 from collections.abc import Callable
 from datetime import datetime
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from orchestrator.application.github import (
     GitHubRejected,
@@ -43,6 +43,7 @@ from orchestrator.integrations.github import (
 )
 
 
+@runtime_checkable
 class FencedGitHubTransport(GitHubOperationsPort, Protocol):
     """Trusted serialized boundary, not native GitHub's head-only merge API.
 

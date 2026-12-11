@@ -43,7 +43,9 @@ The local port remains `GitSourceCleanup`, guarding each real worktree, branch a
 tracking-ref deletion under the same coordinator context. The separate mandatory
 status port still publishes/readbacks verified status and one Agent phase through
 the existing synchronization contracts; this binding never manufactures status,
-merge permission, cleanup completion or approval. No new cleanup authority,
+merge permission, cleanup completion or approval. Fenced transports reject legacy facade squash/cleanup/recovery entry points,
+including through a different facade instance, so they cannot bypass this owner.
+No new cleanup authority,
 background retry, live mutation client or automatic assembly is introduced.
 
 ## Reconciliation and migration history

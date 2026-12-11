@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine
 
+from orchestrator.application.github import GitHubRejected
 from orchestrator.application.integration_completion import (
     IntegrationCompletion,
     IntegrationGitHubPort,
@@ -422,3 +423,18 @@ def test_old_or_future_transport_observations_cannot_be_freshened(
     result = app.run(plan)
     assert result.phase == "blocked" and b.merges == b.deletes == 0
     assert b.source == plan.head
+
+
+def test_fenced_transport_cannot_bypass_coordinator_through_legacy_facade(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, plan, b, _, transport, authority = bound(tmp_path, queue_engine, monkeypatch)
+    grant = authority.value
+    assert grant is not None
+    legacy = GitHubOperationsAdapter(
+        authority, transport, Reviews(), Local(), Workflow(), e.clock.utcnow
+    )
+    for action in (legacy.squash, legacy.cleanup, legacy.recover_workflow):
+        with pytest.raises(GitHubRejected, match="requires the durable coordinator"):
+            action(grant.identity, grant.manifest, plan.operation_id)
+    assert b.merges == b.deletes == 0 and b.source == plan.head

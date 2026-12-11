@@ -129,6 +129,12 @@ class GitHubOperationsAdapter:
     def _grant(
         self, identity: IssueIdentity, manifest: ManifestReference, operation_id: UUID, action: str
     ) -> GitHubGrant:
+        from orchestrator.integrations.orchestration_github import FencedGitHubTransport
+
+        if action in {"squash", "cleanup", "recover"} and isinstance(
+            self._github, FencedGitHubTransport
+        ):
+            raise GitHubRejected("fenced transport requires the durable coordinator binding")
         grant = self._authority.current(identity, operation_id)
         if (
             grant is None
