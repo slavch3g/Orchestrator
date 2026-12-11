@@ -117,3 +117,12 @@ Missing data or bounds deny; stop latches retain exact unresolved reservations
 across restart. Funding stays subscription-only. This internal policy never calls
 a provider, dispatches, releases leases or enables paid credits. Future LLM-49 must
 compose the current authorization/lease/quota gates. See [quota policy](quota-policy.md).
+
+
+LLM-47 adds inert manual-credit permission/accounting contracts and migration 0008.
+Default OFF founder snapshots bind current manifest/account/unit/model scope and
+finite cumulative caps. Immutable holds/final settlements and account-wide funding
+evidence prevent revision/replay/double-charge resets; exact verified stop precedes
+release. Existing authorization, quota and fencing remain separate mandatory gates.
+No live funding capability, purchase, debit or dispatch is enabled. LLM-48 remains
+separately authorized future verification. See [credit ledger](credit-ledger.md).

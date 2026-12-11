@@ -95,8 +95,8 @@ for decomposed children; it does not grant authorization for additional issues.
   create/push a dedicated parent integration branch from the authorized upstream
   (develop for supervised work, batch integration branch for autonomous work).
   Every child branches from the latest validated parent head and PRs only to that
-  parent. Current LLM-46 branch llm-46-quota-policy must target llm-11-scheduler;
-  LLM-43/44/45 are merged and cleaned up. Later children require separate authorization.
+  parent. Current LLM-47 branch llm-47-credit-ledger must target llm-11-scheduler;
+  LLM-43/44/45/46 are merged and cleaned up. Later children require separate authorization.
   Preserve existing work and safely retarget a mistaken PR; never reset/discard it.
   Keep the parent until all children integrate and final full-parent regression
   plus independent exact-head/base REV pass, then one parent PR to its authorized
