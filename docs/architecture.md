@@ -88,3 +88,19 @@ retain estimate revisions and compare signed variance. See AGENTS.md. LLM-10
 provider timing uses monotonic elapsed and UTC audit timestamps; agent-reported
 outcomes never supply trusted duration. Live adapter capability evidence does not
 authorize unattended batches or replace the remaining M2/pilot gates.
+
+
+## Minimum control boundary — LLM-59
+
+The explicit authenticated API factory supports plan, exact-manifest authorization,
+pause, cancel, status and bounded evidence reads. Current trusted credential records
+separate owner approval, operator and reader scopes from worker identity. PostgreSQL
+append-only control events atomically preserve accepted state/evidence and globally
+consume request IDs; expected versions fence concurrent consequential commands.
+These are control metadata, not scheduler jobs, leases or the unmerged authorization
+ledger. Existing Linear/GitHub approval, refresh and recovery contracts are unchanged.
+The worker connects outbound over verified HTTPS; no database/shell/merge interface
+or execution dispatch is exposed. Private hosted configuration rejects public DB
+URLs. Local scaffold and worker CLI remain inactive. [Contract and readiness](hosted-control.md).
+Migration 0059 follows 0055 here; both must be reconciled with the scheduler chain
+before the final parent integrates into develop. No scheduler branch is integrated.

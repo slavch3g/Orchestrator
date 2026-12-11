@@ -91,7 +91,7 @@ wording for decomposed children; it grants no additional issue authorization.
   For decomposed work, create a dedicated parent integration branch from the
   authorized upstream (develop for supervised work, batch branch otherwise).
   Each child branches from the latest validated parent head and PRs exclusively
-  to that parent. LLM-57 targets `llm-15-integrations`, created from validated
+  to that parent. LLM-59 targets `llm-15-integrations`, created from validated
   develop; later children require separate authorization. Preserve the parent
   until all children integrate and full parent regression plus independent
   exact-head/base REV pass, then one parent PR to its authorized upstream.

@@ -11,6 +11,9 @@ LLM-55 adds [scoped phase/evidence/effort reconciliation](docs/linear-sync.md)
 through injected authoritative-record and conditional-write boundaries; no live sync is activated.
 LLM-57 adds [scoped GitHub operation and cleanup gates](docs/github-operations.md)
 through workflow ports; no live merge/deletion transport is activated.
+LLM-59 adds an explicitly assembled [authenticated control API](docs/hosted-control.md),
+append-only PostgreSQL command evidence and outbound worker connection. Hosting,
+OAuth/MCP availability and live execution remain unverified/disabled.
 
 ## Reproducible local setup
 

@@ -1,0 +1,219 @@
+"""Narrow authenticated control transitions, never scheduler/merge authority."""
+
+from collections.abc import Callable
+from datetime import datetime
+from typing import Protocol
+from uuid import UUID
+
+from orchestrator.domain.control import (
+    Capability,
+    ControlCommand,
+    ControlEvent,
+    ControlReply,
+    ControlSnapshot,
+    ManifestDraft,
+    Principal,
+)
+from orchestrator.domain.intake import (
+    ORCHESTRATOR_PROJECT,
+    ORCHESTRATOR_REPOSITORY,
+    LinearIssue,
+    issue_content_digest,
+)
+
+
+class ControlDenied(ValueError):
+    pass
+
+
+class ReplayDenied(ControlDenied):
+    pass
+
+
+class PrincipalAuthority(Protocol):
+    """Current principal with a nonserialized credential fingerprint binding."""
+
+    def current(self, credential_id: UUID) -> Principal | None: ...
+
+
+class ControlStore(Protocol):
+    def transact(
+        self,
+        command: ControlCommand,
+        principal: Principal,
+        now: datetime,
+        transition: Callable[[ControlSnapshot | None], ControlSnapshot],
+    ) -> ControlSnapshot: ...
+    def read(self, batch_id: UUID) -> ControlSnapshot | None: ...
+    def evidence(self, batch_id: UUID) -> tuple[ControlEvent, ...]: ...
+
+
+class ControlSafety(Protocol):
+    """Trusted current facts; no candidate/model can supply these attestations."""
+
+    def base_sha(self) -> str: ...
+    def policy_sha256(self) -> str: ...
+    def allowed_models(self) -> frozenset[str]: ...
+    def quiescent(self, batch_id: UUID) -> bool: ...
+    def issue(self, issue_id: UUID) -> LinearIssue | None: ...
+
+
+class ControlService:
+    def __init__(
+        self,
+        store: ControlStore,
+        authority: PrincipalAuthority,
+        safety: ControlSafety,
+        clock: Callable[[], datetime],
+    ) -> None:
+        self._store, self._authority, self._safety, self._clock = store, authority, safety, clock
+
+    def _permit(self, principal: Principal, capability: Capability) -> None:
+        now = self._clock()
+        if (
+            principal.credential_fingerprint is None
+            or self._authority.current(principal.credential_id) != principal
+            or principal.project_id != ORCHESTRATOR_PROJECT
+            or principal.repository != ORCHESTRATOR_REPOSITORY
+            or not principal.valid_from <= now < principal.expires_at
+            or capability not in principal.capabilities
+            or (capability == "authorize" and principal.kind != "owner")
+            or (capability == "worker_connect") != (principal.kind == "worker")
+        ):
+            raise ControlDenied("current scoped capability required")
+
+    def _manifest(self, draft: ManifestDraft) -> None:
+        now = self._clock()
+        if (
+            draft.project_id != ORCHESTRATOR_PROJECT
+            or draft.repository != ORCHESTRATOR_REPOSITORY
+            or draft.base_sha != self._safety.base_sha()
+            or draft.policy_sha256 != self._safety.policy_sha256()
+            or not set(draft.allowed_models) <= self._safety.allowed_models()
+            or not draft.valid_from <= now < draft.expires_at
+        ):
+            raise ControlDenied("stale/out-of-scope manifest or unsupported policy/model")
+        for task in draft.tasks:
+            issue = self._safety.issue(task.identity.id)
+            if (
+                task.risk != "low"
+                or task.kind != "ordinary"
+                or issue is None
+                or issue.identity != task.identity
+                or issue.project_id != ORCHESTRATOR_PROJECT
+                or issue.archived
+                or issue.created_at > now
+                or issue.parent_id is not None
+                or issue.child_ids
+                or issue_content_digest(issue) != task.content_sha256
+                or set(issue.dependencies) != set(task.dependencies)
+            ):
+                raise ControlDenied("unknown/changed issue or unsupported nested/exceptional task")
+            for dependency in task.dependencies:
+                observed = self._safety.issue(dependency.id)
+                if (
+                    observed is None
+                    or observed.identity != dependency
+                    or observed.project_id != ORCHESTRATOR_PROJECT
+                    or observed.archived
+                    or observed.state != "Done"
+                    or observed.state_type != "completed"
+                ):
+                    raise ControlDenied("dependency readiness required")
+
+    def execute(self, principal: Principal, command: ControlCommand) -> ControlReply:
+        self._permit(principal, command.action)
+        if (
+            command.project_id != ORCHESTRATOR_PROJECT
+            or command.repository != ORCHESTRATOR_REPOSITORY
+        ):
+            raise ControlDenied("unsupported command scope")
+
+        def transition(current: ControlSnapshot | None) -> ControlSnapshot:
+            self._permit(principal, command.action)
+            if (
+                command.action != "worker_connect"
+                and (current.version if current else 0) != command.expected_version
+            ):
+                raise ControlDenied("stale control version")
+            if command.action == "plan":
+                assert command.draft is not None
+                self._manifest(command.draft)
+                if current is not None and (
+                    current.state not in {"planned", "paused"}
+                    or command.draft.revision != current.manifest.revision + 1
+                ):
+                    raise ControlDenied(
+                        "changed manifest requires paused/quiescent explicit revision"
+                    )
+                if not self._safety.quiescent(command.batch_id()):
+                    raise ControlDenied("verified quiescence required")
+                result = ControlSnapshot(
+                    manifest=command.draft, version=command.expected_version + 1, state="planned"
+                )
+            else:
+                if current is None or command.manifest != current.manifest.reference():
+                    raise ControlDenied("exact current manifest reference required")
+                if command.action == "worker_connect":
+                    if principal.worker_id != command.worker_id or principal.worker_id is None:
+                        raise ControlDenied("authenticated worker identity mismatch")
+                    if (
+                        current.state == "authorized"
+                        and current.manifest.valid_from
+                        <= self._clock()
+                        < current.manifest.expires_at
+                    ):
+                        self._manifest(current.manifest)
+                    # No queue/lease/dispatch endpoint is enabled by this ticket.
+                    result = current
+                elif command.action == "authorize":
+                    if current.state != "planned" or not self._safety.quiescent(command.batch_id()):
+                        raise ControlDenied("fresh planned manifest and verified stop required")
+                    self._manifest(current.manifest)
+                    result = current.model_copy(
+                        update={
+                            "version": current.version + 1,
+                            "state": "authorized",
+                            "approved_by": principal.subject,
+                            "approved_at": self._clock(),
+                            "approved_manifest": command.manifest,
+                        }
+                    )
+                else:
+                    if current.state == "cancelled":
+                        raise ControlDenied("cancelled batch is terminal")
+                    result = current.model_copy(
+                        update={
+                            "version": current.version + 1,
+                            "state": "paused" if command.action == "pause" else "cancelled",
+                        }
+                    )
+            self._permit(principal, command.action)
+            return result
+
+        result = self._store.transact(command, principal, self._clock(), transition)
+        stop = (
+            result.state != "authorized"
+            or not result.manifest.valid_from <= self._clock() < result.manifest.expires_at
+        )
+        return ControlReply(
+            request_id=command.request_id,
+            reference=result.manifest.reference(),
+            snapshot=result,
+            worker_id=command.worker_id,
+            stop_required=stop,
+        )
+
+    def status(self, principal: Principal, batch_id: UUID) -> ControlSnapshot:
+        self._permit(principal, "read")
+        result = self._store.read(batch_id)
+        if result is None:
+            raise ControlDenied("unknown scoped batch")
+        self._permit(principal, "read")
+        return result
+
+    def evidence(self, principal: Principal, batch_id: UUID) -> tuple[ControlEvent, ...]:
+        self.status(principal, batch_id)
+        result = self._store.evidence(batch_id)
+        self._permit(principal, "read")
+        return result
