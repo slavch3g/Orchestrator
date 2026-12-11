@@ -40,6 +40,14 @@ boundary and again immediately before provider start. Registration matches the
 exact consumed intent and commits the projection, lifecycle event and registered
 intent atomically. Rejection, ambiguous start or callback failure keeps the intent
 and reservation in reconciliation; an owned runner receives bounded stop handling.
+The final dispatch guard rechecks durable lifecycle version, phase, shared round,
+exact consumed intent and current attempt eligibility for both DEV and REV. It
+serializes on the same singleton lock as lifecycle invalidation. Invalidation
+quarantines prepared/dispatching permissions atomically with the lifecycle change,
+retaining exact attempt tracking and the unresolved reservation. If invalidation
+commits before the final gate, no runner starts. If it follows that gate, the intent
+and registration/stop path retain ownership for exact-attempt reconciliation; no
+database lock is held across provider I/O.
 Even an initial attempt that never registered is durably discoverable by attempt ID
 and lifecycle identity, independently of local Python/controller memory.
 

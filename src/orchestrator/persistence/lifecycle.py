@@ -287,6 +287,22 @@ class PostgresLifecycleStore:
             if intent.phase != "resolved":
                 self._phase(c, attempt_id, "reconciling")
 
+    def validate_dispatch(self, intent: PreparationIntent) -> None:
+        with queue_transaction(self.engine) as c:
+            c.execute(
+                select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update()
+            ).one()
+            self._eligible(c, intent)
+            saved = self._preparation(c, intent.lease_identity.attempt_id)
+            if saved != intent or saved.phase != "dispatching":
+                raise LifecycleRejected("dispatch_preparation_invalidated")
+            state = c.scalar(
+                select(attempts.c.state).where(
+                    attempts.c.attempt_id == intent.lease_identity.attempt_id
+                )
+            )
+            self._binding(c, saved, active=True, preparing=state == "leased")
+
     def resolve_preparation(self, attempt_id: UUID) -> None:
         with queue_transaction(self.engine) as c:
             c.execute(
@@ -470,4 +486,15 @@ class PostgresLifecycleStore:
                 self._phase(c, value.session.lease_identity.attempt_id, "reconciling")
             elif old is not None and old.phase == "RECONCILING":
                 self._phase(c, old.session.lease_identity.attempt_id, "resolved")
+            if reducing:
+                # Same transaction/slot lock as the version change. Keep exact
+                # attempt tracking and the reservation; revoke unused permission.
+                pending = c.scalars(
+                    select(preparation_intents.c.attempt_id).where(
+                        preparation_intents.c.lifecycle_id == value.lifecycle_id,
+                        preparation_intents.c.phase.in_({"prepared", "dispatching"}),
+                    )
+                ).all()
+                for attempt_id in pending:
+                    self._phase(c, attempt_id, "reconciling")
             return value

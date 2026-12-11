@@ -825,3 +825,122 @@ def test_registered_receipt_recovery_after_revocation_records_only_failure(
     )
     failed = e.app.store.get(e.id)
     assert resolved.phase == "resolved" and failed.phase == "FAILED" and failed.corrections == 0
+
+
+def correction_preparation(e: Environment) -> tuple[PacketContext, Lifecycle]:
+    state, _ = e.dev()
+    e.ci.changes = {"checks": {"quality": "failure", "postgres": "success"}}
+    correction = e.app.check_ci(e.id, state.version, uuid4())
+    context = e.context(round_number=correction.corrections)
+    e.app.prepare_attempt(e.id, context, version=correction.version)
+    return context, correction
+
+
+def test_DEV_guard_rechecks_durable_eligibility_after_consumed_snapshot(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e = Environment(tmp_path, queue_engine)
+    context, old = correction_preparation(e)
+    request = e.app.begin_dispatch(context.attempt.attempt_id)
+    original_current = e.h.service._current
+
+    def invalidate_after_intent_read(
+        packet_context: PacketContext, *, initial: bool = False
+    ) -> None:
+        e.app.invalidate(e.id, old.version, uuid4())
+        original_current(packet_context, initial=initial)
+
+    monkeypatch.setattr(e.h.service, "_current", invalidate_after_intent_read)
+    with pytest.raises(LifecycleRejected):
+        e.app._dispatch_guard(context.claim.attempt.identity, request)
+    intent = e.app.store.get_preparation(context.attempt.attempt_id)
+    assert intent.phase == "reconciling" and intent.monotonic_deadline == request.monotonic_deadline
+    assert context.attempt.attempt_id not in e.h.runner.handles
+    with queue_engine.connect() as c:
+        assert c.scalar(select(execution_slot.c.active_attempt_id)) == context.attempt.attempt_id
+
+
+def test_DEV_invalidation_before_final_gate_causes_zero_runner_starts(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    e = Environment(tmp_path, queue_engine)
+    context, old = correction_preparation(e)
+    # Test-only access to the dormant post-funding boundary, no live provider.
+    monkeypatch.setattr(
+        e.scheduler, "_evaluate", lambda *args: ((), SimpleNamespace(dispatch_enabled=True), None)
+    )
+    make_event = e.scheduler._event
+
+    def dormant_event(
+        claim: Any,
+        request: Any,
+        operation: Any,
+        started: Any,
+        reasons: Any,
+        funding: Any = None,
+        quota: Any = None,
+        result: Any = None,
+    ) -> Any:
+        return make_event(claim, request, operation, started, reasons, None, quota, result)
+
+    monkeypatch.setattr(e.scheduler, "_event", dormant_event)
+    lease_start = e.leases.start
+
+    def invalidate_after_lease_start(identity: Any, execution_ref: str) -> Any:
+        started = lease_start(identity, execution_ref)
+        e.app.invalidate(e.id, old.version, uuid4())
+        return started
+
+    monkeypatch.setattr(e.leases, "start", invalidate_after_lease_start)
+    starts = []
+
+    async def runner_start(request: ExecutionRequest) -> Any:
+        starts.append(request.attempt_id)
+        raise AssertionError("invalidated DEV must never start")
+
+    monkeypatch.setattr(e.h.runner, "start", runner_start)
+    with pytest.raises(LifecycleRejected):
+        asyncio.run(e.app.dispatch_prepared(context.attempt.attempt_id, BoundaryEvidence()))
+    assert not starts
+    intent = e.app.store.get_preparation(context.attempt.attempt_id)
+    assert (
+        intent.phase == "reconciling" and intent.packet.attempt.correction_round == old.corrections
+    )
+    with queue_engine.connect() as c:
+        assert c.scalar(select(execution_slot.c.active_attempt_id)) == context.attempt.attempt_id
+
+
+def test_concurrent_invalidation_serializes_before_dispatch_gate(
+    queue_engine: Engine, tmp_path: Path
+) -> None:
+    from threading import Event
+
+    e = Environment(tmp_path, queue_engine)
+    context, old = correction_preparation(e)
+    request = e.app.begin_dispatch(context.attempt.attempt_id)
+    invalidating, release = Event(), Event()
+
+    def hold_transaction(
+        conn: Any, cursor: Any, statement: str, parameters: Any, ctx: Any, executemany: bool
+    ) -> None:
+        if statement.startswith("UPDATE orchestration.issue_lifecycles"):
+            invalidating.set()
+            assert release.wait(2)
+
+    event.listen(queue_engine, "after_cursor_execute", hold_transaction)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            invalidation = pool.submit(e.app.invalidate, e.id, old.version, uuid4())
+            assert invalidating.wait(2)
+            dispatch = pool.submit(e.app._dispatch_guard, context.claim.attempt.identity, request)
+            release.set()
+            assert invalidation.result().phase == "FAILED"
+            with pytest.raises(LifecycleRejected):
+                dispatch.result()
+    finally:
+        release.set()
+        event.remove(queue_engine, "after_cursor_execute", hold_transaction)
+    assert e.app.store.get_preparation(context.attempt.attempt_id).phase == "reconciling"
+    assert context.attempt.attempt_id not in e.h.runner.handles
