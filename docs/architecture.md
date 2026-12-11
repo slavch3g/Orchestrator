@@ -23,6 +23,10 @@ LLM-54 adds an unmounted, explicitly invoked read-only intake library with scope
 manifest projections and SUP discovery proposals. It has no execution/queue write
 capability and imports no unmerged scheduler/authorization implementation.
 See [Linear intake boundaries](linear-intake.md).
+LLM-55 projects current authoritative issue history into phases, logs and effort
+rollups, preserving immutable estimates and cleanup completion gates. Its scoped
+write interface requires authenticated serialization/current-authority checks;
+no live transport or dispatch is wired. See [synchronization contract](linear-sync.md).
 
 Domain owns contracts/states without infrastructure imports. Application will own
 guards, scheduling and reconciliation. Persistence owns SQLAlchemy metadata,

@@ -7,6 +7,8 @@ Authorized LLM-10 adds an explicitly invoked subscription-backed Codex adapter.
 There is no automatic job dispatch, approval, PR merge or deployment service.
 LLM-54 adds an explicitly invoked [scoped read-only Linear intake adapter](docs/linear-intake.md),
 with manifest identity/dependency checks and SUP discovery proposals; no queue is activated.
+LLM-55 adds [scoped phase/evidence/effort reconciliation](docs/linear-sync.md)
+through injected authoritative-record and conditional-write boundaries; no live sync is activated.
 
 ## Reproducible local setup
 

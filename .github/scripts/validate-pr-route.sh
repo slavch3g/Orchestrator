@@ -6,11 +6,17 @@ case "$PR_BASE" in
   develop|main|batch/*|llm-15-integrations) ;;
   *) echo 'Unexpected PR target'; exit 1 ;;
 esac
-if [ "$PR_HEAD" = llm-54-linear-intake ] && [ "$PR_BASE" != llm-15-integrations ]; then
-  echo 'LLM-54 must target its parent'; exit 1
-fi
-if [ "$PR_BASE" = llm-15-integrations ] && [ "$PR_HEAD" != llm-54-linear-intake ]; then
-  echo 'Child route requires explicit authorization'; exit 1
+case "$PR_HEAD" in
+  llm-54-linear-intake|llm-55-linear-sync)
+    if [ "$PR_BASE" != llm-15-integrations ]; then
+      echo 'Child must target its parent'; exit 1
+    fi ;;
+esac
+if [ "$PR_BASE" = llm-15-integrations ]; then
+  case "$PR_HEAD" in
+    llm-54-linear-intake|llm-55-linear-sync) ;;
+    *) echo 'Child route requires explicit authorization'; exit 1 ;;
+  esac
 fi
 if [ "$PR_BASE" = main ] && [ "$PR_HEAD" != develop ]; then
   echo 'Main releases must originate from develop'; exit 1
