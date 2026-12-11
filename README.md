@@ -99,6 +99,8 @@ dispatch integration remains disabled and belongs to later tickets.
 Revision `0006` adds persistent subscription quota pause/stop decisions;
 [quota bounds, reset and restart rules](docs/quota-policy.md). Revision `0007` adds
 subscription-wide barriers and rejects zero-validity dispatch snapshots. No dispatch is enabled.
+Revision `0008` adds default-off manual credit permission and bounded accounting;
+[credit ledger and unsupported live-funding boundary](docs/credit-ledger.md).
 
 ## Structure and checks
 
@@ -139,7 +141,7 @@ Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
 Engineering Playbook revision 3 retains the requirement for decomposed children to branch from and
-PR to their parent integration branch. LLM-46 targets `llm-11-scheduler`; LLM-11's
+PR to their parent integration branch. LLM-47 targets `llm-11-scheduler`; LLM-11's
 final PR targets develop only after all children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an

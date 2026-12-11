@@ -14,6 +14,14 @@ from orchestrator.persistence.authorization_tables import (
     exceptional_approvals,
     manifests,
 )
+from orchestrator.persistence.credit_tables import (
+    credit_accounts,
+    credit_batches,
+    credit_observations,
+    credit_permissions,
+    credit_reservations,
+    credit_settlements,
+)
 from orchestrator.persistence.database import create_database_engine
 from orchestrator.persistence.queue_tables import attempts, checkpoints, execution_slot, jobs
 from orchestrator.persistence.quota_tables import quota_states, subscription_quota_state
@@ -33,7 +41,16 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
             # Trusted disposable-test owner only. DDL bypass is deliberately
             # absent from runtime code/GUCs; actual DB identity is checked again.
             assert connection.scalar(text("SELECT current_database()")) == "orchestrator_test"
+            credit_history = (
+                credit_settlements,
+                credit_reservations,
+                credit_observations,
+                credit_permissions,
+                credit_batches,
+                credit_accounts,
+            )
             history = (
+                *credit_history,
                 subscription_quota_state,
                 quota_states,
                 authorized_attempts,
@@ -50,6 +67,8 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
             # PostgreSQL DDL is transactional: any failure rolls back the trigger
             # changes too, so no disabled protection can leak from failed cleanup.
             connection.execute(update(execution_slot).values(active_attempt_id=None))
+            for table in credit_history:
+                connection.execute(delete(table))
             connection.execute(delete(subscription_quota_state))
             connection.execute(
                 insert(subscription_quota_state).values(subscription_id=1, version=0)

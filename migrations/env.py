@@ -2,7 +2,7 @@
 
 from alembic import context
 
-from orchestrator.persistence import authorization_tables, queue_tables  # noqa: F401
+from orchestrator.persistence import authorization_tables, credit_tables, queue_tables  # noqa: F401
 from orchestrator.persistence.database import create_database_engine
 from orchestrator.persistence.quota_tables import metadata
 from orchestrator.settings import DatabaseSettings

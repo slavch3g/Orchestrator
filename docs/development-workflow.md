@@ -29,8 +29,8 @@ against that parent. Existing work must be preserved while correcting a PR targe
 LLM-43 is merged into parent `llm-11-scheduler` at validated
 `9407a54ca57dd706804f068a5ef89e344c896405`; LLM-44 is merged at
 `dd37a97bf33a4b88fc3d7f2a19d3c6fe7956ef6d`. Current authorized route:
-`llm-46-quota-policy` → `llm-11-scheduler`; LLM-43/44/45 are merged and cleaned up;
-LLM-47–49 remain separate approvals. Child merge needs exact head/base CI,
+`llm-47-credit-ledger` → `llm-11-scheduler`; LLM-43/44/45/46 are merged and cleaned up;
+LLM-48–49 remain separate approvals. Child merge needs exact head/base CI,
 independent REV and authorization checks. Record child head/base/merge provenance.
 After merge clean only the child source; keep the active parent and permanent
 main/develop. A child Done means validated parent integration, never parent Done.
