@@ -18,7 +18,11 @@ hosted resources in LLM-8.
 V1 identity is only Linear project `3d39f6ee-a82d-45c8-bbab-541b3bbc93b6` and GitHub
 `slavch3g/Orchestrator`. There is no project registry or multi-project framework.
 Identity authorization enforcement belongs to the scheduler/integration issues;
-this scaffold exposes no work intake or execution surface.
+this scaffold exposes no served intake or execution surface.
+LLM-54 adds an unmounted, explicitly invoked read-only intake library with scoped
+manifest projections and SUP discovery proposals. It has no execution/queue write
+capability and imports no unmerged scheduler/authorization implementation.
+See [Linear intake boundaries](linear-intake.md).
 
 Domain owns contracts/states without infrastructure imports. Application will own
 guards, scheduling and reconciliation. Persistence owns SQLAlchemy metadata,
