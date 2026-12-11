@@ -21,7 +21,7 @@ from orchestrator.domain.handoffs import (
     REVHandoff,
     WorktreeRecord,
 )
-from orchestrator.domain.jobs import CheckpointSpec, LeaseRejected
+from orchestrator.domain.jobs import CheckpointSpec, LeaseRejected, QueueUnavailable
 from orchestrator.domain.lifecycle import CIEvidence, Lifecycle, LifecycleRejected
 from orchestrator.domain.policy import PacketAttempt, ReviewTarget, content_hash
 from orchestrator.domain.runner import ExecutionCheckpoint, ExecutionRequest
@@ -31,7 +31,11 @@ from orchestrator.persistence.credits import PostgresCreditStore
 from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.leases import PostgresLeaseStore
 from orchestrator.persistence.lifecycle import PostgresLifecycleStore
-from orchestrator.persistence.lifecycle_tables import lifecycle_events
+from orchestrator.persistence.lifecycle_tables import (
+    lifecycle_events,
+    preparation_events,
+    preparation_intents,
+)
 from orchestrator.persistence.queue_tables import execution_slot
 from orchestrator.persistence.quota import PostgresQuotaStore
 from orchestrator.persistence.scheduler import PostgresSchedulerJournal
@@ -190,7 +194,7 @@ class Environment:
         if dev is not None:
             version = self.app.store.get(self.id).version
         w = self.app.prepare_attempt(self.id, context, version=version)
-        request = self.h.service.execution_request(context, w)
+        request = self.app.begin_dispatch(context.attempt.attempt_id)
         handle = self.h.runner.attach(request)
         now = observed_now(self.engine)
         self.h.runner.results[request.attempt_id] = self.h.runner.results[
@@ -257,8 +261,9 @@ class Environment:
         return self.settle(state)
 
 
+@pytest.mark.parametrize("authority_loss", ["none", "revoked", "expired", "superseded"])
 def test_complete_real_git_postgres_DEV_CI_independent_REV_lifecycle(
-    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority_loss: str
 ) -> None:
     e = Environment(tmp_path, queue_engine)
     state, dev = e.dev()
@@ -305,6 +310,22 @@ def test_complete_real_git_postgres_DEV_CI_independent_REV_lifecycle(
     state = e.settle(state)
     assert state.phase == "VALIDATED" and state.corrections == 0
     assert e.restart().store.get(e.id) == state
+    if authority_loss == "revoked":
+        e.auth.revoke(e.h.manifest.approval_id)
+    elif authority_loss == "expired":
+        monkeypatch.setattr(
+            "orchestrator.persistence.lifecycle.database_now", lambda c: e.h.manifest.expires_at
+        )
+    elif authority_loss == "superseded":
+        e.auth.approve_manifest(
+            e.h.manifest.model_copy(
+                update={
+                    "revision": 2,
+                    "approval_id": uuid4(),
+                    "approved_at": observed_now(queue_engine) - timedelta(seconds=1),
+                }
+            )
+        )
     e.ci.changes = {"base_sha": "f" * 40}
     invalid = e.app.check_ci(e.id, state.version, uuid4())
     assert invalid.phase == "FAILED" and invalid.ci is None and invalid.rev_record_id is None
@@ -599,3 +620,208 @@ def test_changed_DEV_receipt_cannot_authenticate_REV_preparation(
     monkeypatch.setattr(e.h.records, "read", changed)
     with pytest.raises(LifecycleRejected, match="receipt_changed"):
         e.app.prepare_attempt(e.id, context, version=ready.version)
+
+
+def test_concurrent_preparation_and_consumption_are_single_use(
+    queue_engine: Engine, tmp_path: Path
+) -> None:
+    e = Environment(tmp_path, queue_engine)
+    context = e.context()
+
+    def prepare() -> str:
+        try:
+            e.app.prepare_attempt(e.id, context)
+            return "prepared"
+        except (HandoffRejected, LifecycleRejected, QueueUnavailable):
+            return "denied"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        out = list(pool.map(lambda _: prepare(), range(2)))
+    assert sorted(out) == ["denied", "prepared"]
+
+    def dispatch() -> str:
+        try:
+            e.app.begin_dispatch(context.attempt.attempt_id)
+            return "consumed"
+        except LifecycleRejected:
+            return "denied"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        out = list(pool.map(lambda _: dispatch(), range(2)))
+    assert sorted(out) == ["consumed", "denied"]
+    with queue_engine.connect() as c:
+        assert len(c.execute(select(preparation_intents)).all()) == 1
+        assert (
+            len(
+                c.execute(
+                    select(preparation_events).where(preparation_events.c.phase == "dispatching")
+                ).all()
+            )
+            == 1
+        )
+
+
+@pytest.mark.parametrize("crash_stage", ["prepared", "dispatching", "running"])
+def test_preparation_restart_retains_slot_and_never_renews_execution(
+    queue_engine: Engine, tmp_path: Path, crash_stage: str
+) -> None:
+    e = Environment(tmp_path, queue_engine)
+    context = e.context()
+    e.app.prepare_attempt(e.id, context)
+    attempt_id = context.attempt.attempt_id
+    original = e.app.store.get_preparation(attempt_id)
+    if crash_stage != "prepared":
+        e.app.begin_dispatch(attempt_id)
+    if crash_stage == "running":
+        e.leases.start(context.claim.attempt.identity, "codex/" + str(attempt_id))
+    restarted = e.restart()
+    with pytest.raises(LifecycleRejected):
+        restarted.begin_dispatch(attempt_id)
+    with pytest.raises(LeaseRejected):
+        restarted.recover_preparation(attempt_id, uuid4())
+    with queue_engine.connect() as c:
+        assert c.scalar(select(execution_slot.c.active_attempt_id)) == attempt_id
+    verification = uuid4()
+    resolved = restarted.recover_preparation(
+        attempt_id, verification, Verifier(queue_engine, verification)
+    )
+    assert resolved.phase == "resolved" and resolved.deadline == original.deadline
+    assert (
+        resolved.remaining_seconds == original.remaining_seconds
+        and resolved.monotonic_deadline == original.monotonic_deadline
+    )
+    with pytest.raises(LifecycleRejected):
+        restarted.begin_dispatch(attempt_id)
+
+
+def test_registration_rejection_after_start_is_durable_and_retained(
+    queue_engine: Engine, tmp_path: Path
+) -> None:
+    e = Environment(tmp_path, queue_engine)
+    context = e.context()
+    w, handle = e.bind(context)
+
+    def crash(
+        conn: Any, cursor: Any, statement: str, parameters: Any, ctx: Any, executemany: bool
+    ) -> None:
+        if statement.startswith("INSERT INTO orchestration.lifecycle_events"):
+            raise RuntimeError("crash at registration")
+
+    event.listen(queue_engine, "before_cursor_execute", crash)
+    try:
+        with pytest.raises(RuntimeError):
+            e.app.start_dev(e.id, uuid4(), handle)
+    finally:
+        event.remove(queue_engine, "before_cursor_execute", crash)
+    intent = e.app.store.get_preparation(context.attempt.attempt_id)
+    assert (
+        intent.phase == "reconciling" and e.app.store.find(e.h.manifest.batch_id, "LLM-58") is None
+    )
+    with queue_engine.connect() as c:
+        assert c.scalar(select(execution_slot.c.active_attempt_id)) == context.attempt.attempt_id
+    assert Path(w.path).exists()
+
+
+def test_dispatch_api_tracks_funding_denial_without_starting_runner(
+    queue_engine: Engine, tmp_path: Path
+) -> None:
+    e = Environment(tmp_path, queue_engine)
+    context = e.context()
+    e.app.prepare_attempt(e.id, context)
+    result = asyncio.run(e.app.dispatch_prepared(context.attempt.attempt_id, BoundaryEvidence()))
+    assert result.action == "blocked"
+    assert e.app.store.get_preparation(context.attempt.attempt_id).phase == "reconciling"
+    assert not e.h.runner.handles
+    with pytest.raises(LifecycleRejected):
+        e.app.begin_dispatch(context.attempt.attempt_id)
+
+
+def test_authority_loss_after_synthetic_start_stops_and_tracks_rejection(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    e = Environment(tmp_path, queue_engine)
+    context = e.context()
+    e.app.prepare_attempt(e.id, context)
+    # Test-only dormant-path exercise; production funding deny tests remain intact.
+    monkeypatch.setattr(
+        e.scheduler, "_evaluate", lambda *args: ((), SimpleNamespace(dispatch_enabled=True), None)
+    )
+    make_event = e.scheduler._event
+
+    def dormant_event(
+        claim: Any,
+        request: Any,
+        operation: Any,
+        started: Any,
+        reasons: Any,
+        funding: Any = None,
+        quota: Any = None,
+        result: Any = None,
+    ) -> Any:
+        return make_event(claim, request, operation, started, reasons, None, quota, result)
+
+    monkeypatch.setattr(e.scheduler, "_event", dormant_event)
+
+    async def started(request: ExecutionRequest) -> Any:
+        handle = e.h.runner.attach(request)
+        e.auth.revoke(e.h.manifest.approval_id)
+        return handle
+
+    monkeypatch.setattr(e.h.runner, "start", started)
+    with pytest.raises(AuthorizationDenied):
+        asyncio.run(e.app.dispatch_prepared(context.attempt.attempt_id, BoundaryEvidence()))
+    intent = e.app.store.get_preparation(context.attempt.attempt_id)
+    assert intent.phase == "reconciling"
+    with queue_engine.connect() as c:
+        assert c.scalar(select(execution_slot.c.active_attempt_id)) == context.attempt.attempt_id
+
+
+@pytest.mark.parametrize("authority_loss", ["revoked", "expired", "superseded"])
+def test_authority_loss_blocks_success_but_not_invalidation(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority_loss: str
+) -> None:
+    e = Environment(tmp_path, queue_engine)
+    state, _ = e.dev()
+    if authority_loss == "revoked":
+        e.auth.revoke(e.h.manifest.approval_id)
+    elif authority_loss == "expired":
+        monkeypatch.setattr(
+            "orchestrator.persistence.lifecycle.database_now", lambda c: e.h.manifest.expires_at
+        )
+    else:
+        e.auth.approve_manifest(
+            e.h.manifest.model_copy(
+                update={
+                    "revision": 2,
+                    "approval_id": uuid4(),
+                    "approved_at": observed_now(queue_engine) - timedelta(seconds=1),
+                }
+            )
+        )
+    with pytest.raises(LifecycleRejected):
+        e.app.check_ci(e.id, state.version, uuid4())
+    failed = e.app.invalidate(e.id, state.version, uuid4())
+    assert (
+        failed.phase == "FAILED" and failed.ci is None and failed.corrections == state.corrections
+    )
+
+
+def test_registered_receipt_recovery_after_revocation_records_only_failure(
+    queue_engine: Engine, tmp_path: Path
+) -> None:
+    e = Environment(tmp_path, queue_engine)
+    context, _, handle, state = e.start()
+    report = e.h.report(context, e.h.base).model_copy(update={"changed_files": ()})
+    e.h.runner.output(handle, report)
+    record = asyncio.run(e.h.service.accept_dev(handle, report))
+    pending = e.app.submit_dev(e.id, state.version, uuid4(), record.record_id)
+    assert pending.pending_outcome == "succeeded"
+    e.auth.revoke(e.h.manifest.approval_id)
+    verification = uuid4()
+    resolved = e.restart().recover_preparation(
+        context.attempt.attempt_id, verification, Verifier(queue_engine, verification)
+    )
+    failed = e.app.store.get(e.id)
+    assert resolved.phase == "resolved" and failed.phase == "FAILED" and failed.corrections == 0

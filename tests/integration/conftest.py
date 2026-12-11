@@ -23,7 +23,12 @@ from orchestrator.persistence.credit_tables import (
     credit_settlements,
 )
 from orchestrator.persistence.database import create_database_engine
-from orchestrator.persistence.lifecycle_tables import lifecycle_events, lifecycles
+from orchestrator.persistence.lifecycle_tables import (
+    lifecycle_events,
+    lifecycles,
+    preparation_events,
+    preparation_intents,
+)
 from orchestrator.persistence.queue_tables import attempts, checkpoints, execution_slot, jobs
 from orchestrator.persistence.quota_tables import quota_states, subscription_quota_state
 from orchestrator.persistence.scheduler_tables import scheduler_events
@@ -52,6 +57,8 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
                 credit_accounts,
             )
             history = (
+                preparation_events,
+                preparation_intents,
                 lifecycle_events,
                 lifecycles,
                 scheduler_events,
@@ -72,6 +79,8 @@ def queue_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
             # PostgreSQL DDL is transactional: any failure rolls back the trigger
             # changes too, so no disabled protection can leak from failed cleanup.
             connection.execute(update(execution_slot).values(active_attempt_id=None))
+            connection.execute(delete(preparation_events))
+            connection.execute(delete(preparation_intents))
             connection.execute(delete(lifecycle_events))
             connection.execute(delete(lifecycles))
             connection.execute(delete(scheduler_events))

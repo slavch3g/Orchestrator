@@ -4,11 +4,13 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     ForeignKey,
+    Index,
     Integer,
     String,
     Table,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -43,5 +45,42 @@ lifecycle_events = Table(
     Column("command_hash", String(64), nullable=False),
     Column("payload", JSONB, nullable=False),
     UniqueConstraint("lifecycle_id", "version"),
+    schema="orchestration",
+)
+
+preparation_intents = Table(
+    "lifecycle_preparations",
+    metadata,
+    Column("attempt_id", Uuid, ForeignKey("orchestration.attempts.attempt_id"), primary_key=True),
+    Column("lifecycle_id", Uuid, nullable=False),
+    Column("batch_id", Uuid, nullable=False),
+    Column("issue_id", String(32), nullable=False),
+    Column("lifecycle_version", Integer, nullable=False),
+    Column("phase", String(16), nullable=False),
+    Column("payload", JSONB, nullable=False),
+    UniqueConstraint("batch_id", "issue_id", "lifecycle_version"),
+    CheckConstraint(
+        "phase IN ('prepared','dispatching','registered','reconciling','resolved')", name="phase"
+    ),
+    schema="orchestration",
+)
+Index(
+    "uq_lifecycle_preparation_active",
+    preparation_intents.c.batch_id,
+    preparation_intents.c.issue_id,
+    unique=True,
+    postgresql_where=text("phase <> 'resolved'"),
+)
+preparation_events = Table(
+    "lifecycle_preparation_events",
+    metadata,
+    Column("event_id", Uuid, primary_key=True),
+    Column(
+        "attempt_id",
+        Uuid,
+        ForeignKey("orchestration.lifecycle_preparations.attempt_id"),
+        nullable=False,
+    ),
+    Column("phase", String(16), nullable=False),
     schema="orchestration",
 )

@@ -25,6 +25,24 @@ registration compares it with durable state again. Policy content/hash is unchan
 Unsupported autonomous nested/elevated/exceptional tasks still reject; supervised
 nested work retains its configured parent route.
 
+Preparation now persists an immutable exact-attempt intent before dispatch, including
+lifecycle/version/round, role, lease/fence, packet/policy, candidate/integration base,
+request hash and original absolute/monotonic allowance. One preparation is allowed
+per issue/version, with one unresolved preparation per issue. A separate immutable
+phase journal records prepared → dispatching → registered → reconciling → resolved.
+Only a single compare-and-swap can consume prepared → dispatching. Duplicate calls
+and restarted controllers cannot obtain a second dispatch or reconstruct an allowance.
+
+Trusted control uses `dispatch_prepared`, which consumes the intent, rechecks current
+eligibility and CI, and invokes the existing guarded scheduler with a mandatory
+registration callback. The scheduler checks the lifecycle guard before its funding
+boundary and again immediately before provider start. Registration matches the
+exact consumed intent and commits the projection, lifecycle event and registered
+intent atomically. Rejection, ambiguous start or callback failure keeps the intent
+and reservation in reconciliation; an owned runner receives bounded stop handling.
+Even an initial attempt that never registered is durably discoverable by attempt ID
+and lifecycle identity, independently of local Python/controller memory.
+
 Runner attachment requires the actual adapter-owned handle for the original exact
 request and a live fenced/authorized started scheduler reservation. Model execution
 remains through the existing guarded runner/scheduler; this coordinator never calls
@@ -80,6 +98,22 @@ fresh coordinator can inspect/reconcile persisted receipts; it cannot rebuild an
 owned runner handle or monotonic allowance from metadata. A correction uses a new
 explicitly authorized bounded attempt, never a renewed original allowance.
 
+`recover_preparation` handles prepared, dispatching and rejected-registration crashes.
+It never starts/resumes a provider and never reconstructs local request/clock state.
+Only exact-attempt trusted stop reconciliation resolves the preparation. An aborted
+unregistered preparation is terminal for that issue/version; it is not silently
+retried, and its original shared correction counter never resets. Registered state
+is reduced to FAILED on this conservative recovery path. Normal registered failure
+recovery still uses the existing bounded correction workflow.
+
+Permission reduction is separate from success authorization: FAILED invalidation
+and terminal recording can proceed after expiry, revocation or supersession. They
+must preserve exact session, candidate, policy, provenance, attempt history and
+counter, clear positive CI/review evidence, and retain applicable exact stop proof.
+An unresolved active attempt remains RECONCILING. Successful preparation, dispatch,
+registration and progression continue to require current authority; historical
+approval data is used only to authenticate identity during permission reduction.
+
 ## PostgreSQL and isolation
 
 Migration0061 follows LEFT0009, adds `issue_lifecycles` and `lifecycle_events`, and
@@ -93,6 +127,13 @@ No live lease is released by lifecycle persistence. DELETE/TRUNCATE are guarded,
 journal UPDATE is forbidden, projection identity/version/correction invariants are
 guarded and downgrade refuses existing history. Retry/event replay returns current
 inspection state, never execution permission.
+
+Migration0062 follows0061 and adds `lifecycle_preparations` and
+`lifecycle_preparation_events`, immutable preparation payload/identity/allowance,
+guarded phase transitions, unique issue/version and active-preparation constraints,
+and protected history. Downgrade refuses existing preparation history. Preparation
+and registration use the same singleton-first transaction order as the lifecycle;
+no database lock is held across Git, CI or provider operations.
 
 The independent RIGHT lane has its own schema history and test database55459;
 LEFT uses55433. No RIGHT worktree, branch, migration, database or evidence is changed.

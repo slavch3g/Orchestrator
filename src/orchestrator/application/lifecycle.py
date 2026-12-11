@@ -1,7 +1,7 @@
 """Bounded DEV/CI/independent REV progression; no activation, merge or agent API."""
 
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from orchestrator.application.leases import StopVerifier
 from orchestrator.application.scheduler import Scheduler, request_hash
@@ -14,13 +14,24 @@ from orchestrator.domain.handoffs import (
     WorktreeRecord,
 )
 from orchestrator.domain.jobs import CheckpointSpec
-from orchestrator.domain.lifecycle import CIEvidence, Lifecycle, LifecycleRejected, correction
+from orchestrator.domain.lifecycle import (
+    CIEvidence,
+    Lifecycle,
+    LifecycleRejected,
+    PreparationIntent,
+    correction,
+)
 from orchestrator.domain.policy import content_hash
 from orchestrator.domain.runner import ExecutionRequest
 from orchestrator.domain.scheduler import BoundaryEvidence
 
 
 class LifecycleStore(Protocol):
+    def prepare(self, intent: PreparationIntent) -> None: ...
+    def get_preparation(self, attempt_id: UUID) -> PreparationIntent: ...
+    def consume_preparation(self, intent: PreparationIntent) -> None: ...
+    def quarantine_preparation(self, attempt_id: UUID) -> None: ...
+    def resolve_preparation(self, attempt_id: UUID) -> None: ...
     def find(self, batch_id: UUID, issue_id: str) -> Lifecycle | None: ...
     def get(self, lifecycle_id: UUID) -> Lifecycle: ...
     def save(
@@ -47,6 +58,10 @@ class CorrectionLifecycle:
             raise LifecycleRejected("trusted_runner_and_required_CI_checks_needed")
         self.store, self.handoffs, self.scheduler, self.ci = store, handoffs, scheduler, ci
         self.required_checks = required_checks
+        self._prepared: dict[UUID, PacketContext] = {}
+        self._consumed: set[UUID] = set()
+        self.scheduler.review_binding = self._review_binding
+        self.scheduler.dispatch_guard = self._dispatch_guard
 
     def _load(self, lifecycle_id: UUID, version: int) -> Lifecycle:
         value = self.store.get(lifecycle_id)
@@ -115,9 +130,210 @@ class CorrectionLifecycle:
             self._dev_receipt(old)
         elif old is not None and old.phase != "CORRECTION":
             raise LifecycleRejected("DEV_correction_not_eligible")
-        return self.handoffs.prepare(context, dev_record_id=dev_id)
+        worktree = self.handoffs.prepare(context, dev_record_id=dev_id)
+        request = self.handoffs.execution_request(context, worktree)
+        assert request.monotonic_deadline is not None
+        intent = PreparationIntent(
+            lifecycle_id=lifecycle_id,
+            lifecycle_version=version,
+            packet=context.packet,
+            worktree=worktree,
+            lease_identity=context.claim.attempt.identity,
+            request_hash=request_hash(request),
+            deadline=request.deadline,
+            remaining_seconds=request.time_budget_seconds,
+            monotonic_deadline=request.monotonic_deadline,
+            prepared_at=self.handoffs.clock.utcnow(),
+        )
+        self.store.prepare(intent)
+        self._prepared[request.attempt_id] = context
+        return worktree
+
+    def begin_dispatch(self, attempt_id: UUID) -> ExecutionRequest:
+        intent = self.store.get_preparation(attempt_id)
+        context = self._prepared.get(attempt_id)
+        if intent.phase != "prepared" or context is None:
+            raise LifecycleRejected("preparation_consumed_or_restart_reconciliation_required")
+        request = self.handoffs.execution_request(context, intent.worktree)
+        if (
+            request_hash(request) != intent.request_hash
+            or request.deadline != intent.deadline
+            or request.monotonic_deadline != intent.monotonic_deadline
+            or request.time_budget_seconds != intent.remaining_seconds
+        ):
+            raise LifecycleRejected("original_preparation_allowance_changed")
+        if intent.packet.attempt.role == "REV":
+            old = self._load(intent.lifecycle_id, intent.lifecycle_version)
+            evidence = self._ci(old)
+            if (
+                old.phase != "READY_REV"
+                or not self._target_matches(old, evidence)
+                or any(v != "success" for v in evidence.checks.values())
+            ):
+                raise LifecycleRejected("CI_changed_before_dispatch")
+            self._dev_receipt(old)
+        self.store.consume_preparation(intent)
+        self._consumed.add(attempt_id)
+        return request
+
+    def _review_binding(self, identity: Any, request: ExecutionRequest) -> bool:
+        if request.attempt_id in self._consumed:
+            intent = self.store.get_preparation(request.attempt_id)
+            if (
+                intent.phase == "dispatching"
+                and intent.lease_identity == identity
+                and intent.request_hash == request_hash(request)
+            ):
+                old = self._load(intent.lifecycle_id, intent.lifecycle_version)
+                evidence = self._ci(old)
+                return (
+                    old.phase == "READY_REV"
+                    and self._target_matches(old, evidence)
+                    and all(v == "success" for v in evidence.checks.values())
+                )
+        return self.handoffs.authenticates_review(identity, request)
+
+    def _dispatch_guard(self, identity: Any, request: ExecutionRequest) -> None:
+        intent = self.store.get_preparation(identity.attempt_id)
+        context = self._prepared.get(identity.attempt_id)
+        if (
+            context is None
+            or identity != intent.lease_identity
+            or intent.phase != "dispatching"
+            or intent.request_hash != request_hash(request)
+            or identity.attempt_id not in self._consumed
+        ):
+            raise LifecycleRejected("consumed_preparation_required_at_dispatch")
+        self.handoffs._current(context)
+        if intent.packet.attempt.role == "REV" and not self._review_binding(identity, request):
+            raise LifecycleRejected("CI_or_target_changed_at_dispatch")
+
+    def _quarantine(self, intent: PreparationIntent) -> None:
+        self.store.quarantine_preparation(intent.lease_identity.attempt_id)
+        attempt = self.scheduler.queue.get_attempt(intent.lease_identity.attempt_id)
+        if (
+            attempt
+            and attempt.identity == intent.lease_identity
+            and attempt.state in {"leased", "running", "reconciling"}
+        ):
+            self.scheduler.leases.require_reconciliation(intent.lease_identity, "control_restart")
+
+    async def dispatch_prepared(self, attempt_id: UUID, evidence: BoundaryEvidence) -> Any:
+        intent = self.store.get_preparation(attempt_id)
+        request = self.begin_dispatch(attempt_id)
+        context = self._prepared[attempt_id]
+
+        def register(handle: Any) -> None:
+            self.handoffs.bind_runner(context, intent.worktree, handle)
+            if intent.packet.attempt.role == "DEV":
+                self.start_dev(
+                    intent.lifecycle_id, uuid4(), handle, version=intent.lifecycle_version
+                )
+            else:
+                self.start_rev(intent.lifecycle_id, intent.lifecycle_version, uuid4(), handle)
+
+        try:
+            return await self.scheduler.dispatch(
+                intent.lease_identity, request, evidence, on_started=register
+            )
+        finally:
+            saved = self.store.get_preparation(attempt_id)
+            if saved.phase == "dispatching":
+                self._quarantine(saved)
+
+    def _register(
+        self, lifecycle_id: UUID, version: int, event_id: UUID, handle: Any, role: str
+    ) -> Lifecycle:
+        intent = self.store.get_preparation(handle.request.attempt_id)
+        try:
+            if (
+                intent.phase != "dispatching"
+                or intent.lifecycle_id != lifecycle_id
+                or intent.lifecycle_version != version
+                or intent.packet.attempt.role != role
+                or intent.lease_identity.attempt_id not in self._consumed
+                or intent.request_hash != request_hash(handle.request)
+            ):
+                raise LifecycleRejected("consumed_exact_preparation_required")
+            return (
+                self._start_dev(lifecycle_id, event_id, handle, version=version)
+                if role == "DEV"
+                else self._start_rev(lifecycle_id, version, event_id, handle)
+            )
+        except BaseException:
+            self._quarantine(intent)
+            raise
 
     def start_dev(
+        self, lifecycle_id: UUID, event_id: UUID, handle: Any, *, version: int = 0
+    ) -> Lifecycle:
+        return self._register(lifecycle_id, version, event_id, handle, "DEV")
+
+    def start_rev(self, lifecycle_id: UUID, version: int, event_id: UUID, handle: Any) -> Lifecycle:
+        return self._register(lifecycle_id, version, event_id, handle, "REV")
+
+    def recover_preparation(
+        self, attempt_id: UUID, verification_id: UUID, verifier: StopVerifier | None = None
+    ) -> PreparationIntent:
+        intent = self.store.get_preparation(attempt_id)
+        if intent.phase == "resolved":
+            return intent  # History only, no execution permission.
+        self._quarantine(intent)
+        attempt = self.scheduler.queue.get_attempt(attempt_id)
+        if attempt is None or attempt.identity != intent.lease_identity:
+            raise LifecycleRejected("preparation_attempt_identity_changed")
+        self.scheduler.recover(
+            intent.lease_identity,
+            attempt.verification_id or verification_id,
+            attempt.reported_outcome or "interrupted",
+            verifier=verifier,
+            retry=False,
+        )
+        old = self.store.find(
+            intent.packet.attempt.policy_pin.batch_id, intent.packet.task_data.issue_id
+        )
+        if old is not None and old.phase != "FAILED":
+            self._save(
+                old,
+                old.model_copy(
+                    update={
+                        "phase": "FAILED",
+                        "ci": None,
+                        "rev_record_id": None,
+                        "rev_digest": None,
+                        "pending_outcome": None,
+                        "pending_verdict": None,
+                        "reason": "preparation_recovered_without_execution_permission",
+                    }
+                ),
+                uuid4(),
+            )
+        self.store.resolve_preparation(attempt_id)
+        return self.store.get_preparation(attempt_id)
+
+    def invalidate(self, lifecycle_id: UUID, version: int, event_id: UUID) -> Lifecycle:
+        old = self._load(lifecycle_id, version)
+        if old.phase in {"DEV", "REV"}:
+            return self.interrupt(lifecycle_id, version, event_id)
+        if old.phase == "FAILED":
+            return old
+        return self._save(
+            old,
+            old.model_copy(
+                update={
+                    "phase": "FAILED",
+                    "ci": None,
+                    "rev_record_id": None,
+                    "rev_digest": None,
+                    "pending_outcome": None,
+                    "pending_verdict": None,
+                    "reason": "permission_reduced_after_authority_or_evidence_loss",
+                }
+            ),
+            event_id,
+        )
+
+    def _start_dev(
         self, lifecycle_id: UUID, event_id: UUID, handle: Any, *, version: int = 0
     ) -> Lifecycle:
         session = self.handoffs.bound_session(handle)
@@ -267,7 +483,9 @@ class CorrectionLifecycle:
             return old  # Observation only, never renewed permission.
         return self._save(old, value, event_id)
 
-    def start_rev(self, lifecycle_id: UUID, version: int, event_id: UUID, handle: Any) -> Lifecycle:
+    def _start_rev(
+        self, lifecycle_id: UUID, version: int, event_id: UUID, handle: Any
+    ) -> Lifecycle:
         old = self._load(lifecycle_id, version)
         evidence = self._ci(old)
         if (

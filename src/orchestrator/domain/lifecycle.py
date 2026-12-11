@@ -6,7 +6,9 @@ from uuid import UUID
 from pydantic import AwareDatetime, Field, model_validator
 
 from orchestrator.domain.authorization import AuthorizationContract
-from orchestrator.domain.handoffs import SessionRecord
+from orchestrator.domain.handoffs import SessionRecord, WorktreeRecord
+from orchestrator.domain.jobs import LeaseIdentity
+from orchestrator.domain.policy import TaskPacket
 
 Phase = Literal["DEV", "CI", "READY_REV", "REV", "RECONCILING", "CORRECTION", "VALIDATED", "FAILED"]
 
@@ -78,6 +80,20 @@ class Lifecycle(AuthorizationContract):
 
 class LifecycleRejected(Exception):
     """Keep reservations/evidence and reconcile; never infer successful completion."""
+
+
+class PreparationIntent(AuthorizationContract):
+    lifecycle_id: UUID
+    lifecycle_version: int = Field(strict=True, ge=0)
+    packet: TaskPacket
+    worktree: WorktreeRecord
+    lease_identity: LeaseIdentity
+    request_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    deadline: AwareDatetime
+    remaining_seconds: float = Field(gt=0, le=1800, allow_inf_nan=False)
+    monotonic_deadline: float = Field(gt=0, allow_inf_nan=False)
+    prepared_at: AwareDatetime
+    phase: Literal["prepared", "dispatching", "registered", "reconciling", "resolved"] = "prepared"
 
 
 def correction(state: Lifecycle, reason: str) -> Lifecycle:

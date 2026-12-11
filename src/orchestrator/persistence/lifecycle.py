@@ -1,15 +1,20 @@
 """Transactional issue projection/journal. Trusted internal control writes only."""
 
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, Engine, insert, select, update
 
 from orchestrator.application.authorization import evaluate_authorization
 from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.jobs import AttemptRecord, IdempotencyConflict, JobRecord
-from orchestrator.domain.lifecycle import Lifecycle, LifecycleRejected
+from orchestrator.domain.lifecycle import Lifecycle, LifecycleRejected, PreparationIntent
 from orchestrator.persistence.authorization_tables import authorized_attempts, batches, manifests
-from orchestrator.persistence.lifecycle_tables import lifecycle_events, lifecycles
+from orchestrator.persistence.lifecycle_tables import (
+    lifecycle_events,
+    lifecycles,
+    preparation_events,
+    preparation_intents,
+)
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
 from orchestrator.persistence.transactions import database_now, queue_transaction
 
@@ -37,8 +42,23 @@ class PostgresLifecycleStore:
             return Lifecycle.model_validate(value) if value is not None else None
 
     @staticmethod
-    def _authority(c: Connection, value: Lifecycle, *, active: bool) -> AttemptRecord:
-        session = value.session
+    def _authority(
+        c: Connection, value: Lifecycle, *, active: bool, reducing: bool = False
+    ) -> AttemptRecord:
+        return PostgresLifecycleStore._binding(c, value.session, active=active, reducing=reducing)
+
+    @staticmethod
+    def _binding(
+        c: Connection,
+        session: object,
+        *,
+        active: bool,
+        reducing: bool = False,
+        preparing: bool = False,
+    ) -> AttemptRecord:
+        from orchestrator.domain.handoffs import SessionRecord
+
+        assert isinstance(session, (SessionRecord, PreparationIntent))
         packet = session.packet
         if (
             packet.attempt.attempt_id != session.lease_identity.attempt_id
@@ -67,7 +87,9 @@ class PostgresLifecycleStore:
             .one_or_none()
         )
         now = database_now(c)
-        if current != pin.manifest_revision or row is None or row["revoked_at"] is not None:
+        if row is None or (
+            not reducing and (current != pin.manifest_revision or row["revoked_at"] is not None)
+        ):
             raise LifecycleRejected("authority_missing_revoked_or_superseded")
         manifest = ApprovedManifest.model_validate(row["payload"])
         if (
@@ -75,7 +97,7 @@ class PostgresLifecycleStore:
             or row["manifest_hash"] != manifest.digest
             or manifest.policy_revision != f"{pin.policy_revision}@{pin.policy_hash}"
             or manifest.base_sha != packet.base_sha
-            or not manifest.not_before <= now < manifest.expires_at
+            or (not reducing and not manifest.not_before <= now < manifest.expires_at)
         ):
             raise LifecycleRejected("authority_pin_base_or_expiry")
         task = packet.task_data
@@ -116,8 +138,12 @@ class PostgresLifecycleStore:
             if (
                 slot["active_attempt_id"] != attempt.attempt_id
                 or slot["fencing_token"] != attempt.fencing_token
-                or attempt.state != "running"
-                or attempt.execution_ref != "codex/" + str(attempt.attempt_id)
+                or attempt.state != ("leased" if preparing else "running")
+                or (
+                    attempt.execution_ref is not None
+                    if preparing
+                    else attempt.execution_ref != "codex/" + str(attempt.attempt_id)
+                )
                 or not c.scalar(
                     select(authorized_attempts.c.attempt_id).where(
                         authorized_attempts.c.attempt_id == attempt.attempt_id
@@ -127,6 +153,148 @@ class PostgresLifecycleStore:
                 raise LifecycleRejected("active_fenced_authorized_runner_required")
             evaluate_authorization(manifest, job, attempt, now)
         return attempt
+
+    @staticmethod
+    def _preparation(c: Connection, attempt_id: UUID) -> PreparationIntent:
+        row = (
+            c.execute(
+                select(preparation_intents)
+                .where(preparation_intents.c.attempt_id == attempt_id)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            raise LifecycleRejected("durable_preparation_required")
+        return PreparationIntent.model_validate({**row["payload"], "phase": row["phase"]})
+
+    def get_preparation(self, attempt_id: UUID) -> PreparationIntent:
+        with queue_transaction(self.engine) as c:
+            return self._preparation(c, attempt_id)
+
+    @staticmethod
+    def _phase(c: Connection, attempt_id: UUID, phase: str) -> None:
+        old = PostgresLifecycleStore._preparation(c, attempt_id)
+        if old.phase == phase:
+            return
+        c.execute(
+            update(preparation_intents)
+            .where(preparation_intents.c.attempt_id == attempt_id)
+            .values(phase=phase)
+        )
+        c.execute(
+            insert(preparation_events).values(event_id=uuid4(), attempt_id=attempt_id, phase=phase)
+        )
+
+    @staticmethod
+    def _eligible(c: Connection, intent: PreparationIntent) -> None:
+        pin = intent.packet.attempt.policy_pin
+        data = c.scalar(
+            select(lifecycles.c.payload)
+            .where(
+                lifecycles.c.batch_id == pin.batch_id,
+                lifecycles.c.issue_id == intent.packet.task_data.issue_id,
+            )
+            .with_for_update()
+        )
+        old = Lifecycle.model_validate(data) if data is not None else None
+        if (old.version if old else 0) != intent.lifecycle_version or (
+            old and old.lifecycle_id != intent.lifecycle_id
+        ):
+            raise LifecycleRejected("preparation_version_changed")
+        if old is None:
+            previous = c.scalar(
+                select(preparation_intents.c.attempt_id).where(
+                    preparation_intents.c.batch_id == pin.batch_id,
+                    preparation_intents.c.issue_id == intent.packet.task_data.issue_id,
+                    preparation_intents.c.attempt_id != intent.lease_identity.attempt_id,
+                )
+            )
+            if (
+                previous
+                or intent.packet.attempt.role != "DEV"
+                or intent.packet.attempt.correction_round != 0
+            ):
+                raise LifecycleRejected("initial_preparation_not_eligible")
+        else:
+            if (
+                old.phase != ("CORRECTION" if intent.packet.attempt.role == "DEV" else "READY_REV")
+                or old.corrections != intent.packet.attempt.correction_round
+                or old.session.packet.attempt.policy_pin != pin
+                or old.session.packet.task_data != intent.packet.task_data
+                or old.session.packet.base_sha != intent.packet.base_sha
+            ):
+                raise LifecycleRejected("preparation_scope_round_or_phase_changed")
+            if intent.packet.attempt.role == "REV":
+                target = intent.packet.attempt.review_target
+                if (
+                    target is None
+                    or target.head_sha != old.candidate_sha
+                    or target.base_sha != old.session.packet.base_sha
+                    or target.implementation_attempt_id != old.session.lease_identity.attempt_id
+                ):
+                    raise LifecycleRejected("prepared_review_target_changed")
+
+    def prepare(self, intent: PreparationIntent) -> None:
+        intent = PreparationIntent.model_validate(intent.model_dump())
+        if intent.phase != "prepared" or intent.deadline != intent.packet.attempt.deadline:
+            raise LifecycleRejected("immutable_original_preparation_required")
+        with queue_transaction(self.engine) as c:
+            c.execute(
+                select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update()
+            ).one()
+            self._eligible(c, intent)
+            self._binding(c, intent, active=True, preparing=True)
+            pin = intent.packet.attempt.policy_pin
+            c.execute(
+                insert(preparation_intents).values(
+                    attempt_id=intent.lease_identity.attempt_id,
+                    lifecycle_id=intent.lifecycle_id,
+                    batch_id=pin.batch_id,
+                    issue_id=intent.packet.task_data.issue_id,
+                    lifecycle_version=intent.lifecycle_version,
+                    phase="prepared",
+                    payload=intent.model_dump(mode="json"),
+                )
+            )
+            c.execute(
+                insert(preparation_events).values(
+                    event_id=uuid4(), attempt_id=intent.lease_identity.attempt_id, phase="prepared"
+                )
+            )
+            self._binding(c, intent, active=True, preparing=True)
+
+    def consume_preparation(self, intent: PreparationIntent) -> None:
+        with queue_transaction(self.engine) as c:
+            c.execute(
+                select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update()
+            ).one()
+            self._eligible(c, intent)
+            saved = self._preparation(c, intent.lease_identity.attempt_id)
+            if saved != intent or saved.phase != "prepared":
+                raise LifecycleRejected("preparation_already_consumed_or_changed")
+            self._binding(c, intent, active=True, preparing=True)
+            self._phase(c, intent.lease_identity.attempt_id, "dispatching")
+            self._binding(c, intent, active=True, preparing=True)
+
+    def quarantine_preparation(self, attempt_id: UUID) -> None:
+        with queue_transaction(self.engine) as c:
+            c.execute(
+                select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update()
+            ).one()
+            intent = self._preparation(c, attempt_id)
+            if intent.phase != "resolved":
+                self._phase(c, attempt_id, "reconciling")
+
+    def resolve_preparation(self, attempt_id: UUID) -> None:
+        with queue_transaction(self.engine) as c:
+            c.execute(
+                select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update()
+            ).one()
+            intent = self._preparation(c, attempt_id)
+            self._stopped(self._binding(c, intent, active=False, reducing=True))
+            self._phase(c, attempt_id, "resolved")
 
     @staticmethod
     def _stopped(attempt: AttemptRecord, outcome: str | None = None) -> None:
@@ -179,6 +347,33 @@ class PostgresLifecycleStore:
             ) != expected_version or value.version != expected_version + 1:
                 raise LifecycleRejected("lifecycle_version_conflict")
             active = value.phase in {"DEV", "REV", "RECONCILING"}
+            reducing = value.phase == "FAILED" and old is not None
+            if (
+                reducing
+                and old is not None
+                and (
+                    value.session != old.session
+                    or value.used_attempts != old.used_attempts
+                    or value.corrections != old.corrections
+                    or value.ci is not None
+                    or value.rev_record_id is not None
+                    or value.candidate_sha != old.candidate_sha
+                    or value.dev_record_id != old.dev_record_id
+                    or value.dev_digest != old.dev_digest
+                )
+            ):
+                raise LifecycleRejected("invalidation_must_only_reduce_permission")
+            if value.phase in {"DEV", "REV"}:
+                intent = self._preparation(c, value.session.lease_identity.attempt_id)
+                if (
+                    intent.phase != "dispatching"
+                    or intent.lifecycle_id != value.lifecycle_id
+                    or intent.lifecycle_version != expected_version
+                    or intent.packet != value.session.packet
+                    or intent.worktree != value.session.worktree
+                    or intent.request_hash != value.session.request_hash
+                ):
+                    raise LifecycleRejected("exact_consumed_preparation_required")
             if old is None:
                 if value.phase != "DEV" or value.corrections != 0:
                     raise LifecycleRejected("initial_DEV_required")
@@ -191,8 +386,8 @@ class PostgresLifecycleStore:
                 ):
                     raise LifecycleRejected("lifecycle_scope_or_pin_changed")
                 routes = {
-                    "DEV": {"RECONCILING"},
-                    "REV": {"RECONCILING"},
+                    "DEV": {"RECONCILING", "FAILED"},
+                    "REV": {"RECONCILING", "FAILED"},
                     "RECONCILING": {"CI", "CORRECTION", "VALIDATED", "FAILED"},
                     "CI": {"READY_REV", "CORRECTION", "FAILED"},
                     "READY_REV": {"REV", "FAILED"},
@@ -217,18 +412,23 @@ class PostgresLifecycleStore:
                     # Completion after authority loss/expiry must remain blocked, but stop
                     # reconciliation itself belongs to the existing lease service.
                     active = False
-                    self._stopped(self._authority(c, old, active=False), old.pending_outcome)
+                    self._stopped(
+                        self._authority(c, old, active=False, reducing=reducing),
+                        None if reducing else old.pending_outcome,
+                    )
                 elif value.phase in {"DEV", "REV"}:
-                    self._stopped(self._authority(c, old, active=False))
+                    self._stopped(self._authority(c, old, active=False, reducing=reducing))
                 elif old.phase in {"CI", "READY_REV", "VALIDATED"}:
-                    self._stopped(self._authority(c, old, active=False))
+                    self._stopped(self._authority(c, old, active=False, reducing=reducing))
+                elif reducing:
+                    self._stopped(self._authority(c, old, active=False, reducing=True))
             # RECONCILING can also be recorded after a lease expires or authority
             # is revoked: this is retention, not successful progression.
             if value.phase == "RECONCILING":
                 if old is None or old.session != value.session:
                     raise LifecycleRejected("reconciliation_session_changed")
             else:
-                self._authority(c, value, active=active)
+                self._authority(c, value, active=active, reducing=reducing)
             pin = value.session.packet.attempt.policy_pin
             values = dict(
                 version=value.version,
@@ -263,5 +463,11 @@ class PostgresLifecycleStore:
                 )
             )
             if value.phase != "RECONCILING":
-                self._authority(c, value, active=active)  # Recheck expiry after journal writes.
+                self._authority(c, value, active=active, reducing=reducing)
+            if value.phase in {"DEV", "REV"}:
+                self._phase(c, value.session.lease_identity.attempt_id, "registered")
+            elif value.phase == "RECONCILING":
+                self._phase(c, value.session.lease_identity.attempt_id, "reconciling")
+            elif old is not None and old.phase == "RECONCILING":
+                self._phase(c, old.session.lease_identity.attempt_id, "resolved")
             return value
