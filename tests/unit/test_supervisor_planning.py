@@ -538,7 +538,9 @@ def test_historical_approved_digest_with_routing_pin_is_unchanged() -> None:
     from tests.unit.test_policy_packets import prepared
 
     _, manifest, _, _, _ = prepared()
-    historical = manifest.model_dump(mode="json", exclude={"planning_hash"})
+    historical = manifest.model_dump(
+        mode="json", exclude={"planning_hash", "total_time_budget_seconds"}
+    )
     canonical = json.dumps(historical, sort_keys=True, separators=(",", ":"))
     restored = ApprovedManifest.model_validate(historical)
     assert restored.digest == hashlib.sha256(canonical.encode()).hexdigest()
@@ -572,3 +574,65 @@ print(proposal.reference().sha256)
         )
         digests.add(result.stdout.strip())
     assert len(digests) == 1
+
+
+@pytest.mark.parametrize("role", ["dev_correction_minutes", "rev_correction_minutes"])
+@pytest.mark.parametrize("cap_seconds", [60, 1800])
+@pytest.mark.parametrize("rounds", [0, 1, 2, 3])
+@pytest.mark.parametrize("excess_seconds", [0, 1])
+def test_aggregate_correction_estimates_fit_authorized_attempt_count_and_cap(
+    role: str,
+    cap_seconds: int,
+    rounds: int,
+    excess_seconds: int,
+) -> None:
+    request, issues, configuration = scenario()
+    item = next(t for t in request.tasks if t.snapshot.issue_id == "LLM-103")
+    effort = item.effort.model_copy(
+        update={
+            "dev_minutes": 0.5,
+            "rev_minutes": 0.5,
+            "dev_correction_minutes": 0,
+            "rev_correction_minutes": 0,
+            role: (rounds * cap_seconds + excess_seconds) / 60,
+        }
+    )
+    request = request.model_copy(
+        update={
+            "tasks": (item.model_copy(update={"effort": effort}),),
+            "max_tasks": 1,
+            "max_corrections": rounds,
+            "max_attempt_seconds": cap_seconds,
+            "expires_at": NOW + timedelta(days=1),
+            "total_time_budget_seconds": 50000,
+        }
+    )
+    configuration = configuration.model_copy(
+        update={
+            "tasks": tuple(
+                fact for fact in configuration.tasks if fact.task.identity.identifier == "LLM-103"
+            )
+        }
+    )
+    if excess_seconds:
+        with pytest.raises(PlanningRejected):
+            plan_evening(request, issues, configuration, load_policy(), NOW)
+    else:
+        # With multiple rounds, aggregate correction effort can exceed ONE cap.
+        assert plan_evening(request, issues, configuration, load_policy(), NOW).supervisor_plan
+
+
+def test_approved_budget_is_hash_bound_and_pre_budget_SUP_hash_is_preserved() -> None:
+    c, _, proposal = prepared_control()
+    c.service.execute(c.owner, command("plan", proposal))
+    c.service.execute(c.owner, command("authorize", proposal, 1))
+    manifest = c.service.approved_manifest(c.owner, proposal.batch_id)
+    assert manifest.total_time_budget_seconds == 4000
+    increased = manifest.model_copy(update={"total_time_budget_seconds": 4001.0})
+    assert increased.digest != manifest.digest
+    historical = manifest.model_dump(mode="json", exclude={"total_time_budget_seconds"})
+    canonical = json.dumps(historical, sort_keys=True, separators=(",", ":"))
+    restored = ApprovedManifest.model_validate(historical)
+    assert restored.total_time_budget_seconds is None
+    assert restored.planning_hash == manifest.planning_hash
+    assert restored.digest == hashlib.sha256(canonical.encode()).hexdigest()

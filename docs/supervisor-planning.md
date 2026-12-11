@@ -29,6 +29,16 @@ duration scenarios and quota guesses. Initial estimates must fit the attempt cap
 aggregate effort must fit the time allowance/window. Runtime cumulative budget
 enforcement remains a deterministic scheduler/batch concern.
 
+Correction estimates are **aggregate correction effort per role**, across all
+authorized correction rounds, not the duration of one attempt. For each task,
+DEV correction minutes and REV re-review minutes must each satisfy
+`minutes * 60 <= max_corrections * max_attempt_seconds`. Zero rounds requires zero
+correction effort. An aggregate may exceed one attempt cap when multiple rounds
+are authorized. A round may contain DEV correction and its independent REV;
+these estimates never grant additional rounds or reset the existing shared
+lifecycle counter. Every actual attempt retains its own duration cap, and all
+initial/correction estimates together must fit the approved aggregate budget.
+
 Recommendation feature sets and role capabilities serialize in canonical order,
 matching routing semantics, so proposal references survive JSONB reloads and
 different Python hash seeds. Canonical references compare the complete proposal;
@@ -75,6 +85,34 @@ digest, including older absent routing pins. Absent `supervisor_plan` is similar
 excluded from historical control draft hashing. New SUP handoffs carry both pins
 and bind the entire proposal hash. No migration or dependency changes: existing
 JSONB contracts hold the data; `0065_parent_integration` remains the sole head.
+
+## Approved aggregate budget retrieval — correction A
+
+New SUP handoffs also copy the exact approved request budget into
+`ApprovedManifest.total_time_budget_seconds`. It is part of the canonical manifest
+digest, alongside the planning hash which pins the complete source proposal.
+The immutable authorization JSONB payload persists this value without a migration.
+The existing trusted `PostgresRoutingAuthority.current_manifest(batch_id)` returns
+the exact approved aggregate after restart and validates the stored digest,
+current revision, approval ID, authoritative database UTC and revocation. A budget
+increase changes the manifest digest and requires an explicitly approved revision;
+the prior approval cannot authorize the new budget.
+
+LLM-66 can read this field directly from that current trusted manifest. A missing
+manifest **or a missing aggregate budget must defer batch execution**, never infer
+an aggregate by summing per-attempt permissions, estimates, or a cached control
+snapshot. The planning hash/control snapshot remain provenance, not a substitute
+for current authorization. Legacy payloads omit this optional field; its absence
+is excluded from canonical hashing to preserve all historical digest shapes,
+including earlier SUP manifests. They need a separately approved revision before
+the future batch consumer can use an aggregate budget. Existing task-level
+authorization/revocation behavior is unchanged.
+
+Real PostgreSQL regression reads the exact4000-second allowance through a fresh
+trusted reader, rejects the revoked approval, requires fresh founder approval for
+revision2's5000-second allowance, returns only that current budget and rejects the
+old attempt/revoked revision. LLM-63 adds no scheduling, consumption tracking or
+automatic ledger wiring; LLM-66 must enforce the retrieved aggregate independently.
 
 Both live funding paths, purchased credits, paid fallback and unattended execution
 remain disabled. Approval cannot bypass quota, funding, lease, retry, CI,

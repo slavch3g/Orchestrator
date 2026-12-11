@@ -64,3 +64,28 @@ features/role capabilities and compares full canonical proposal references. A ne
 regression checks JSON round-trip and five different Python hash seeds. Preserve
 [failed run151](https://github.com/slavch3g/Orchestrator/actions/runs/48884362470)
 and `ci-151-python312.log`; final candidate requires new full checks and PR CI.
+
+## Independent REV correction A — 12 December 2026
+
+The founder authorized correction of aggregate-budget retrieval and correction
+estimate bounds on the existing PR27 branch, with no LLM-66 implementation.
+`ApprovedManifest.total_time_budget_seconds` now carries the exact approved
+aggregate into the existing immutable ledger and trusted current-manifest reader.
+Its optional absence preserves historical hashes; a future batch consumer must
+defer when it is missing. PostgreSQL restart/revision/revocation coverage proves
+the4000→5000 budget change requires a new exact founder approval and invalidates
+prior authority. No migrations or new approval boundary.
+
+Correction estimates are aggregates per role, bounded by authorized correction
+rounds × per-attempt cap. Boundary/rejection tests cover zero through three rounds,
+60/1800-second caps, each role, exact capacity and one second over. Separate tests
+preserve pre-budget SUP and older manifest digests and bind budget changes to hash.
+
+Original DEV24 + correction4, REV9 + re-review1 (total38) baseline is unchanged.
+Correction attempt `a2de8ba8-9b47-4dee-9b1c-322626d7f69d` starts
+`2026-12-11T22:08:17.057479Z`; actual exact model/reasoning unknown. A separately
+dated forecast revision is9 DEV minutes, including full regression/handoff,
+versus the original4-minute correction allowance; no baseline replacement.
+Actual correction time, variance, fresh exact-head/base CI and final evidence are
+recorded separately in the Linear execution log and correction handoff. No merge,
+RIGHT edits, paid usage, live probes, deployment or execution activation.

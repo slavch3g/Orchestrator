@@ -7,6 +7,7 @@ from sqlalchemy import Engine, delete, text
 
 from orchestrator.application.control import ControlDenied, ControlService
 from orchestrator.application.policy_packets import pin_batch
+from orchestrator.application.supervisor import plan_evening
 from orchestrator.domain.authorization import AuthorizationDenied
 from orchestrator.persistence.authorization import PostgresAuthorizationStore
 from orchestrator.persistence.control_events import PostgresControlStore, control_events
@@ -40,10 +41,17 @@ def test_durable_exact_proposal_approval_and_existing_revocation_gates(
         )
         manifest = restarted.approved_manifest(c.owner, proposal.batch_id)
         assert manifest.planning_hash is not None
+        assert manifest.total_time_budget_seconds == 4000
         assert manifest.approved_at == approved.snapshot.approved_at
         assert routing.current_manifest(proposal.batch_id) is None
         assert authority.approve_manifest(manifest) == manifest.digest
         assert routing.current_manifest(proposal.batch_id) == manifest
+        recovered = PostgresRoutingAuthority(queue_engine).current_manifest(proposal.batch_id)
+        assert recovered is not None and recovered.total_time_budget_seconds == 4000
+        assert proposal.supervisor_plan is not None
+        assert recovered.total_time_budget_seconds == (
+            proposal.supervisor_plan.request.total_time_budget_seconds
+        )
         assert pin_batch(manifest, load_policy()).manifest_hash == manifest.digest
         task = manifest.tasks[0]
         queue = PostgresJobQueue(queue_engine)
@@ -70,11 +78,38 @@ def test_durable_exact_proposal_approval_and_existing_revocation_gates(
         assert routing.current_manifest(proposal.batch_id) is None
         with pytest.raises(AuthorizationDenied):
             authority.check_attempt(claim.attempt.identity)
-        service.execute(c.owner, command("cancel", proposal, 2))
+        service.execute(c.owner, command("pause", proposal, 2))
+        revised = plan_evening(
+            proposal.supervisor_plan.request.model_copy(
+                update={
+                    "revision": 2,
+                    "total_time_budget_seconds": 5000,
+                }
+            ),
+            tuple(c.safety.issues.values()),
+            source.value,
+            load_policy(),
+            authority.current_time(),
+        )
+        service.execute(c.owner, command("plan", revised, 3))
+        with pytest.raises(ControlDenied):
+            service.execute(c.owner, command("authorize", proposal, 4))
+        assert routing.current_manifest(proposal.batch_id) is None
+        service.execute(c.owner, command("authorize", revised, 4))
+        revised_manifest = restarted.approved_manifest(c.owner, proposal.batch_id)
+        authority.approve_manifest(revised_manifest)
+        current = PostgresRoutingAuthority(queue_engine).current_manifest(proposal.batch_id)
+        assert current is not None and current.revision == 2
+        assert current.total_time_budget_seconds == 5000 and current.digest != manifest.digest
+        with pytest.raises(AuthorizationDenied):
+            authority.check_attempt(claim.attempt.identity)
+        authority.revoke(revised_manifest.approval_id)
+        assert routing.current_manifest(proposal.batch_id) is None
+        service.execute(c.owner, command("cancel", revised, 5))
         with pytest.raises(ControlDenied):
             restarted.approved_manifest(c.owner, proposal.batch_id)
         assert not approved.execution_allowed
-        assert len(store.evidence(proposal.batch_id)) == 3
+        assert len(store.evidence(proposal.batch_id)) == 6
     finally:
         with queue_engine.begin() as connection:
             assert connection.scalar(text("SELECT current_database()")) == "orchestrator_test"

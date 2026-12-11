@@ -11,6 +11,8 @@ from orchestrator.domain.policy import FundingConstraints, TaskSnapshot, content
 
 
 class PlannedEffort(AuthorizationContract):
+    """Correction minutes are aggregate effort per role, not an individual attempt."""
+
     estimated_at: AwareDatetime
     dev_minutes: float = Field(ge=0, allow_inf_nan=False)
     rev_minutes: float = Field(ge=0, allow_inf_nan=False)

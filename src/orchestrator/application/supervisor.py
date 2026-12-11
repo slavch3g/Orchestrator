@@ -66,6 +66,10 @@ def plan_evening(
             or effort.estimated_at > now
             or effort.dev_minutes * 60 > request.max_attempt_seconds
             or effort.rev_minutes * 60 > request.max_attempt_seconds
+            or effort.dev_correction_minutes * 60
+            > request.max_corrections * request.max_attempt_seconds
+            or effort.rev_correction_minutes * 60
+            > request.max_corrections * request.max_attempt_seconds
             or (
                 request.max_corrections == 0
                 and (effort.dev_correction_minutes or effort.rev_correction_minutes)
@@ -231,6 +235,7 @@ def prepare_approved_manifest(snapshot: ControlSnapshot) -> ApprovedManifest:
         policy_revision=plan.policy_reference,
         routing_configuration_hash=plan.routing_configuration_hash,
         planning_hash=plan.digest,
+        total_time_budget_seconds=plan.request.total_time_budget_seconds,
         not_before=draft.valid_from,
         expires_at=draft.expires_at,
         approval_id=snapshot.approval_id,

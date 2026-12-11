@@ -107,7 +107,8 @@ def test_legacy_hash_survives_inspection_but_cannot_be_authorized_or_pinned(
 ) -> None:
     policy, manifest, claim, _, _, _, _, _ = composed(monkeypatch)
     historical = manifest.model_dump(
-        mode="json", exclude={"routing_configuration_hash", "planning_hash"}
+        mode="json",
+        exclude={"routing_configuration_hash", "planning_hash", "total_time_budget_seconds"},
     )
     canonical = json.dumps(historical, sort_keys=True, separators=(",", ":"))
     legacy = ApprovedManifest.model_validate(historical)
