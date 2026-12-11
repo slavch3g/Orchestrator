@@ -14,7 +14,7 @@ import pytest
             ("llm-52-model-capabilities", base, False)
             for base in ("develop", "main", "batch/test", "llm-11-scheduler", "llm-15-integrations")
         ],
-        ("llm-53-quota-routing", "llm-17-model-routing", False),
+        ("llm-53-unapproved-alias", "llm-17-model-routing", False),
         ("standalone", "llm-17-model-routing", False),
     ],
 )
