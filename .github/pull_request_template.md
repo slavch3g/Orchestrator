@@ -25,3 +25,6 @@ requires explicit founder approval of exact head/base; deployment/activation is
 separate. GitHub branch protection is optional under the approved Free/private
 policy: follow docs/development-workflow.md. Record planned and actual DEV/REV
 minutes, unknown measurements and variance; preserve the original estimate.
+
+A base edit invalidates all prior CI/review evidence even when SHAs are unchanged.
+Require fresh exact-head/base CI and independent REV after target changes.

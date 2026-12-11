@@ -171,3 +171,18 @@ boundary audit/replay protection. It rechecks current authority, exact ownership
 quality, account quota and funding, and supports bounded stop and verified
 recovery. Both live paths remain denied; the worker CLI stays disabled.
 [Scheduler integration and validation boundaries](docs/scheduler-integration.md).
+
+
+## Integrated Linear/GitHub/control boundary — LLM-15
+
+The parent combines [scoped intake](docs/linear-intake.md),
+[phase/evidence synchronization](docs/linear-sync.md),
+[GitHub operations/recovery/cleanup](docs/github-operations.md) and
+[authenticated control/worker interfaces](docs/hosted-control.md).
+All preserve Orchestrator-only manifests, explicit content refresh, immutable
+history, replay denial and current credential/policy checks. Hosted and live write
+transports remain unactivated; the worker CLI remains disabled.
+Migration 0015_scheduler_integrations joins scheduler 0009 and control 0059
+(after 0055) without changing either approved branch. Run migrations explicitly;
+startup never migrates. See [final integration evidence](docs/llm-15-integration.md)
+and [Railway prerequisites](docs/railway-readiness.md).

@@ -46,7 +46,11 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
                         "exceptional_approvals",
                     }
                     if schema == "orchestration"
-                    else set()
+                    else (
+                        {"linear_sync_checkpoints", "control_events"}
+                        if schema == "audit"
+                        else set()
+                    )
                 )
                 assert set(inspector.get_table_names(schema=schema)) <= allowed
         # Alembic env reads the explicit URL, not a development URL from .env.
@@ -56,7 +60,14 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
         command.check(config)
         with engine.connect() as connection:
             assert schemas <= set(inspect(connection).get_schema_names())
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0009"
+            assert (
+                connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == "0015_scheduler_integrations"
+            )
+            assert set(inspect(connection).get_table_names(schema="audit")) == {
+                "linear_sync_checkpoints",
+                "control_events",
+            }
             assert connection.execute(
                 text("SELECT slot_id, active_attempt_id FROM orchestration.execution_slot")
             ).one() == (1, None)

@@ -4,9 +4,11 @@ from alembic import context
 
 from orchestrator.persistence import (  # noqa: F401
     authorization_tables,
+    control_events,
     credit_tables,
     queue_tables,
     scheduler_tables,
+    sync_checkpoints,
 )
 from orchestrator.persistence.database import create_database_engine
 from orchestrator.persistence.quota_tables import metadata

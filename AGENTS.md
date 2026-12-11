@@ -95,8 +95,9 @@ for decomposed children; it does not grant authorization for additional issues.
   create/push a dedicated parent integration branch from the authorized upstream
   (develop for supervised work, batch integration branch for autonomous work).
   Every child branches from the latest validated parent head and PRs only to that
-  parent. Current LLM-49 branch llm-49-scheduler-integration must target llm-11-scheduler;
-  LLM-43/44/45/46/47/48 are merged and cleaned up. Later children require separate authorization.
+  parent. LLM-11 scheduler children and LLM-54/55/57/59 are integrated and cleaned up.
+  The authorized final parent llm-15-integrations targets develop after integrated
+  checks and independent exact-head/base REV. Later issues require separate authorization.
   Preserve existing work and safely retarget a mistaken PR; never reset/discard it.
   Keep the parent until all children integrate and final full-parent regression
   plus independent exact-head/base REV pass, then one parent PR to its authorized
@@ -265,3 +266,11 @@ automatically substantive debugging. Clear phase after completed integration.
 - SUP may use comparable task context and adequate sample sizes for per-role
   model comparisons, first-pass review acceptance, rework and future estimates.
   Unknown measurements must not be used as apparent speed/cost evidence.
+
+## Current final parent integration — LLM-15
+
+LLM-54/55/57/59 are integrated and cleaned up. The authorized parent source is
+llm-15-integrations and its exclusive upstream target is develop. Reconcile both
+scheduler and audit migration branches without rewriting approved migration history.
+Keep live execution disabled. Parent merge/cleanup, deployment and activation are
+separate gates; this DEV handoff does not approve any of them. Preserve LEFT/Fiezy/main.

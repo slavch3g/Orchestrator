@@ -10,6 +10,19 @@ agents may integrate them only after passing
 CI on the exact candidate SHA, independent REV and scope/authorization checks.
 No routine founder approval is required for each in-scope issue integration.
 
+Engineering Playbook revision 6 (11 Dec 2026) supersedes direct-to-develop wording
+for decomposed children: create a dedicated parent from validated authorized
+upstream, branch each child from its latest validated head and target only that
+parent. LLM-54 targets `llm-15-integrations`, based on validated develop. Do not
+open the final parent PR until all children integrate and full parent regression
+plus independent exact-head/base review pass. Child success authorizes no later
+issue. Preserve the active parent after child integration/cleanup.
+
+CI runs for all PRs, including opened/synchronize/reopened/edited activities, and
+rejects mismatched routes. A PR base edit invalidates all prior review/CI even
+with identical commit SHAs; require fresh checks and independent review. Routing
+checks do not prove scope/merge authorization.
+
 For authorized batches, create an isolated integration branch from develop and
 review/check the complete batch PR before integrating into develop. A separate
 develop-to-main release PR requires explicit founder approval of exact head/base.
@@ -148,3 +161,11 @@ If local access is unavailable, the merging agent must immediately provide a
 precise Codex cleanup prompt with repository, PR/source/head, target/merge commit,
 verification and preservation requirements. Local cleanup remains pending until
 Codex confirms it. Never claim both sides cleaned from a remote deletion alone.
+
+After merge, keep In Progress + Clean-up during active cleanup, or Idle while
+pending/blocked. Done requires recorded verification of both local and remote
+cleanup; then clear Agent phase. General's Agent phase is single-select across
+Investigating, Implementing, Debugging, Verifying, Idle, Succeeded, Reviewing,
+For approval and Clean-up. Replace the previous phase, preserve roadmap labels,
+and never use retired standalone workflow labels. Diagnostic handoffs longer
+than three lines go to named files, with concise status/path in the handoff.

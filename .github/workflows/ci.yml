@@ -23,11 +23,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Validate authorized PR route
+      - name: Validate PR route
         if: github.event_name == 'pull_request'
         env:
-          PR_BASE: ${{ github.base_ref }}
           PR_HEAD: ${{ github.head_ref }}
+          PR_BASE: ${{ github.base_ref }}
         run: bash .github/scripts/validate-pr-route.sh
       - name: Install pinned uv
         run: python3 -m pip install uv==0.13.13
