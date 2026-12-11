@@ -30,16 +30,52 @@ stale revisions and network/response failures yield no mapping.
 Authority is read again after network reads; expiry/revocation/revision changes
 discard the result. Linear reads are not a transactional snapshot of Linear.
 
+Fresh target intake accepts exactly `Backlog`/`backlog` or `Todo`/`unstarted`
+(state name/type, case sensitive for configured General). Started, reviewing,
+terminal, custom, unknown and inconsistent pairs fail before dependency reads.
+Repeated intake rechecks this rule and cannot resurrect completed/canceled work.
+There is no retry/resume path in this adapter; such work requires a separately
+authorized lifecycle operation and cannot reuse fresh intake as permission.
+
 Autonomous mode accepts only explicit ordinary, low-risk tasks without a parent
 or children. Nested, exceptional and higher-risk tasks are rejected before any
-dispatch; no flattening or downgrade occurs. Supervised intake can preserve an
-approved parent relationship without implementing nested autonomous execution.
+dispatch; no flattening or downgrade occurs. Supervised nested intake also fails
+closed: this projection has no approved topology/route binding. Declared nested
+tasks and any observed parent or children are unsupported, including unknown or
+foreign parents; they are never followed or omitted from a successful mapping.
+The manual supervised parent/child Git/PR workflow remains applicable and is
+separate from this library. Successful intake mappings describe flat tasks only.
 
 `mapping_key` is SHA-256 over canonical JSON of the exact manifest reference and
 issue UUID/identifier. Repeated reads return the same immutable mapping, with
 approved base/content digest; a revised manifest has a different key. There is
 no queue mutation. Title/description hashing is deliberately conservative: even
 an execution-log edit to the description needs a refreshed approved snapshot.
+
+## Acceptance-digest integration contract for LLM-55
+
+The current digest is SHA-256 over UTF-8 canonical JSON of the exact `title` and
+entire `description` (`sort_keys=True`, separators `,`/`:`, `ensure_ascii=False`).
+No headings, managed tables, whitespace or agent-written blocks are excluded.
+Status/phase changes alone do not change this digest; any title/description edit,
+including an execution-log-only edit, invalidates the old intake snapshot.
+
+LLM-55 must preserve the previously approved snapshot/digest and manifest
+reference when writing evidence. It must not rewrite authorization, auto-refresh
+the digest, strip managed sections during comparison, or infer approval from a
+successful write. After a content write, subsequent intake stays blocked until
+the founder explicitly approves a revised manifest naming the issue and exact
+new content digest; the trusted control boundary validates the full revision/hash
+and projects that refresh. A new revision without the matching approved digest
+still fails. The refresh does not add other issues, alter dependency/topology
+requirements, or grant retry/dispatch authority. An existing mapping does not
+authorize continuation after the change; the execution authority boundary must
+revalidate or pause it under its own lifecycle rules.
+
+An immutable acceptance section separate from mutable evidence could be a future
+explicitly approved/versioned contract, with migration and scope-edit regressions.
+It is not implemented or implicitly selected here. This correction documents the
+conservative explicit-refresh rule only; LLM-55 implementation remains separate.
 
 ## Linear read transport
 

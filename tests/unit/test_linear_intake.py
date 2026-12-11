@@ -269,14 +269,140 @@ def test_unsupported_autonomous_task_denied_before_read(
     assert not client.calls
 
 
-def test_supervised_parent_relationship_is_not_flattened(
+@pytest.mark.parametrize(
+    "topology",
+    [
+        {"parent_id": UUID(int=15)},
+        {"parent_id": uuid4()},  # Unknown/foreign parents are never followed.
+        {"child_ids": (UUID(int=55),)},
+        {"parent_id": UUID(int=15), "child_ids": (UUID(int=55),)},
+    ],
+)
+def test_supervised_nested_intake_fails_closed_before_dependency_reads(
     context: tuple[LinearIntakeAdapter, MockLinear, Authority, IntakeManifest, LinearIssue],
+    topology: dict[str, object],
 ) -> None:
     adapter, client, authority, manifest, task = context
     authority.manifest = manifest.model_copy(update={"mode": "supervised"})
-    client.issues[task.identity.id] = task.model_copy(update={"parent_id": UUID(int=15)})
+    client.issues[task.identity.id] = task.model_copy(update=topology)
+    with pytest.raises(IntakeRejected, match="unsupported supervised nested intake"):
+        adapter.intake(manifest.reference, task.identity)
+    assert client.calls == [task.identity.id]
+
+
+def test_declared_supervised_nested_task_is_rejected_before_source_reads(
+    context: tuple[LinearIntakeAdapter, MockLinear, Authority, IntakeManifest, LinearIssue],
+) -> None:
+    adapter, client, authority, manifest, task = context
+    authority.manifest = manifest.model_copy(
+        update={
+            "mode": "supervised",
+            "tasks": (manifest.tasks[0].model_copy(update={"kind": "nested"}),),
+        }
+    )
+    with pytest.raises(IntakeRejected, match="unsupported supervised nested intake"):
+        adapter.intake(manifest.reference, task.identity)
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "supervised"])
+@pytest.mark.parametrize("state,state_type", [("Backlog", "backlog"), ("Todo", "unstarted")])
+def test_only_fresh_flat_states_can_be_mapped(
+    context: tuple[LinearIntakeAdapter, MockLinear, Authority, IntakeManifest, LinearIssue],
+    mode: str,
+    state: str,
+    state_type: str,
+) -> None:
+    adapter, client, authority, manifest, task = context
+    authority.manifest = manifest.model_copy(update={"mode": mode})
+    client.issues[task.identity.id] = task.model_copy(
+        update={"state": state, "state_type": state_type}
+    )
     assert adapter.intake(manifest.reference, task.identity).identity == task.identity
-    assert client.issues[task.identity.id].parent_id == UUID(int=15)
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "supervised"])
+@pytest.mark.parametrize(
+    "state,state_type",
+    [
+        ("Done", "completed"),
+        ("Canceled", "canceled"),
+        ("Cancelled", "canceled"),
+        ("Duplicate", "duplicate"),
+        ("In Progress", "started"),
+        ("In Review", "started"),
+        ("Triage", "triage"),
+        ("Unknown", "unknown"),
+        ("Custom ready", "unstarted"),
+        ("Backlog", "unstarted"),
+        ("Todo", "backlog"),
+        ("Todo", "completed"),
+        ("Done", "backlog"),
+        ("", ""),
+    ],
+)
+def test_repeated_intake_cannot_resurrect_terminal_started_or_inconsistent_work(
+    context: tuple[LinearIntakeAdapter, MockLinear, Authority, IntakeManifest, LinearIssue],
+    mode: str,
+    state: str,
+    state_type: str,
+) -> None:
+    adapter, client, authority, manifest, task = context
+    authority.manifest = manifest.model_copy(update={"mode": mode})
+    adapter.intake(manifest.reference, task.identity)
+    client.calls.clear()
+    client.issues[task.identity.id] = task.model_copy(
+        update={"state": state, "state_type": state_type}
+    )
+    with pytest.raises(IntakeRejected, match="target issue not eligible for new intake"):
+        adapter.intake(manifest.reference, task.identity)
+    assert client.calls == [task.identity.id]
+
+
+def test_log_edits_require_explicit_approved_content_refresh_without_scope_expansion(
+    context: tuple[LinearIntakeAdapter, MockLinear, Authority, IntakeManifest, LinearIssue],
+) -> None:
+    adapter, client, authority, manifest, task = context
+    original = adapter.intake(manifest.reference, task.identity)
+    logged = task.model_copy(
+        update={"description": task.description + "\n\n## Agent execution log\nDEV passed"}
+    )
+    client.issues[task.identity.id] = logged
+    for _ in range(2):
+        with pytest.raises(IntakeRejected, match="acceptance snapshot changed"):
+            adapter.intake(manifest.reference, task.identity)
+        assert authority.manifest == manifest
+    # A new reference alone must not silently approve the edited description.
+    revised = manifest.model_copy(
+        update={
+            "reference": manifest.reference.model_copy(update={"revision": 2, "sha256": "e" * 64})
+        }
+    )
+    authority.manifest = revised
+    with pytest.raises(IntakeRejected, match="acceptance snapshot changed"):
+        adapter.intake(revised.reference, task.identity)
+    # Simulate the trusted control boundary projecting a human-approved refresh.
+    authority.manifest = revised.model_copy(
+        update={
+            "tasks": (
+                manifest.tasks[0].model_copy(
+                    update={"content_sha256": issue_content_digest(logged)}
+                ),
+            )
+        }
+    )
+    refreshed = adapter.intake(revised.reference, task.identity)
+    assert refreshed.mapping_key != original.mapping_key
+    assert refreshed.content_sha256 == issue_content_digest(logged)
+    with pytest.raises(IntakeRejected, match="stale manifest"):
+        adapter.intake(manifest.reference, task.identity)
+    with pytest.raises(IntakeRejected, match="not explicitly authorized"):
+        adapter.intake(revised.reference, issue(55).identity)
+    client.issues[task.identity.id] = logged.model_copy(
+        update={"description": "Changed acceptance scope"}
+    )
+    with pytest.raises(IntakeRejected, match="acceptance snapshot changed"):
+        adapter.intake(revised.reference, task.identity)
 
 
 @pytest.mark.parametrize(

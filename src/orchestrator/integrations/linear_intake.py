@@ -103,13 +103,26 @@ class LinearIntakeAdapter:
             raise IntakeRejected("issue not explicitly authorized")
         if manifest.mode == "autonomous" and (task.risk != "low" or task.kind != "ordinary"):
             raise IntakeRejected("unsupported autonomous task")
+        if task.kind == "nested":
+            raise IntakeRejected("unsupported supervised nested intake")
         issue = self._identity(self._client.issue(identity.id), identity)
+        # This is fresh intake only. Started/terminal/custom or inconsistent
+        # states cannot become new work, even under an otherwise current grant.
+        if (issue.state, issue.state_type) not in {
+            ("Backlog", "backlog"),
+            ("Todo", "unstarted"),
+        }:
+            raise IntakeRejected("target issue not eligible for new intake")
         if issue.created_at > manifest.approved_at:
             raise IntakeRejected("issue created after manifest approval")
         if issue_content_digest(issue) != task.content_sha256:
             raise IntakeRejected("issue acceptance snapshot changed")
-        if manifest.mode == "autonomous" and (issue.parent_id is not None or issue.child_ids):
-            raise IntakeRejected("nested autonomous task")
+        if issue.parent_id is not None or issue.child_ids:
+            # No approved topology/route contract exists in this projection.
+            # Keep all nested intake closed, including supervised requests.
+            if manifest.mode == "autonomous":
+                raise IntakeRejected("nested autonomous task")
+            raise IntakeRejected("unsupported supervised nested intake")
         if set(issue.dependencies) != set(task.dependencies):
             raise IntakeRejected("dependency snapshot changed")
         for dependency in sorted(task.dependencies, key=lambda item: str(item.id)):

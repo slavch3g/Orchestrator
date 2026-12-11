@@ -70,6 +70,8 @@ class ManifestReference(IntakeContract):
 
 
 class IntakeTask(IntakeContract):
+    """Approved task projection; nested intake is unsupported in both modes."""
+
     identity: IssueIdentity
     content_sha256: Digest
     dependencies: tuple[IssueIdentity, ...]
@@ -118,6 +120,8 @@ class IntakeManifest(IntakeContract):
 
 
 class IntakeMapping(IntakeContract):
+    """Fresh flat-task read result; never retry/resume or dispatch authority."""
+
     manifest: ManifestReference
     identity: IssueIdentity
     content_sha256: Digest
