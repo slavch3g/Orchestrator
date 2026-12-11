@@ -1,9 +1,9 @@
 """Immutable planning data; a proposal is never authority to run a batch."""
 
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, field_serializer, model_validator
 
 from orchestrator.domain.authorization import AuthorizationContract
 from orchestrator.domain.model_capabilities import RecommendationPlan
@@ -92,6 +92,20 @@ class SupervisorPlan(AuthorizationContract):
     )
     funding: FundingConstraints = FundingConstraints()
     authorizes_execution: Literal[False] = False
+
+    @field_serializer("ordered_tasks")
+    def canonical_tasks(self, tasks: tuple[PlannedTask, ...]) -> list[dict[str, Any]]:
+        # Model features are frozensets: Python hash seeds and a JSONB reload can
+        # change iteration order. Role capability order is also semantically
+        # unordered, matching RoutingConfiguration's existing canonical hash.
+        payload = [task.model_dump(mode="json") for task in tasks]
+        for task in payload:
+            for role in task["recommendation"]["recommendations"]:
+                for profile in [role["technical_best_fit"], *role["budget_alternatives"]]:
+                    if profile is not None:
+                        profile["features"].sort()
+                        profile["roles"].sort(key=lambda capability: capability["role"])
+        return payload
 
     @property
     def digest(self) -> str:

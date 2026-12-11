@@ -176,7 +176,11 @@ def validate_supervisor_draft(
     now: datetime,
 ) -> None:
     plan = draft.supervisor_plan
-    if plan is None or draft != plan_evening(plan.request, issues, configuration, policy, now):
+    if (
+        plan is None
+        or draft.reference()
+        != plan_evening(plan.request, issues, configuration, policy, now).reference()
+    ):
         raise PlanningRejected("proposal changed; explicit revised manifest required")
 
 

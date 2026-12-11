@@ -29,6 +29,11 @@ duration scenarios and quota guesses. Initial estimates must fit the attempt cap
 aggregate effort must fit the time allowance/window. Runtime cumulative budget
 enforcement remains a deterministic scheduler/batch concern.
 
+Recommendation feature sets and role capabilities serialize in canonical order,
+matching routing semantics, so proposal references survive JSONB reloads and
+different Python hash seeds. Canonical references compare the complete proposal;
+transport ordering cannot silently change or invalidate its approved meaning.
+
 ## Basic evening interaction
 
 1. Prepare `plan_evening(request, current_issues, configuration, load_policy(),

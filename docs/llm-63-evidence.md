@@ -55,3 +55,12 @@ No migrations or dependencies changed. The sole migration head remains
 round-trip and schema parity. No hosted database, deployment, paid API, credit
 purchase, live probe, merge, later-child execution or unattended activation.
 Both live funding paths and worker execution remain disabled; LLM-22 remains blocked.
+
+Fresh PR CI run151 exposed a real initial-candidate serialization defect on Python
+3.12: a model feature frozenset could reload from JSONB in a different order and
+change the exact proposal reference. Quality and Python3.15 passed, while Python3.12
+correctly denied the changed reference. The scoped fix canonicalizes recommendation
+features/role capabilities and compares full canonical proposal references. A new
+regression checks JSON round-trip and five different Python hash seeds. Preserve
+[failed run151](https://github.com/slavch3g/Orchestrator/actions/runs/48884362470)
+and `ci-151-python312.log`; final candidate requires new full checks and PR CI.

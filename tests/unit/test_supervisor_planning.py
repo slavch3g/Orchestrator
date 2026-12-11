@@ -1,5 +1,8 @@
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from datetime import timedelta
 from uuid import UUID, uuid4
 
@@ -539,3 +542,33 @@ def test_historical_approved_digest_with_routing_pin_is_unchanged() -> None:
     canonical = json.dumps(historical, sort_keys=True, separators=(",", ":"))
     restored = ApprovedManifest.model_validate(historical)
     assert restored.digest == hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def test_proposal_hash_is_stable_across_json_roundtrips_and_python_hash_seeds() -> None:
+    request, issues, configuration = scenario()
+    proposal = plan_evening(request, issues, configuration, load_policy(), NOW)
+    restored = ManifestDraft.model_validate_json(proposal.model_dump_json())
+    assert restored.reference() == proposal.reference()
+    validate_supervisor_draft(restored, issues, configuration, load_policy(), NOW)
+    script = """
+from uuid import UUID
+from tests.unit.test_supervisor_planning import scenario, NOW
+from orchestrator.application.supervisor import plan_evening
+from orchestrator.policies import load_policy
+request, issues, configuration = scenario()
+request = request.model_copy(update={"batch_id": UUID(int=63)})
+proposal = plan_evening(request, issues, configuration, load_policy(), NOW)
+print(proposal.reference().sha256)
+"""
+    digests = set()
+    for seed in ("1", "2", "3", "7", "99"):
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        digests.add(result.stdout.strip())
+    assert len(digests) == 1
