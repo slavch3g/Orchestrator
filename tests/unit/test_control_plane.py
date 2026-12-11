@@ -160,6 +160,8 @@ class Context:
             for token, p in [(OWNER_TOKEN, self.owner), (WORKER_TOKEN, self.worker)]
         )
         self.auth = BearerAuthenticator(lambda: self.records, lambda: self.now)
+        self.owner = self.auth.authenticate(SecretStr(OWNER_TOKEN))
+        self.worker = self.auth.authenticate(SecretStr(WORKER_TOKEN))
         self.safety, self.store = Safety(), MemoryStore()
         self.service = ControlService(self.store, self.auth, self.safety, lambda: self.now)
         self.client = TestClient(
@@ -452,7 +454,7 @@ def test_explicit_refresh_handles_started_issue_without_requeueing_or_write_gran
     from tests.unit.test_linear_intake import MockLinear
 
     c = Context()
-    authority = ControlIntakeAuthority(c.store, lambda: c.now)
+    authority = ControlIntakeAuthority(c.store, lambda: c.now, c.safety)
     assert authority.current(BATCH) is None
     c.ready()
     approved = authority.current(BATCH)

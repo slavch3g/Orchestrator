@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID
 
-from orchestrator.application.control import ControlStore
+from orchestrator.application.control import ControlDenied, ControlSafety, ControlStore
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
     ORCHESTRATOR_REPOSITORY,
@@ -13,8 +13,13 @@ from orchestrator.domain.intake import (
 
 
 class ControlIntakeAuthority:
-    def __init__(self, store: ControlStore, clock: Callable[[], datetime]) -> None:
-        self._store, self._clock = store, clock
+    def __init__(
+        self,
+        store: ControlStore,
+        clock: Callable[[], datetime],
+        safety: ControlSafety | None = None,
+    ) -> None:
+        self._store, self._clock, self._safety = store, clock, safety
 
     def current(self, batch_id: UUID) -> IntakeManifest | None:
         current = self._store.read(batch_id)
@@ -22,8 +27,21 @@ class ControlIntakeAuthority:
             return None
         draft = current.manifest
         approved = current.approved_at
+        if self._safety is None:
+            return None
+        try:
+            base = self._safety.base_sha()
+            policy = self._safety.policy_sha256()
+            models = self._safety.allowed_models()
+        except (ControlDenied, OSError):
+            return None
         if (
-            draft.batch_id != batch_id
+            draft.base_sha != base
+            or draft.policy_sha256 != policy
+            or not isinstance(models, frozenset)
+            or not models
+            or not set(draft.allowed_models) <= models
+            or draft.batch_id != batch_id
             or current.state != "authorized"
             or not current.approved_by
             or approved is None

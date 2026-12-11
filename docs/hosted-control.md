@@ -124,3 +124,21 @@ Installed Codex reports `0.177.0-alpha.2.1`, which differs from the adapter's pr
 validated `0.176.0-alpha.10`. Binary presence is not current provider/auth/quota or
 hosted-runner validation. No auth/quota/model probe, upgrade or fallback was performed;
 version compatibility and runner availability remain prerequisites to activation.
+
+
+## LLM-59 correction: fresh intake scope and credential binding
+
+The intake authority projection requires current trusted safety facts on every read:
+policy hash and validated repository base must match the approved manifest, and all
+requested models must remain allowed. Missing safety, unavailable facts or mismatches
+deny projection. Restoring matching facts does not alter the approved reference; a
+changed manifest still needs its own explicit approved revision. Existing intake
+readback revalidates this authority before returning a mapping.
+
+Authentication binds the request-local principal to the exact verified token
+fingerprint. Every later permission check compares the current credential record
+with that original binding, so rotation or revocation invalidates an in-flight
+context even when identity, credential ID and capabilities stay unchanged. The
+binding is excluded from wire/audit serialization and display; a deserialized plain
+principal is not an authenticated context. Fresh authentication with a legitimately
+rotated token establishes a new binding. No credential material is exposed.

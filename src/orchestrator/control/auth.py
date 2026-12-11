@@ -25,11 +25,15 @@ class BearerAuthenticator:
         self._records, self._clock = records, clock
 
     def current(self, credential_id: UUID) -> Principal | None:
-        found = [r.principal for r in self._records() if r.principal.credential_id == credential_id]
+        found = [r for r in self._records() if r.principal.credential_id == credential_id]
         if len(found) != 1:
             return None
-        result = found[0]
+        result = self._bound(found[0])
         return result if result.valid_from <= self._clock() < result.expires_at else None
+
+    @staticmethod
+    def _bound(record: CredentialRecord) -> Principal:
+        return record.principal.model_copy(update={"credential_fingerprint": record.token_sha256})
 
     def authenticate(self, token: SecretStr) -> Principal:
         raw = token.get_secret_value()
@@ -37,6 +41,9 @@ class BearerAuthenticator:
             raise ControlDenied("authentication required")
         digest = hashlib.sha256(raw.encode()).hexdigest()
         found = [r for r in self._records() if hmac.compare_digest(r.token_sha256, digest)]
-        if len(found) != 1 or self.current(found[0].principal.credential_id) != found[0].principal:
+        if len(found) != 1:
             raise ControlDenied("authentication required")
-        return found[0].principal
+        authenticated = self._bound(found[0])
+        if self.current(authenticated.credential_id) != authenticated:
+            raise ControlDenied("authentication required")
+        return authenticated

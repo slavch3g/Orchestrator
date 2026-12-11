@@ -31,6 +31,8 @@ class ReplayDenied(ControlDenied):
 
 
 class PrincipalAuthority(Protocol):
+    """Current principal with a nonserialized credential fingerprint binding."""
+
     def current(self, credential_id: UUID) -> Principal | None: ...
 
 
@@ -69,7 +71,8 @@ class ControlService:
     def _permit(self, principal: Principal, capability: Capability) -> None:
         now = self._clock()
         if (
-            self._authority.current(principal.credential_id) != principal
+            principal.credential_fingerprint is None
+            or self._authority.current(principal.credential_id) != principal
             or principal.project_id != ORCHESTRATOR_PROJECT
             or principal.repository != ORCHESTRATOR_REPOSITORY
             or not principal.valid_from <= now < principal.expires_at

@@ -22,6 +22,8 @@ Action = Literal["plan", "authorize", "pause", "cancel", "worker_connect"]
 
 
 class Principal(IntakeContract):
+    # Request-local binding, excluded from every wire/audit representation.
+    credential_fingerprint: Digest | None = Field(default=None, exclude=True, repr=False)
     credential_id: UUID
     subject: str = Field(min_length=1, max_length=100)
     kind: Literal["owner", "operator", "reader", "worker"]
