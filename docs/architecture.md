@@ -132,3 +132,11 @@ subscription/credit capability reports identify unsupported funding selection,
 prospective consumption bounds, latency and granularity. Both production start
 and resume fail closed before provider startup; no application funding path is
 enabled. [Evidence and unattended pilot blocker](provider-funding-capabilities.md).
+
+LLM-49 composes the queue, leases, current authorization, quality evidence,
+account-wide quota, credit accounting and LLM-10 boundary in an internal bounded
+scheduler. Migration0009 adds immutable boundary audit/replay protection. Current
+typed funding denial still prevents every start/resume and stops continuation;
+no worker activation or live provider path is enabled. Exact verified recovery
+retains the singleton on uncertainty. [Integration, tests and remaining pilot
+blockers](scheduler-integration.md). Parent final acceptance remains separate.

@@ -4,8 +4,10 @@ The internal deterministic policy consumes LLM-10 QuotaSnapshot telemetry and
 explicit trusted consumption bounds. It returns dispatch (quota eligible), pause,
 defer or stop. It never calls a provider, claims a job, starts/stops a process,
 releases a reservation, authorizes a task or switches funding. Worker and live
-control/dispatch endpoints remain disabled. LLM-49 must compose these snapshots
-with current authorization, fencing, deadlines and provider capability checks.
+control/dispatch endpoints remain disabled. LLM-49 composes these observations
+with current authorization, fencing, deadlines and provider capability checks;
+unsupported bounds remain absent and both live paths deny. See
+[scheduler integration](scheduler-integration.md).
 
 ## Windows, freshness and reserve
 
