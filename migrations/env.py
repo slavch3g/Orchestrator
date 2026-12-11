@@ -2,11 +2,17 @@
 
 from alembic import context
 
-from orchestrator.persistence.base import Base
+from orchestrator.persistence import (  # noqa: F401
+    authorization_tables,
+    credit_tables,
+    queue_tables,
+    scheduler_tables,
+)
 from orchestrator.persistence.database import create_database_engine
+from orchestrator.persistence.quota_tables import metadata
 from orchestrator.settings import DatabaseSettings
 
-target_metadata = Base.metadata
+target_metadata = metadata
 
 
 def run_migrations() -> None:

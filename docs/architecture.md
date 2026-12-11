@@ -57,7 +57,7 @@ are concrete tooling choices within the approved stack.
 
 ## Founder-approved integration policy — 9 December 2026
 
-Validated authorized issue PRs target permanent develop and require deterministic
+Validated standalone issue PRs target permanent develop and require deterministic
 CI, independent REV, authorization and exact-SHA checks. No routine per-ticket
 founder approval is required for integration into develop. Authorized batches use
 an isolated integration branch from develop, then a reviewed/checked batch PR into
@@ -67,8 +67,76 @@ GitHub protection is optional under the founder's Free/private decision; its
 absence is accepted, not claimed as enforcement. Preserve scoped credentials,
 trusted control-service authorization, audit and isolation of executing runtime.
 
+Engineering Playbook revision 2 (10 December 2026) supersedes direct-to-develop
+wording for decomposed children: dedicated parent from authorized upstream,
+children branch/PR to validated parent head, then one final parent PR after all
+children, integrated regression and independent parent review. Current route is
+LLM-43 → llm-11-scheduler; parent eventually → develop. Child acceptance/cleanup
+preserves the active parent and does not authorize any additional child.
+
 Record original planned DEV/REV effort and actual timed attempts independently;
 retain estimate revisions and compare signed variance. See AGENTS.md. LLM-10
 provider timing uses monotonic elapsed and UTC audit timestamps; agent-reported
 outcomes never supply trusted duration. Live adapter capability evidence does not
 authorize unattended batches or replace the remaining M2/pilot gates.
+
+## LLM-43 queue foundation
+
+Migration 0002 introduces jobs, attempts and a durable singleton execution slot
+under orchestration. Internal typed queue contracts and a PostgreSQL repository
+provide idempotent enqueue, expiry eligibility and atomic single-attempt claims.
+No model dispatch or endpoint is activated. Manifest/scope references are persisted
+without claiming approval enforcement. See [schema/invariants](job-queue.md). This child's PR targets
+llm-11-scheduler; develop remains the validated baseline until parent acceptance.
+
+LLM-44 adds persistent lease identity/fences, heartbeats, bounded retries,
+checkpoints and exact-attempt reconciliation in migration 0003. Expiry and
+reported outcomes retain the singleton reservation; only trusted verified stop
+and applicable checkpoint/worktree evidence permit atomic release or retry.
+No live verifier is wired, and provider/worker dispatch stays disabled. Later
+children retain authorization/quota/funding/dispatch scope. See [lease boundary](leases.md).
+
+
+## LLM-45 authorization gates
+
+Migration 0004 persists immutable approved manifest revisions and exact-attempt
+exceptional grants with monotonic revocation. A PostgreSQL authorization check
+binds the persisted queue job and fenced active attempt to the current approved
+revision, explicit task/role/scope/model/effort and bounded retry/time allowance.
+No child inheritance or stale-revision fallback. Missing authority/connection
+fails closed without releasing a reservation. The decision is a current snapshot;
+LLM-49 must integrate checks at dispatch/continuation, not cache it as permission.
+Authenticated founder approval commands remain a control-service boundary; no
+agent-facing approval endpoint or live dispatch is exposed. See [authorization](authorization.md).
+
+
+LLM-46 adds deterministic subscription quota decisions and durable pause/reset
+barriers in migration 0006. All five-hour/weekly windows, the fixed 3% reserve,
+freshness and explicit conservative in-flight/request/granularity bounds must pass.
+Missing data or bounds deny; stop latches retain exact unresolved reservations
+across restart. Funding stays subscription-only. This internal policy never calls
+a provider, dispatches, releases leases or enables paid credits. Future LLM-49 must
+compose the current authorization/lease/quota gates. See [quota policy](quota-policy.md).
+
+
+LLM-47 adds inert manual-credit permission/accounting contracts and migration 0008.
+Default OFF founder snapshots bind current manifest/account/unit/model scope and
+finite cumulative caps. Immutable holds/final settlements and account-wide funding
+evidence prevent revision/replay/double-charge resets; exact verified stop precedes
+release. Existing authorization, quota and fencing remain separate mandatory gates.
+No live funding capability, purchase, debit or dispatch is enabled. LLM-48 records
+the separately authorized capability verification below. See [credit ledger](credit-ledger.md).
+
+LLM-48 inspects supported interfaces without new provider calls. Independent typed
+subscription/credit capability reports identify unsupported funding selection,
+prospective consumption bounds, latency and granularity. Both production start
+and resume fail closed before provider startup; no application funding path is
+enabled. [Evidence and unattended pilot blocker](provider-funding-capabilities.md).
+
+LLM-49 composes the queue, leases, current authorization, quality evidence,
+account-wide quota, credit accounting and LLM-10 boundary in an internal bounded
+scheduler. Migration0009 adds immutable boundary audit/replay protection. Current
+typed funding denial still prevents every start/resume and stops continuation;
+no worker activation or live provider path is enabled. Exact verified recovery
+retains the singleton on uncertainty. [Integration, tests and remaining pilot
+blockers](scheduler-integration.md). Parent final acceptance remains separate.

@@ -1,5 +1,13 @@
 # Codex subscription runner — LLM-10
 
+**LLM-48 supersedes the earlier dispatch capability below.** Production start and
+resume now return BLOCKED before provider startup for both subscription and
+credits. Required funding selection and prospective consumption controls are
+unestablished; [capability evidence and pilot blockers](provider-funding-capabilities.md).
+The earlier live experiment remains historical evidence and must not be rerun
+without separate explicit authorization. Other lifecycle controls remain dormant
+and covered by a fake-transport-only test harness.
+
 The explicitly invoked adapter uses official local Codex App Server JSON-RPC over
 stdio, with the CLI's own ChatGPT login. It never reads/copies auth files or tokens.
 Validated version: **0.176.0-alpha.10**. Other versions fail closed until validated.

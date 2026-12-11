@@ -85,9 +85,24 @@ uv run --locked alembic revision --autogenerate -m 'LLM-XX description'
 
 Review generated migrations. Revision `0001` creates the `orchestration`, `memory`,
 `telemetry` and `audit` schemas, with no business tables. Its downgrade refuses
-CASCADE. The integration test exercises downgrade/re-upgrade only on the guarded
-test database; never run it against development or hosted data. Live schema,
-state/lease guards, fixtures for jobs and runtime tables belong to later tickets.
+CASCADE. Revision `0002` adds the internal persistent jobs/attempts/singleton slot
+and seeds its free row; [queue invariants and boundaries](docs/job-queue.md).
+Revision `0003` adds fenced leases, heartbeat/checkpoint/verification metadata and
+safe reconciliation. Legacy reservations are quarantined; downgrade refuses any
+attempt history. [Lease lifecycle and integration boundaries](docs/leases.md).
+Revision `0004` adds versioned batch manifests, revocation and exact-attempt
+exceptional approvals; [authorization gates and trusted boundaries](docs/authorization.md).
+Revision `0005` closes DELETE/TRUNCATE/reinsertion and ledger mutation paths while
+preserving approval/attempt history. The integration test exercises downgrade/re-upgrade only on the guarded
+test database; never run it against development or hosted data. Provider/worker
+dispatch integration remains disabled and belongs to later tickets.
+Revision `0006` adds persistent subscription quota pause/stop decisions;
+[quota bounds, reset and restart rules](docs/quota-policy.md). Revision `0007` adds
+subscription-wide barriers and rejects zero-validity dispatch snapshots. No dispatch is enabled.
+Revision `0008` adds default-off manual credit permission and bounded accounting;
+[credit ledger and unsupported live-funding boundary](docs/credit-ledger.md).
+Revision `0009` adds immutable scheduler boundary audit and exact-attempt replay
+protection; [scheduler integration](docs/scheduler-integration.md).
 
 ## Structure and checks
 
@@ -114,18 +129,22 @@ round-trip and schema parity. `make test-unit` needs no database. GitHub Actions
 performs a clean checkout and locked install for lint/types and a 3.12/3.15 test
 matrix with isolated PostgreSQL services. It has read-only repository permission,
 no model credentials and no deployment step. Branch pushes, PRs to develop/main/batch
-branches and manual dispatch trigger CI. See [validation evidence](docs/llm-8-evidence.md).
+branches, every PR (including parent targets) and manual dispatch trigger CI. The
+quality job rejects unexpected routes. See [validation evidence](docs/llm-8-evidence.md).
 
 ## Review, architecture and hosting boundary
 
 `develop` is the permanent integration branch, created from the approved bootstrap
-squash `205af74bfdaca810c643bab5f7d03d27437ff2c5`. Authorized issue PRs target develop
+squash `205af74bfdaca810c643bab5f7d03d27437ff2c5`. Standalone issue PRs target develop
 and require passing CI, independent REV and scope/authorization checks. A separate
 develop-to-main release PR needs explicit founder approval of exact head/base.
 `main` remains stable/default. Branch protection is optional: the founder accepted
 Free/private without server enforcement. Do not upgrade or make public. Keep
 application/procedural authorization, scoped credentials, review and CI gates.
 See [workflow and limitations](docs/development-workflow.md) and [AGENTS.md](AGENTS.md).
+Engineering Playbook revision 6 retains the requirement for decomposed children to branch from and
+PR to their parent integration branch. LLM-49 targets `llm-11-scheduler`; LLM-11's
+final PR targets develop only after all children and full parent CI/independent REV.
 
 The approved eventual deployment is Railway control API/private PostgreSQL with an
 outbound MacBook worker; [hosted configuration](deploy/railway/README.md) is kept
@@ -135,10 +154,20 @@ notification, not a spending cap. [Architecture and approved sources](docs/archi
 
 ## Explicit Codex adapter — LLM-10
 
-The subscription-only app-server adapter provides typed results/checkpoints,
+The app-server adapter provides typed results/checkpoints,
 requested versus reported model metadata, monotonic timing, UTC audits, bounded
 deadlines/cancellation and fresh-quota guards. It is an explicitly invoked library;
 the worker remains disabled and no unattended batch is authorized. The exact
 validated CLI version is 0.176.0-alpha.10. CI uses deterministic mocks, no model
 credentials or live requests. [Usage and boundaries](docs/codex-runner.md),
-[live capability evidence](docs/llm-10-capabilities.md).
+[live capability evidence](docs/llm-10-capabilities.md). LLM-48 now blocks all
+subscription and credit dispatch before provider startup: enforceable funding
+selection, trusted prospective consumption bounds, reporting latency and
+granularity remain unestablished. [Funding evidence and unattended pilot
+blockers](docs/provider-funding-capabilities.md).
+
+LLM-49 adds an internal scheduler composition and migration0009 for durable
+boundary audit/replay protection. It rechecks current authority, exact ownership,
+quality, account quota and funding, and supports bounded stop and verified
+recovery. Both live paths remain denied; the worker CLI stays disabled.
+[Scheduler integration and validation boundaries](docs/scheduler-integration.md).

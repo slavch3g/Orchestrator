@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from orchestrator.domain.funding import FundingAssessment, FundingCapabilityReport, FundingMode
+
 
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -33,6 +35,7 @@ class ExecutionRequest(Contract):
     instructions: str = Field(min_length=1, max_length=100_000, repr=False)
     model: str = Field(min_length=1, max_length=100)
     reasoning: str = Field(min_length=1, max_length=20)
+    funding_mode: FundingMode = "subscription"
     deadline: AwareDatetime
     time_budget_seconds: float = Field(default=1800, gt=0, le=1800)
     sandbox: Literal["read-only", "workspace-write"] = "read-only"
@@ -99,6 +102,7 @@ class CapabilityReport(Contract):
     deadlines: bool
     monotonic_timing: bool
     quota_telemetry: bool
+    funding: FundingCapabilityReport | None = None
     metered_fallback: Literal[False] = False
     limitations: tuple[str, ...] = ()
 
@@ -137,6 +141,7 @@ class ExecutionResult(Contract):
     elapsed_seconds: float = Field(ge=0)
     deadline_overrun_seconds: float = Field(default=0, ge=0)
     metadata: ModelMetadata
+    funding: FundingAssessment | None = None
     payload: AgentPayload | None = None
     checkpoint: ExecutionCheckpoint | None = None
     error_code: str | None = None

@@ -1,4 +1,4 @@
-"""Shared metadata; runtime tables belong to later implementation issues."""
+"""Shared metadata and stable naming for explicitly migrated runtime tables."""
 
 from sqlalchemy import MetaData
 from sqlalchemy.orm import DeclarativeBase
