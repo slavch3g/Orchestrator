@@ -114,10 +114,14 @@ exceptional work without flattening/downgrading. Supervised nested branching rem
   Child success does not authorize the next child or parent integration. No direct
   integration pushes; creating the parent at its validated base is permitted.
   LLM-11 and the original LLM-13 children are integrated and cleaned up.
-  Current authorized Correction B `llm-13-integration-correction-b` targets only
-  `llm-13-orchestration`, from verified parent9ae84127. Correction A PR23 is merged
-  and cleaned up. Other children require separate authorization; parent completion
-  requires integrated regression, independent REV and its own merge/cleanup.
+  LLM-13, including Corrections A/B and final parent integration, is Done and its
+  disposable sources are cleaned up. Validated develop for LLM-63 starts at
+  `581d5c7d39b407d398b7a63f9578cf10c9fd351d`. Current authorized DEV is only LLM-63:
+  parent `llm-30-supervisor` from that verified develop; child
+  `llm-63-sup-manifest-planning` targets only `llm-30-supervisor`. External ChatGPT
+  owns SUP/independent REV; DEV must not self-approve, merge, clean its active
+  source or begin LLM-66/68/70. Parent integration requires separate completion
+  gates and authority; child success authorizes no subsequent issue.
   LLM-56 is merged and cleaned up. LLM-58 adds internal
   [worktree/handoff provenance](docs/worktree-handoffs.md); trusted control records
   stay outside agent worktrees, and UUIDs/reports alone never prove independence.
@@ -287,11 +291,9 @@ automatically substantive debugging. Clear phase after completed integration.
   model comparisons, first-pass review acceptance, rework and future estimates.
   Unknown measurements must not be used as apparent speed/cost evidence.
 
-LLM-61 and LLM-64 are integrated and cleaned up. Correction A PR23 was
-independently reviewed, squash merged9ae84127 and its exact source cleaned.
-Current authorized Correction B llm-13-integration-correction-b targets only
-llm-13-orchestration from9ae84127. Reconcile current develop, preserve both
-accepted lanes, composed policy pins, database time and monotonic allowances.
-No Correction B merge, final parent PR, RIGHT edits, live funding/probes or activation.
-LLM-15 and LLM-17 parents are integrated into develop; their accepted functionality
-remains mandatory. Existing conditional transport/status/authority gates remain.
+LLM-11/13/15/17 are Done, integrated and cleaned up. Preserve both accepted lanes,
+composed policy pins, historical digests/migrations, database time and monotonic
+allowances. RIGHT remains parked; no RIGHT edits, live funding/probes, deployment
+or activation. LLM-63 prepares restricted flat low-risk SUP proposals and exact
+founder approval handoffs only; funding/execution remain disabled and LLM-22
+remains blocked. Existing conditional transport/status/authority gates remain.

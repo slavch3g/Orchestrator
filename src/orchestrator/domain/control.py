@@ -16,6 +16,7 @@ from orchestrator.domain.intake import (
     ManifestReference,
     require_unique,
 )
+from orchestrator.domain.supervisor import SupervisorPlan
 
 Capability = Literal["read", "plan", "authorize", "pause", "cancel", "worker_connect"]
 Action = Literal["plan", "authorize", "pause", "cancel", "worker_connect"]
@@ -52,6 +53,7 @@ class ManifestDraft(IntakeContract):
     max_corrections: int = Field(ge=0, le=3)
     incremental_api_budget: Literal[0] = 0
     quota_reserve_percent: Literal[3] = 3
+    supervisor_plan: SupervisorPlan | None = None
 
     @model_validator(mode="after")
     def unique_tasks(self) -> "ManifestDraft":
@@ -63,7 +65,13 @@ class ManifestDraft(IntakeContract):
         return self
 
     def reference(self) -> ManifestReference:
-        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        canonical = json.dumps(
+            self.model_dump(
+                mode="json", exclude={"supervisor_plan"} if self.supervisor_plan is None else None
+            ),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         return ManifestReference(
             batch_id=self.batch_id,
             revision=self.revision,
@@ -107,6 +115,7 @@ class ControlSnapshot(IntakeContract):
     approved_by: str | None = None
     approved_at: AwareDatetime | None = None
     approved_manifest: ManifestReference | None = None
+    approval_id: UUID | None = None
 
 
 class ControlEvent(IntakeContract):

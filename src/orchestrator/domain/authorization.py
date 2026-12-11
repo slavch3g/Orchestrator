@@ -52,6 +52,10 @@ class ApprovedManifest(AuthorizationContract):
     base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     policy_revision: str = Field(min_length=1, max_length=100)
     routing_configuration_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    planning_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    total_time_budget_seconds: float | None = Field(
+        default=None, strict=True, gt=0, allow_inf_nan=False
+    )
     not_before: AwareDatetime
     expires_at: AwareDatetime
     approval_id: UUID
@@ -73,9 +77,15 @@ class ApprovedManifest(AuthorizationContract):
     def digest(self) -> str:
         # Legacy payloads remain readable with their original canonical hash.
         # They cannot execute until a separately approved composed revision exists.
-        exclude = (
-            {"routing_configuration_hash"} if self.routing_configuration_hash is None else None
-        )
+        exclude = {
+            field
+            for field in (
+                "routing_configuration_hash",
+                "planning_hash",
+                "total_time_budget_seconds",
+            )
+            if getattr(self, field) is None
+        }
         canonical = json.dumps(
             self.model_dump(mode="json", exclude=exclude), sort_keys=True, separators=(",", ":")
         )

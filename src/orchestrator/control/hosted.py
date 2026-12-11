@@ -13,6 +13,7 @@ from orchestrator.application.control import (
     ControlService,
     ReplayDenied,
 )
+from orchestrator.application.model_routing import RoutingConfigurationSource
 from orchestrator.control.auth import BearerAuthenticator
 from orchestrator.domain.control import (
     ControlCommand,
@@ -71,18 +72,25 @@ def create_private_control_app(
     settings: "PrivateDatabaseSettings",
     auth: BearerAuthenticator,
     safety: "ControlSafety",
+    routing_configuration: RoutingConfigurationSource | None = None,
 ) -> FastAPI:
     """Explicit server-only assembly; no migrations or worker/provider activation."""
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager
-    from datetime import UTC, datetime
 
     from orchestrator.persistence.control_events import PostgresControlStore
     from orchestrator.persistence.database import create_database_engine
+    from orchestrator.persistence.routing import PostgresRoutingAuthority
 
     private = PrivateDatabaseSettings(database_url=settings.database_url, _env_file=None)
     engine = create_database_engine(private)
-    service = ControlService(PostgresControlStore(engine), auth, safety, lambda: datetime.now(UTC))
+    service = ControlService(
+        PostgresControlStore(engine),
+        auth,
+        safety,
+        PostgresRoutingAuthority(engine).current_time,
+        routing_configuration,
+    )
     app = create_hosted_app(service, auth)
 
     @asynccontextmanager
