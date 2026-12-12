@@ -21,7 +21,17 @@ inject new work. Independent eligible work can be selected. Backlog discovery
 remains the existing scoped proposal API and never adds tasks to the run.
 
 Every dispatch first commits a unique attempt reservation and its complete existing
-LLM-13 PreparationIntent. Replays are denied even after restart or lost external
+LLM-13 PreparationIntent. In the same trusted transaction, before the first write,
+reservation binds the receiving batch to its exact current manifest revision/hash,
+selected issue and authorized role, approved task snapshot/scope, current integration
+head and complete policy pin (including the verified integration-base proof).
+Comparing optional integration proofs alone is insufficient: unrelated first-task
+batches can both have a `None` proof. Existing lifecycle validation then binds the
+packet, durable preparation, attempt, active lease and fencing token; the saved
+preparation must match exactly. These checks reuse current authorization and
+preparation authority, without adding an approval path. A rejected reservation
+changes neither batch projection, budget, journal, preparation nor queue and cannot
+reach external dispatch. Replays are denied even after restart or lost external
 acknowledgment. The actual call is CorrectionLifecycle.dispatch_prepared, retaining
 the existing singleton lease, preparation fencing, shared correction counter,
 current authorization, quota, quality, funding and original monotonic deadline.
@@ -76,3 +86,8 @@ dependency order, duplicate intent after restart, revoked authority, exhausted
 aggregate holds, durable deferred checkpoints, malformed/stale CI, wrong merge
 parents and the positive anchor→verified-head→next-task path. Historical manifest,
 packet, lifecycle, singleton/quota/funding and route regressions remain required.
+Real PostgreSQL correction regressions separately authorize two batches with the
+same issue and anchor, reject a foreign preparation through both direct reservation
+and coordinator dispatch, compare all affected durable rows before/after rejection,
+and then accept the unchanged preparation for its own batch. Stale revision/hash,
+policy pins and a genuinely superseded current approval are also rejected.

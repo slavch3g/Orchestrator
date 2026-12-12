@@ -54,3 +54,41 @@ usage, and are not refunded here. Changed manifest revisions defer the existing
 run without resetting history. No monitoring/recovery loop, final batch review,
 live transport activation, worker/provider/funding activation, paid request,
 deployment or LLM-68/70 work. These remain separate authorizations.
+
+## Independent REV correction A — 12 December 2026
+
+A1 identified that a trusted preparation from another authorized batch could be
+charged to the receiving batch when both selected the same issue at the same
+anchor: both optional integration-base proofs were `None`. Reservation now compares
+the complete expected receiving policy pin, exact current manifest reference,
+approved task/role/scope and integration head inside the existing trusted transaction,
+then reuses lifecycle attempt/lease/fencing and exact durable-preparation validation
+before any write. No schema, manifest digest or authorization path was added.
+
+Real PostgreSQL negative controls run the two new cross-batch regressions against
+reviewed head `69fcf744b3de38e890a798ee6be1cf98e89bad33`: both fail because no
+rejection occurs. Both pass with the correction. Direct reserve and coordinator
+dispatch rejection leave both batch projections, budget holds, journals, jobs,
+attempts, global slot, preparation rows/events and authorization receipts identical;
+the external dispatch spy is never awaited. The unchanged source preparation then
+reserves successfully for its own batch. Additional tests reject stale revision/hash,
+changed policy/routing pins, a genuinely superseded approval, mismatched attempt,
+lease fencing, role and durable preparation. The focused PostgreSQL suite has23 tests.
+
+Adjacent-boundary self-review: enqueue constructs the job from current receiving
+authority/selection and authorized role; it accepts no foreign manifest. Prepare
+compares the exact current manifest, task and head before existing packet verification,
+authority and worktree gates. Dispatch loads the durable preparation and calls reserve
+before entering the external-action block; a reservation rejection neither dispatches
+nor checkpoints. Subsequent lifecycle consumption and scheduler dispatch still recheck
+current authority, lease, request/deadline, quota, quality and disabled funding gates.
+No alternate permit, runtime activation or later-issue work is introduced.
+
+Correction attempt `3fd10498-0980-4df8-a66f-148922c5861c` is DEV attempt3/correction1,
+starting `2026-12-12T09:31:50.905481Z`, measured with host monotonic time. The original
+five-minute correction allowance and all earlier estimates/evidence remain unchanged.
+A separately dated 15-minute correction forecast accounts for adversarial regression,
+full validation, fresh CI and handoff. Actual model/reasoning remain unknown. Exact
+final head/base, checks, CI, measured correction/rollup effort and independent re-review
+checkpoint are recorded in Linear and
+`/Users/admin/Documents/Orchestrator/.local/evidence/llm-66-correction-a/HANDOFF.md`.

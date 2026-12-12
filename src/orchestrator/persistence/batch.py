@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, Engine, insert, select, text, update
 
+from orchestrator.application.policy_packets import pin_batch
 from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.batch import BatchRejected, BatchRun
 from orchestrator.domain.intake import ManifestReference
@@ -21,6 +22,7 @@ from orchestrator.persistence.batch_tables import batch_attempts, batch_events, 
 from orchestrator.persistence.completion_tables import integrations
 from orchestrator.persistence.lifecycle import PostgresLifecycleStore
 from orchestrator.persistence.transactions import database_now, queue_transaction
+from orchestrator.policies import load_policy
 
 
 class PostgresBatchStore:
@@ -47,6 +49,7 @@ class PostgresBatchStore:
     def _bound(run: BatchRun, manifest: ApprovedManifest, version: int) -> None:
         if (
             run.version != version
+            or run.reference.batch_id != manifest.batch_id
             or run.reference.revision != manifest.revision
             or run.reference.sha256 != manifest.digest
             or run.anchor_sha != manifest.base_sha
@@ -200,8 +203,9 @@ class PostgresBatchStore:
             )
 
     def reserve(self, batch_id: UUID, intent: PreparationIntent) -> BatchRun:
+        intent = PreparationIntent.model_validate(intent.model_dump())
         with queue_transaction(self.engine) as c:
-            m, _ = self._authority(c, batch_id)
+            m, plan = self._authority(c, batch_id)
             run = self._get(c, batch_id)
             self._bound(run, m, run.version)
             if (
@@ -210,10 +214,39 @@ class PostgresBatchStore:
                 or run.active_issue != intent.packet.task_data.issue_id
             ):
                 raise BatchRejected("selected synchronized task required")
-            if intent.packet.attempt.policy_pin.integration_base != run_base(
-                c, m, run.active_issue
+            packet = intent.packet
+            permission = next(
+                (
+                    p
+                    for p in m.tasks
+                    if (p.issue_id, p.role) == (run.active_issue, packet.attempt.role)
+                ),
+                None,
+            )
+            task = next(
+                (
+                    t.input.snapshot
+                    for t in plan.ordered_tasks
+                    if t.input.snapshot.issue_id == run.active_issue
+                ),
+                None,
+            )
+            proof = run_base(c, m, run.active_issue)
+            if (
+                # Comparing optional base proofs alone is insufficient: both
+                # first-task proofs may be None in two unrelated approved batches.
+                packet.attempt.policy_pin != pin_batch(m, load_policy(), proof)
+                or packet.project_id != m.project_id
+                or packet.repository != m.repository
+                or packet.base_sha != run.head_sha
+                or packet.task_data != task
+                or permission is None
+                or packet.scope_hash != permission.scope_hash
+                or packet.task_data.scope != permission.scope
             ):
-                raise BatchRejected("dispatch base proof changed")
+                raise BatchRejected(
+                    "preparation does not bind receiving batch manifest/role/base/policy"
+                )
             # Reuse the existing atomic preparation binding rather than a second
             # attempt/correction/lease authority. No provider is called here.
             PostgresLifecycleStore._binding(c, intent, active=True, preparing=True)

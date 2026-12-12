@@ -1,17 +1,22 @@
 """Real PostgreSQL concurrency, immutable authority, budget and restart boundaries."""
 
+import asyncio
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Engine, delete, insert, text
+from sqlalchemy import Engine, delete, insert, select, text
 from sqlalchemy.exc import DBAPIError
 
+from orchestrator.application.batch import BatchCoordinator
 from orchestrator.application.control import ControlService
+from orchestrator.application.lifecycle import CorrectionLifecycle
 from orchestrator.application.policy_packets import compile_packet, pin_batch
+from orchestrator.application.supervisor import plan_evening
 from orchestrator.domain.authorization import AuthorizationDenied
 from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.handoffs import WorktreeRecord
@@ -22,15 +27,19 @@ from orchestrator.domain.integration_completion import (
     MergeProof,
 )
 from orchestrator.domain.jobs import CheckpointSpec, JobClaim
-from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
+from orchestrator.domain.lifecycle import CIEvidence, LifecycleRejected, PreparationIntent
 from orchestrator.domain.policy import PacketAttempt
+from orchestrator.domain.scheduler import BoundaryEvidence
 from orchestrator.persistence.authorization import PostgresAuthorizationStore
+from orchestrator.persistence.authorization_tables import authorized_attempts
 from orchestrator.persistence.batch import PostgresBatchStore
-from orchestrator.persistence.batch_tables import batch_runs
+from orchestrator.persistence.batch_tables import batch_attempts, batch_events, batch_runs
 from orchestrator.persistence.completion_tables import integrations
 from orchestrator.persistence.control_events import PostgresControlStore, control_events
 from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.lifecycle import PostgresLifecycleStore
+from orchestrator.persistence.lifecycle_tables import preparation_events, preparation_intents
+from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
 from orchestrator.persistence.routing import PostgresRoutingAuthority
 from orchestrator.policies import load_policy
 from tests.integration.test_job_queue import spec
@@ -46,7 +55,8 @@ class Env:
         monkeypatch.setattr(test_control_plane, "NOW", now)
         monkeypatch.setattr(test_supervisor_planning, "NOW", now)
         self.c, source, self.proposal = prepared_control()
-        service = ControlService(
+        self.source = source
+        service = self.service = ControlService(
             PostgresControlStore(engine), self.c.auth, self.c.safety, self.auth.current_time, source
         )
         service.execute(self.c.owner, command("plan", self.proposal))
@@ -231,6 +241,166 @@ def env(queue_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
             c.execute(
                 text("ALTER TABLE audit.control_events ENABLE TRIGGER preserve_control_events")
             )
+
+
+@pytest.fixture
+def other_env(env: Env, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
+    # Independently authorized, with the same issue set and immutable anchor.
+    value = Env(env.engine, monkeypatch)
+    try:
+        yield value
+    finally:
+        with env.engine.begin() as c:
+            assert c.scalar(text("SELECT current_database()")) == "orchestrator_test"
+            c.execute(
+                text("ALTER TABLE audit.control_events DISABLE TRIGGER preserve_control_events")
+            )
+            c.execute(delete(control_events).where(control_events.c.batch_id == value.id))
+            c.execute(
+                text("ALTER TABLE audit.control_events ENABLE TRIGGER preserve_control_events")
+            )
+
+
+def reservation_state(engine: Engine) -> dict[str, list[str]]:
+    """Observe both projections, budget holds, journals and existing lease/preparation."""
+    with engine.connect() as c:
+        return {
+            table.fullname: sorted(repr(dict(row)) for row in c.execute(select(table)).mappings())
+            for table in (
+                batch_runs,
+                batch_attempts,
+                batch_events,
+                jobs,
+                attempts,
+                execution_slot,
+                preparation_intents,
+                preparation_events,
+                authorized_attempts,
+            )
+        }
+
+
+@pytest.mark.parametrize("via_dispatch", [False, True])
+def test_foreign_preparation_cannot_reserve_or_dispatch(
+    env: Env, other_env: Env, via_dispatch: bool
+) -> None:
+    env.select("LLM-101")
+    other_env.select("LLM-101")
+    intent = other_env.intent()
+    assert env.id != other_env.id
+    assert env.run.active_issue == other_env.run.active_issue
+    assert env.run.head_sha == other_env.run.head_sha
+    routing = PostgresRoutingAuthority(env.engine)
+    assert routing.current_base(env.id, "LLM-101") is None
+    assert intent.packet.attempt.policy_pin.integration_base is None
+    before = reservation_state(env.engine)
+    lifecycle = Mock(spec=CorrectionLifecycle)
+    lifecycle.store = PostgresLifecycleStore(env.engine)
+    lifecycle.dispatch_prepared = AsyncMock()
+    branches = Mock()
+    branches.head.return_value = env.run.head_sha
+    coordinator = BatchCoordinator(env.store, branches, Mock(), lifecycle, Mock(), Mock())
+    with pytest.raises(BatchRejected, match="receiving batch"):
+        if via_dispatch:
+            asyncio.run(
+                coordinator.dispatch(env.id, intent.lease_identity.attempt_id, BoundaryEvidence())
+            )
+        else:
+            env.store.reserve(env.id, intent)
+    assert reservation_state(env.engine) == before
+    lifecycle.dispatch_prepared.assert_not_awaited()
+    assert env.store.get(env.id).reserved_seconds == 0
+    assert other_env.store.get(other_env.id).reserved_seconds == 0
+    # Rejection leaves the original trusted preparation usable by its own batch.
+    accepted = other_env.store.reserve(other_env.id, intent)
+    assert accepted.reserved_seconds == intent.packet.attempt.time_budget_seconds
+    assert env.store.get(env.id) == env.run
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("manifest_revision", 2),
+        ("manifest_hash", "f" * 64),
+        ("policy_hash", "f" * 64),
+        ("routing_configuration_hash", "f" * 64),
+    ],
+)
+def test_reservation_rejects_stale_manifest_and_policy_pin(
+    env: Env, field: str, value: object
+) -> None:
+    env.select("LLM-101")
+    intent = env.intent()
+    pin = intent.packet.attempt.policy_pin.model_copy(update={field: value})
+    attempt = intent.packet.attempt.model_copy(update={"policy_pin": pin})
+    packet = intent.packet.model_copy(update={"attempt": attempt})
+    stale = intent.model_copy(
+        update={
+            "packet": packet,
+            "worktree": intent.worktree.model_copy(update={"packet_hash": packet.digest}),
+        }
+    )
+    before = reservation_state(env.engine)
+    with pytest.raises(BatchRejected, match="receiving batch"):
+        env.store.reserve(env.id, stale)
+    assert reservation_state(env.engine) == before
+
+
+def test_reservation_rejects_superseded_current_manifest(env: Env) -> None:
+    env.select("LLM-101")
+    intent = env.intent()
+    env.service.execute(env.c.owner, command("pause", env.proposal, 2))
+    assert env.proposal.supervisor_plan is not None
+    revised = plan_evening(
+        env.proposal.supervisor_plan.request.model_copy(update={"revision": 2}),
+        tuple(env.c.safety.issues.values()),
+        env.source.value,
+        load_policy(),
+        env.auth.current_time(),
+    )
+    env.service.execute(env.c.owner, command("plan", revised, 3))
+    env.service.execute(env.c.owner, command("authorize", revised, 4))
+    current = env.service.approved_manifest(env.c.owner, env.id)
+    env.auth.approve_manifest(current)
+    assert current.revision == 2 and current.digest != env.manifest.digest
+    before = reservation_state(env.engine)
+    with pytest.raises(BatchRejected, match="stale batch"):
+        env.store.reserve(env.id, intent)
+    assert reservation_state(env.engine) == before
+
+
+@pytest.mark.parametrize("changed", ["attempt", "lease", "role", "preparation"])
+def test_reservation_retains_existing_attempt_lease_and_preparation_binding(
+    env: Env, changed: str
+) -> None:
+    env.select("LLM-101")
+    intent = env.intent()
+    if changed == "attempt":
+        packet = intent.packet.model_copy(
+            update={"attempt": intent.packet.attempt.model_copy(update={"attempt_id": uuid4()})}
+        )
+        intent = intent.model_copy(update={"packet": packet})
+    elif changed == "lease":
+        lease = intent.lease_identity.model_copy(
+            update={"fencing_token": intent.lease_identity.fencing_token + 1}
+        )
+        intent = intent.model_copy(update={"lease_identity": lease})
+    elif changed == "role":
+        packet = intent.packet.model_copy(
+            update={"attempt": intent.packet.attempt.model_copy(update={"role": "REV"})}
+        )
+        intent = intent.model_copy(
+            update={
+                "packet": packet,
+                "worktree": intent.worktree.model_copy(update={"packet_hash": packet.digest}),
+            }
+        )
+    else:
+        intent = intent.model_copy(update={"request_hash": "f" * 64})
+    before = reservation_state(env.engine)
+    with pytest.raises((BatchRejected, LifecycleRejected)):
+        env.store.reserve(env.id, intent)
+    assert reservation_state(env.engine) == before
 
 
 def test_concurrent_selection_and_restart_has_one_active_task(env: Env) -> None:
