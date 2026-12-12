@@ -1,7 +1,10 @@
 """Scoped existing-intake projection and explicit local Git branch adapter."""
 
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from select import select
 from uuid import UUID
 
 from orchestrator.domain.batch import BatchRejected
@@ -61,22 +64,21 @@ class GitBatchBranches:
 
     def head(self, branch: str) -> str:
         self._branch(branch)
+        self._repository()
+        return self._git("rev-parse", "refs/heads/" + branch)
+
+    def _repository(self) -> None:
         if self._git("remote", "get-url", "origin") not in {
             "https://github.com/slavch3g/Orchestrator.git",
             "git@github.com:slavch3g/Orchestrator.git",
         }:
             raise BatchRejected("unsupported repository")
-        return self._git("rev-parse", "refs/heads/" + branch)
 
     def ensure(self, branch: str, anchor: str) -> str:
         self._branch(branch)
         if len(anchor) != 40 or any(c not in "0123456789abcdef" for c in anchor):
             raise BatchRejected("exact commit required")
-        if self._git("remote", "get-url", "origin") not in {
-            "https://github.com/slavch3g/Orchestrator.git",
-            "git@github.com:slavch3g/Orchestrator.git",
-        }:
-            raise BatchRejected("unsupported repository")
+        self._repository()
         # Conditional local creation; a retry after lost acknowledgment only
         # accepts the identical branch/base. Never move an existing ref.
         subprocess.run(
@@ -88,3 +90,57 @@ class GitBatchBranches:
         if head != anchor:
             raise BatchRejected("existing batch branch differs from approved anchor")
         return head
+
+    @contextmanager
+    def guard_head(self, branch: str, expected: str) -> Iterator[None]:
+        self._branch(branch)
+        self._repository()
+        if len(expected) != 40 or any(c not in "0123456789abcdef" for c in expected):
+            raise BatchRejected("exact commit required")
+        ref = "refs/heads/" + branch
+        # A verify-only transaction takes Git's normal writer lock at prepare.
+        # It never updates the ref. Keep the process open through the DB commit.
+        with subprocess.Popen(
+            [
+                "git",
+                "-C",
+                str(self.repository),
+                "-c",
+                "core.hooksPath=/dev/null",
+                "update-ref",
+                "--stdin",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        ) as process:
+            assert process.stdin is not None and process.stdout is not None
+            try:
+                try:
+                    process.stdin.write(
+                        f"start\noption no-deref\nverify {ref} {expected}\nprepare\n".encode()
+                    )
+                    for ack in (b"start: ok\n", b"prepare: ok\n"):
+                        if not select([process.stdout], [], [], 5)[0] or (
+                            process.stdout.readline() != ack
+                        ):
+                            raise BatchRejected("cannot lock exact current batch target")
+                    if (
+                        self._git("for-each-ref", "--format=%(objecttype) %(symref)", ref)
+                        != "commit"
+                    ):
+                        raise BatchRejected("batch target must be a direct commit ref")
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise BatchRejected("cannot verify exact current batch target") from exc
+                yield
+            finally:
+                try:
+                    process.communicate(b"abort\n", timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()

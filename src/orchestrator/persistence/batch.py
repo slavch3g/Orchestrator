@@ -1,15 +1,17 @@
-"""Atomic batch selection and conservative time reservations; no external actions."""
+"""Atomic batch selection, time reservations and guarded completion."""
 
+from contextlib import ExitStack
 from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, Engine, insert, select, text, update
 
+from orchestrator.application.github import REQUIRED_JOBS
 from orchestrator.application.policy_packets import pin_batch
 from orchestrator.domain.authorization import ApprovedManifest
-from orchestrator.domain.batch import BatchRejected, BatchRun
+from orchestrator.domain.batch import BatchRejected, BatchRun, BatchTargetGuard
 from orchestrator.domain.intake import ManifestReference
 from orchestrator.domain.integration_completion import IntegrationRecord
-from orchestrator.domain.jobs import CheckpointSpec
+from orchestrator.domain.jobs import CheckpointSpec, JobRecord, JobSpec
 from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
 from orchestrator.domain.supervisor import SupervisorPlan
 from orchestrator.persistence.batch_authority import (
@@ -20,6 +22,7 @@ from orchestrator.persistence.batch_authority import (
 )
 from orchestrator.persistence.batch_tables import batch_attempts, batch_events, batch_runs
 from orchestrator.persistence.completion_tables import integrations
+from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.lifecycle import PostgresLifecycleStore
 from orchestrator.persistence.transactions import database_now, queue_transaction
 from orchestrator.policies import load_policy
@@ -28,6 +31,12 @@ from orchestrator.policies import load_policy
 class PostgresBatchStore:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
+
+    @staticmethod
+    def _lock_control(c: Connection, batch_id: UUID) -> None:
+        # Same aggregate lock as existing control metadata writes, before
+        # authority/selection rows.
+        c.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": batch_id.int % (2**63)})
 
     @staticmethod
     def _authority(c: Connection, batch_id: UUID) -> tuple[ApprovedManifest, SupervisorPlan]:
@@ -113,9 +122,7 @@ class PostgresBatchStore:
 
     def create(self, batch_id: UUID) -> BatchRun:
         with queue_transaction(self.engine) as c:
-            # Same aggregate lock as existing control metadata writes, before
-            # authority/selection rows. Creation commits BEFORE branch creation.
-            c.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": batch_id.int % (2**63)})
+            self._lock_control(c, batch_id)  # Creation commits before branch creation.
             m, _ = self._authority(c, batch_id)
             raw = c.scalar(select(batch_runs.c.payload).where(batch_runs.c.batch_id == batch_id))
             if raw is not None:
@@ -202,6 +209,54 @@ class PostgresBatchStore:
                 uuid4(),
             )
 
+    def enqueue(
+        self,
+        batch_id: UUID,
+        version: int,
+        role: str,
+        operation_id: UUID,
+        seconds: float,
+        target_guard: BatchTargetGuard,
+    ) -> JobRecord:
+        with ExitStack() as guard, queue_transaction(self.engine) as c:
+            self._lock_control(c, batch_id)
+            m, _ = self._authority(c, batch_id)
+            run = self._get(c, batch_id)
+            self._bound(run, m, version)
+            if run.state != "ACTIVE" or run.active_issue is None or run.sync_pending:
+                raise BatchRejected("one selected active task required")
+            permission = next(
+                (p for p in m.tasks if p.issue_id == run.active_issue and p.role == role), None
+            )
+            if permission is None or not 0 < seconds <= min(
+                permission.time_budget_seconds, run.total_seconds - run.reserved_seconds
+            ):
+                raise BatchRejected("role or aggregate time outside approval")
+            guard.enter_context(target_guard(run.branch, run.head_sha))
+            now = database_now(c)
+            expires_at = min(m.expires_at, permission.deadline)
+            if now >= expires_at:
+                raise BatchRejected("current task authorization required")
+            envelope = permission.models[0]
+            spec = JobSpec(
+                idempotency_key=f"{batch_id}/{run.active_issue}/{role}/{operation_id}",
+                issue_id=run.active_issue,
+                batch_id=batch_id,
+                manifest_revision=m.revision,
+                manifest_hash=m.digest,
+                scope_hash=permission.scope_hash,
+                policy_revision=m.policy_revision,
+                base_sha=run.head_sha,
+                role=permission.role,
+                model=envelope.model,
+                reasoning=envelope.efforts[0],
+                available_at=now,
+                expires_at=expires_at,
+                time_budget_seconds=seconds,
+                max_attempts=permission.max_attempts,
+            )
+            return PostgresJobQueue.enqueue_in_transaction(c, spec, reuse_available_at=True)
+
     def reserve(self, batch_id: UUID, intent: PreparationIntent) -> BatchRun:
         intent = PreparationIntent.model_validate(intent.model_dump())
         with queue_transaction(self.engine) as c:
@@ -282,8 +337,17 @@ class PostgresBatchStore:
                 uuid4(),
             )
 
-    def complete(self, batch_id: UUID, version: int, operation: UUID, ci: CIEvidence) -> BatchRun:
-        with queue_transaction(self.engine) as c:
+    def complete(
+        self,
+        batch_id: UUID,
+        version: int,
+        operation: UUID,
+        ci: CIEvidence,
+        target_guard: BatchTargetGuard,
+    ) -> BatchRun:
+        # Exit the database transaction first, with the exact Git ref still locked.
+        with ExitStack() as guard, queue_transaction(self.engine) as c:
+            self._lock_control(c, batch_id)
             m, plan = self._authority(c, batch_id)
             run = self._get(c, batch_id)
             self._bound(run, m, version)
@@ -301,11 +365,14 @@ class PostgresBatchStore:
                 or record.plan.base != run.head_sha
                 or ci.head_sha != record.merge.merge_sha
                 or ci.base_sha != run.head_sha
-                or not ci.checks
+                or set(ci.checks) != REQUIRED_JOBS
                 or any(v != "success" for v in ci.checks.values())
-                or not 0 <= (database_now(c) - ci.observed_at).total_seconds() < 60
             ):
                 raise BatchRejected("exact completed integration and fresh parent CI required")
+            guard.enter_context(target_guard(run.branch, record.merge.merge_sha))
+            now = database_now(c)
+            if not (now < m.expires_at and 0 <= (now - ci.observed_at).total_seconds() < 60):
+                raise BatchRejected("current approval and fresh parent CI required")
             value = run.model_copy(
                 update={
                     "version": version + 1,

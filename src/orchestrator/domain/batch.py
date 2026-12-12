@@ -1,5 +1,7 @@
 """One persistent flat batch; issue execution remains the existing LLM-13 lifecycle."""
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import Literal
 from uuid import UUID
 
@@ -9,6 +11,8 @@ from orchestrator.domain.authorization import AuthorizationContract
 from orchestrator.domain.intake import ManifestReference
 from orchestrator.domain.jobs import CheckpointSpec
 from orchestrator.domain.lifecycle import CIEvidence
+
+type BatchTargetGuard = Callable[[str, str], AbstractContextManager[None]]
 
 
 class BatchRun(AuthorizationContract):

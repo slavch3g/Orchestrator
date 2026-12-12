@@ -24,6 +24,11 @@ existing fresh Linear intake/dependency checks. Unknown or blocked tasks cannot
 inject new work. Independent eligible work can be selected. Backlog discovery
 remains the existing scoped proposal API and never adds tasks to the run.
 
+Enqueue rechecks current approval, the selected batch version and the exact Git
+head through the queue insert. PostgreSQL samples availability for the first
+immediate enqueue. Replaying the same operation returns the persisted job and
+its original schedule. A changed immutable request still conflicts.
+
 Every dispatch first commits a unique attempt reservation and its complete existing
 LLM-13 PreparationIntent. In the same trusted transaction, before the first write,
 reservation binds the receiving batch to its exact current manifest revision/hash,
@@ -69,11 +74,21 @@ the same proof; the Git worktree gate still requires the exact validated head.
 Without a verified chain the original exact-base denial remains. Original calls
 without the optional proof preserve historical pin/packet serialization.
 
-Completion requires the existing trusted integration receipt and fresh parent CI.
-It advances the head and completion sequence atomically, then leaves durable
-`sync_pending`. The existing LinearSyncAdapter reconciles and verifies authoritative
-evidence before the pending marker is acknowledged; failure blocks next selection.
-No alternate status writer or approval/scheduling engine is introduced.
+Completion requires the existing trusted integration receipt, fresh exact parent
+CI and the current Git target at the receipt's merge SHA. The local adapter uses
+a verify-only Git reference transaction to hold Git's writer lock through the
+PostgreSQL commit. Missing, changed or unverifiable refs reject before the head,
+completed tasks or journal can advance. The guard applies to the actual local
+integration ref and standard Git writers. A transport for a remote authoritative
+ref would need equivalent serialization at that ref.
+
+The batch commit leaves durable `sync_pending`. Synchronization takes a fresh
+guard at the committed head and uses the existing LinearSyncAdapter for evidence
+reconciliation and readback. A failed or interrupted sync retains the marker,
+blocks next selection and can be retried against the exact ref. A later ref change
+does not undo a previously verified commit. It blocks publication until the
+trusted target is restored and verified. A crash with an ambiguous database
+commit requires rereading the durable state and actual ref before retrying.
 
 Approved revisions cannot silently reinterpret an existing run. A changed revision
 defers that run without resetting budget/history; explicit control reconciliation

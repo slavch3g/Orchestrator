@@ -1,5 +1,6 @@
 """Explicit batch coordination through existing LLM-13 and LLM-15 gates only."""
 
+from contextlib import AbstractContextManager
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -7,9 +8,9 @@ from orchestrator.application.github import REQUIRED_JOBS
 from orchestrator.application.lifecycle import CIVerifier, CorrectionLifecycle
 from orchestrator.application.worktree_handoffs import PacketContext
 from orchestrator.domain.authorization import ApprovedManifest
-from orchestrator.domain.batch import BatchRejected, BatchRun
+from orchestrator.domain.batch import BatchRejected, BatchRun, BatchTargetGuard
 from orchestrator.domain.integration_completion import IntegrationRecord
-from orchestrator.domain.jobs import CheckpointSpec, JobRecord, JobSpec
+from orchestrator.domain.jobs import CheckpointSpec, JobRecord
 from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
 from orchestrator.domain.scheduler import BoundaryEvidence
 from orchestrator.domain.supervisor import SupervisorPlan
@@ -26,10 +27,24 @@ class BatchStore(Protocol):
         self, batch_id: UUID, version: int, eligible: tuple[str, ...], observed_head: str
     ) -> BatchRun: ...
     def acknowledge_sync(self, batch_id: UUID, version: int, issue_id: str) -> BatchRun: ...
+    def enqueue(
+        self,
+        batch_id: UUID,
+        version: int,
+        role: str,
+        operation_id: UUID,
+        seconds: float,
+        target_guard: BatchTargetGuard,
+    ) -> JobRecord: ...
     def reserve(self, batch_id: UUID, intent: PreparationIntent) -> BatchRun: ...
     def integration(self, operation: UUID) -> IntegrationRecord: ...
     def complete(
-        self, batch_id: UUID, version: int, operation: UUID, ci: CIEvidence
+        self,
+        batch_id: UUID,
+        version: int,
+        operation: UUID,
+        ci: CIEvidence,
+        target_guard: BatchTargetGuard,
     ) -> BatchRun: ...
     def checkpoint(
         self, batch_id: UUID, version: int, checkpoint: CheckpointSpec | None, reason: str
@@ -40,6 +55,9 @@ class BatchStore(Protocol):
 class BatchBranches(Protocol):
     def ensure(self, branch: str, anchor: str) -> str: ...
     def head(self, branch: str) -> str: ...
+    def guard_head(self, branch: str, expected: str) -> AbstractContextManager[None]:
+        """Verify and hold the exact target until the guarded operation finishes."""
+        ...
 
 
 class BatchCoordinator:
@@ -102,39 +120,11 @@ class BatchCoordinator:
         return self.store.select(batch_id, run.version, tuple(eligible), head)
 
     def enqueue(self, batch_id: UUID, role: str, operation_id: UUID, seconds: float) -> JobRecord:
-        m, _, run = self.store.context(batch_id)
+        _, _, run = self.store.context(batch_id)
         self._head(run)
-        if run.state != "ACTIVE" or run.active_issue is None or run.sync_pending:
-            raise BatchRejected("one selected active task required")
-        permission = next(
-            (p for p in m.tasks if p.issue_id == run.active_issue and p.role == role), None
+        return self.store.enqueue(
+            batch_id, run.version, role, operation_id, seconds, self.branches.guard_head
         )
-        if permission is None or not 0 < seconds <= min(
-            permission.time_budget_seconds, run.total_seconds - run.reserved_seconds
-        ):
-            raise BatchRejected("role or aggregate time outside approval")
-        now = self.lifecycle.handoffs.authoritative_now()
-        envelope = permission.models[0]
-        spec = JobSpec.model_validate(
-            dict(
-                idempotency_key=f"{batch_id}/{run.active_issue}/{role}/{operation_id}",
-                issue_id=run.active_issue,
-                batch_id=batch_id,
-                manifest_revision=m.revision,
-                manifest_hash=m.digest,
-                scope_hash=permission.scope_hash,
-                policy_revision=m.policy_revision,
-                base_sha=run.head_sha,
-                role=role,
-                model=envelope.model,
-                reasoning=envelope.efforts[0],
-                available_at=now,
-                expires_at=min(m.expires_at, permission.deadline),
-                time_budget_seconds=seconds,
-                max_attempts=permission.max_attempts,
-            )
-        )
-        return self.lifecycle.scheduler.queue.enqueue(spec)
 
     def prepare(
         self, batch_id: UUID, lifecycle_id: UUID, context: PacketContext, version: int = 0
@@ -187,18 +177,21 @@ class BatchCoordinator:
             raise BatchRejected("trusted completed integration required")
         ci = self.ci.observe("batch", record.merge.merge_sha, run.head_sha)
         self._ci(ci, record.merge.merge_sha, run.head_sha)
-        result = self.store.complete(batch_id, run.version, operation, ci)
+        result = self.store.complete(batch_id, run.version, operation, ci, self.branches.guard_head)
         return self.synchronize(batch_id) if result.sync_pending else result
 
     def synchronize(self, batch_id: UUID) -> BatchRun:
         _, _, run = self.store.context(batch_id)
         if run.sync_pending is None:
             return run
-        identity = next(
-            t.identity
-            for t in self.intake._current(run.reference).tasks
-            if t.identity.identifier == run.sync_pending
-        )
-        self.sync.reconcile(identity, run.reference)
-        self.sync.verify_synchronized(identity, run.reference)
-        return self.store.acknowledge_sync(batch_id, run.version, run.sync_pending)
+        with self.branches.guard_head(run.branch, run.head_sha):
+            if self.store.context(batch_id)[2] != run:
+                raise BatchRejected("batch changed before synchronization")
+            identity = next(
+                t.identity
+                for t in self.intake._current(run.reference).tasks
+                if t.identity.identifier == run.sync_pending
+            )
+            self.sync.reconcile(identity, run.reference)
+            self.sync.verify_synchronized(identity, run.reference)
+            return self.store.acknowledge_sync(batch_id, run.version, run.sync_pending)

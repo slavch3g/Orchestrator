@@ -1,17 +1,20 @@
 """Real PostgreSQL concurrency, immutable authority, budget and restart boundaries."""
 
 import asyncio
+import subprocess
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
+from threading import Barrier
+from typing import cast
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, delete, insert, select, text
+from sqlalchemy import Connection, Engine, delete, event, insert, select, text
 from sqlalchemy.exc import DBAPIError
 
 from orchestrator.application.batch import BatchCoordinator
@@ -20,7 +23,7 @@ from orchestrator.application.lifecycle import CorrectionLifecycle
 from orchestrator.application.policy_packets import compile_packet, pin_batch
 from orchestrator.application.supervisor import plan_evening
 from orchestrator.domain.authorization import AuthorizationDenied
-from orchestrator.domain.batch import BatchRejected
+from orchestrator.domain.batch import BatchRejected, BatchRun
 from orchestrator.domain.handoffs import WorktreeRecord
 from orchestrator.domain.integration_completion import (
     CleanupProof,
@@ -28,7 +31,7 @@ from orchestrator.domain.integration_completion import (
     IntegrationRecord,
     MergeProof,
 )
-from orchestrator.domain.jobs import CheckpointSpec, JobClaim
+from orchestrator.domain.jobs import CheckpointSpec, IdempotencyConflict, JobClaim, JobRecord
 from orchestrator.domain.lifecycle import CIEvidence, LifecycleRejected, PreparationIntent
 from orchestrator.domain.policy import PacketAttempt
 from orchestrator.domain.scheduler import BoundaryEvidence
@@ -157,7 +160,9 @@ class Env:
         PostgresLifecycleStore(self.engine).prepare(intent)
         return intent
 
-    def integration(self, *, bad: str = "") -> tuple[IntegrationRecord, CIEvidence]:
+    def integration(
+        self, *, bad: str = "", merge_sha: str = "d" * 40, tree: str = "e" * 40
+    ) -> tuple[IntegrationRecord, CIEvidence]:
         assert self.run.active_issue is not None
         operation = uuid4()
         proof = PostgresRoutingAuthority(self.engine).current_base(self.id, self.run.active_issue)
@@ -183,9 +188,9 @@ class Env:
             target=plan.target,
             head=plan.head,
             base=plan.base,
-            merge_sha="d" * 40,
-            head_tree="e" * 40,
-            merge_tree="e" * 40,
+            merge_sha=merge_sha,
+            head_tree=tree,
+            merge_tree=tree,
             merge_parent=plan.base,
             target_contains_merge=True,
             observed_at=now,
@@ -280,6 +285,249 @@ def reservation_state(engine: Engine) -> dict[str, list[str]]:
                 authorized_attempts,
             )
         }
+
+
+def git_coordinator(env: Env, repository: Path) -> BatchCoordinator:
+    intake, lifecycle = Mock(), Mock()
+    intake._current.return_value.tasks = env.proposal.tasks
+    lifecycle.handoffs.authoritative_now.side_effect = env.auth.current_time
+    return BatchCoordinator(
+        PostgresBatchStore(env.engine),
+        GitBatchBranches(repository),
+        intake,
+        lifecycle,
+        Mock(),
+        Mock(),
+    )
+
+
+@pytest.fixture
+def selected_git(
+    queue_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[tuple[Env, BatchCoordinator]]:
+    git(tmp_path, "init", "-b", "develop")
+    git(tmp_path, "remote", "add", "origin", "https://github.com/slavch3g/Orchestrator.git")
+    git(tmp_path, "commit", "--allow-empty", "-m", "approved anchor")
+    with authorized_env(
+        queue_engine, monkeypatch, base_sha=git(tmp_path, "rev-parse", "HEAD")
+    ) as env:
+        coordinator = git_coordinator(env, tmp_path)
+        env.run = coordinator.open(env.id)
+        env.select("LLM-101")
+        yield env, coordinator
+
+
+def integrated_git(
+    env: Env, coordinator: BatchCoordinator, repository: Path
+) -> tuple[IntegrationRecord, CIEvidence]:
+    (repository / "accepted.txt").write_text("Reviewed fixture content\n")
+    git(repository, "add", "accepted.txt")
+    git(repository, "commit", "-m", "verified squash")
+    merge = git(repository, "rev-parse", "HEAD")
+    assert git(repository, "rev-parse", "HEAD^") == env.run.head_sha
+    git(repository, "update-ref", f"refs/heads/{env.run.branch}", merge, env.run.head_sha)
+    record, ci = env.integration(merge_sha=merge, tree=git(repository, "rev-parse", "HEAD^{tree}"))
+    cast(Mock, coordinator.ci).observe.return_value = ci
+    return record, ci
+
+
+@pytest.mark.parametrize("target", ["anchor", "missing", "unexpected", "symbolic"])
+def test_complete_rejects_unverified_actual_git_target_after_ci(
+    selected_git: tuple[Env, BatchCoordinator], tmp_path: Path, target: str
+) -> None:
+    env, coordinator = selected_git
+    record, ci = integrated_git(env, coordinator, tmp_path)
+    assert record.merge is not None
+    merge_sha = record.merge.merge_sha
+    before = reservation_state(env.engine)
+    ref = f"refs/heads/{env.run.branch}"
+
+    def observe(*_: str) -> CIEvidence:
+        if target == "missing":
+            git(tmp_path, "update-ref", "-d", ref, merge_sha)
+        elif target == "symbolic":
+            git(tmp_path, "symbolic-ref", ref, "refs/heads/develop")
+        else:
+            target_head = env.run.anchor_sha
+            if target == "unexpected":
+                git(tmp_path, "commit", "--allow-empty", "-m", "unapproved later commit")
+                target_head = git(tmp_path, "rev-parse", "HEAD")
+            git(tmp_path, "update-ref", ref, target_head, merge_sha)
+        return ci
+
+    cast(Mock, coordinator.ci).observe.side_effect = observe
+    with pytest.raises(BatchRejected):
+        coordinator.complete(env.id, record.plan.operation_id)
+    assert env.store.get(env.id) == env.run
+    assert reservation_state(env.engine) == before
+    assert env.store.integration(record.plan.operation_id) == record
+    assert cast(Mock, coordinator.sync).mock_calls == []
+
+
+def test_complete_holds_exact_git_ref_through_commit_and_sync(
+    selected_git: tuple[Env, BatchCoordinator], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, coordinator = selected_git
+    record, _ = integrated_git(env, coordinator, tmp_path)
+    assert record.merge is not None
+    merge_sha = record.merge.merge_sha
+    blocked: list[str] = []
+
+    def try_move(when: str) -> None:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(tmp_path),
+                "-c",
+                "core.filesRefLockTimeout=0",
+                "update-ref",
+                f"refs/heads/{env.run.branch}",
+                env.run.anchor_sha,
+                merge_sha,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert result.returncode != 0 and "cannot lock ref" in result.stderr
+        blocked.append(when)
+
+    store = cast(PostgresBatchStore, coordinator.store)
+    save = store._save
+
+    def save_with_competing_writer(
+        connection: Connection, previous: BatchRun, value: BatchRun, event_id: UUID
+    ) -> BatchRun:
+        result = save(connection, previous, value, event_id)
+        if value.sync_pending is not None:
+            event.listen(connection, "commit", lambda _: try_move("commit"), once=True)
+        return result
+
+    monkeypatch.setattr(store, "_save", save_with_competing_writer)
+    sync = cast(Mock, coordinator.sync)
+    sync.reconcile.side_effect = lambda *_: try_move("sync")
+    before = reservation_state(env.engine)
+    completed = coordinator.complete(env.id, record.plan.operation_id)
+    assert blocked == ["commit", "sync"]
+    assert completed.completed == ("LLM-101",)
+    assert completed.head_sha == coordinator.branches.head(env.run.branch) == merge_sha
+    assert completed.sync_pending is None
+    assert completed.version == env.run.version + 2
+    after = reservation_state(env.engine)
+    assert len(after[batch_events.fullname]) == len(before[batch_events.fullname]) + 2
+    assert set(before[batch_events.fullname]) < set(after[batch_events.fullname])
+    sync.reconcile.assert_called_once()
+    sync.verify_synchronized.assert_called_once()
+    with pytest.raises(BatchRejected):
+        coordinator.complete(env.id, record.plan.operation_id)
+    assert reservation_state(env.engine) == after
+    sync.reconcile.assert_called_once()
+
+
+def test_completion_sync_retry_rechecks_target_after_restart(
+    selected_git: tuple[Env, BatchCoordinator], tmp_path: Path
+) -> None:
+    env, coordinator = selected_git
+    record, _ = integrated_git(env, coordinator, tmp_path)
+    assert record.merge is not None
+    merge = record.merge.merge_sha
+    ref = f"refs/heads/{env.run.branch}"
+    cast(Mock, coordinator.sync).reconcile.side_effect = InterruptedError
+    with pytest.raises(InterruptedError):
+        coordinator.complete(env.id, record.plan.operation_id)
+    pending = env.store.get(env.id)
+    assert pending.sync_pending == "LLM-101" and pending.head_sha == merge
+    before = reservation_state(env.engine)
+
+    env.engine.dispose()
+    restarted = git_coordinator(env, tmp_path)
+    sync = cast(Mock, restarted.sync)
+    git(tmp_path, "update-ref", ref, env.run.anchor_sha, merge)
+    with pytest.raises(BatchRejected):
+        restarted.synchronize(env.id)
+    assert sync.mock_calls == []
+    assert reservation_state(env.engine) == before
+
+    git(tmp_path, "update-ref", ref, merge, env.run.anchor_sha)
+    completed = restarted.synchronize(env.id)
+    assert completed.sync_pending is None and completed.completed == pending.completed
+    assert completed.version == pending.version + 1
+    assert restarted.synchronize(env.id) == completed
+    sync.reconcile.assert_called_once()
+    sync.verify_synchronized.assert_called_once()
+
+
+def test_enqueue_retry_reuses_schedule_after_restart_and_rejects_conflict(
+    selected_git: tuple[Env, BatchCoordinator], tmp_path: Path
+) -> None:
+    env, coordinator = selected_git
+    operation = uuid4()
+    first = coordinator.enqueue(env.id, "DEV", operation, 300)
+    before = reservation_state(env.engine)
+
+    env.engine.dispose()
+    restarted = git_coordinator(env, tmp_path)
+    lifecycle = cast(Mock, restarted.lifecycle)
+    assert env.auth.current_time() > first.available_at
+    assert restarted.enqueue(env.id, "DEV", operation, 300) == first
+    with pytest.raises(IdempotencyConflict, match="enqueue_key_conflict"):
+        restarted.enqueue(env.id, "DEV", operation, 301)
+    assert reservation_state(env.engine) == before
+    assert len(before[jobs.fullname]) == 1
+    assert before[attempts.fullname] == []
+    lifecycle.dispatch_prepared.assert_not_called()
+
+
+def test_concurrent_identical_enqueues_keep_one_original_schedule(
+    selected_git: tuple[Env, BatchCoordinator],
+    tmp_path: Path,
+) -> None:
+    env, _ = selected_git
+    operation = uuid4()
+    barrier = Barrier(4)
+
+    def enqueue(_: int) -> JobRecord:
+        adapter = git_coordinator(env, tmp_path)
+        barrier.wait(timeout=10)
+        record = adapter.enqueue(env.id, "DEV", operation, 300)
+        cast(Mock, adapter.lifecycle).dispatch_prepared.assert_not_called()
+        return record
+
+    before = reservation_state(env.engine)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(enqueue, range(4)))
+    assert all(record == results[0] for record in results)
+    after = reservation_state(env.engine)
+    assert len(after.pop(jobs.fullname)) == 1
+    assert not before.pop(jobs.fullname)
+    assert after == before
+
+
+@pytest.mark.parametrize("change", ["revoked", "target"])
+def test_enqueue_rechecks_authority_and_target_at_write(
+    selected_git: tuple[Env, BatchCoordinator],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    env, coordinator = selected_git
+    head = coordinator.branches.head
+
+    def observe(branch: str) -> str:
+        observed = head(branch)
+        if change == "revoked":
+            env.auth.revoke(env.manifest.approval_id)
+        else:
+            git(tmp_path, "update-ref", "-d", f"refs/heads/{branch}", observed)
+        return observed
+
+    before = reservation_state(env.engine)
+    monkeypatch.setattr(coordinator.branches, "head", observe)
+    with pytest.raises(BatchRejected):
+        coordinator.enqueue(env.id, "DEV", uuid4(), 300)
+    assert reservation_state(env.engine) == before
+    cast(Mock, coordinator.lifecycle).dispatch_prepared.assert_not_called()
 
 
 @pytest.mark.parametrize("interrupt_after_creation", [False, True])
@@ -554,7 +802,9 @@ def test_integration_advance_rejects_bad_provenance_without_losing_active_task(
             env.store.select(env.id, env.run.version, ("LLM-103",), "f" * 40)
         return
     with pytest.raises((BatchRejected, AuthorizationDenied)):
-        env.store.complete(env.id, env.run.version, record.plan.operation_id, ci)
+        env.store.complete(
+            env.id, env.run.version, record.plan.operation_id, ci, lambda *_: nullcontext()
+        )
     assert env.store.get(env.id).active_issue == "LLM-101"
 
 
@@ -562,7 +812,9 @@ def test_verified_anchor_chain_allows_next_task_but_never_changes_manifest(env: 
     original_hash = env.manifest.digest
     env.select("LLM-101")
     record, ci = env.integration()
-    env.run = env.store.complete(env.id, env.run.version, record.plan.operation_id, ci)
+    env.run = env.store.complete(
+        env.id, env.run.version, record.plan.operation_id, ci, lambda *_: nullcontext()
+    )
     with pytest.raises(BatchRejected):
         env.store.select(env.id, env.run.version, ("LLM-102",), env.run.head_sha)
     env.run = env.store.acknowledge_sync(env.id, env.run.version, "LLM-101")
