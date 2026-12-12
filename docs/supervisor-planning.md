@@ -118,3 +118,13 @@ Both live funding paths, purchased credits, paid fallback and unattended executi
 remain disabled. Approval cannot bypass quota, funding, lease, retry, CI,
 independent REV or cleanup gates. Main release, deployment/self-activation and
 LLM-22 pilot execution remain separately blocked.
+
+
+## Requirements content rule
+
+New SUP plans and approvals explicitly select `requirements-v1`. The current
+control draft and scheduler manifest bind the ordered requirements snapshots and
+dependencies alongside their existing approval pins. Legacy approved manifests
+remain readable with their historical hashes and full-content refresh behavior.
+[Linear synchronization and readback](linear-sync.md#versioned-requirements-for-sup-approvals)
+documents how verified execution evidence can change under the new rule.

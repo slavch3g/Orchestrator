@@ -2,18 +2,22 @@
 
 from datetime import datetime
 
+from orchestrator.application.linear_sync import requirements_description
 from orchestrator.application.model_recommendations import recommend_models, require_pilot_eligible
 from orchestrator.domain.authorization import ApprovedManifest, ModelEnvelope, TaskPermission
 from orchestrator.domain.control import ControlSnapshot, ManifestDraft
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
+    REQUIREMENTS_V1,
     IntakeTask,
+    IssueContentRule,
+    IssueIdentity,
     LinearIssue,
-    issue_content_digest,
+    acceptance_content_digest,
     require_unique,
 )
 from orchestrator.domain.model_routing import RoutingConfiguration
-from orchestrator.domain.policy import EngineeringPolicy
+from orchestrator.domain.policy import EngineeringPolicy, content_hash
 from orchestrator.domain.supervisor import EveningRequest, PlannedTask, SupervisorPlan
 from orchestrator.policies import validate_policy
 
@@ -28,6 +32,20 @@ def plan_evening(
     configuration: RoutingConfiguration,
     policy: EngineeringPolicy,
     now: datetime,
+    *,
+    issue_content_rule: IssueContentRule | None = REQUIREMENTS_V1,
+) -> ManifestDraft:
+    return _plan_evening(request, issues, configuration, policy, now, issue_content_rule)
+
+
+def _plan_evening(
+    request: EveningRequest,
+    issues: tuple[LinearIssue, ...],
+    configuration: RoutingConfiguration,
+    policy: EngineeringPolicy,
+    now: datetime,
+    issue_content_rule: IssueContentRule | None,
+    verified_completed: frozenset[IssueIdentity] = frozenset(),
 ) -> ManifestDraft:
     request = EveningRequest.model_validate(request.model_dump())
     configuration = RoutingConfiguration.model_validate(configuration.model_dump())
@@ -54,7 +72,10 @@ def plan_evening(
             or issue.created_at > now
             or issue.parent_id is not None
             or issue.child_ids
-            or issue.state_type in {"completed", "canceled"}
+            or (
+                (issue.state_type in {"completed", "canceled"} or issue.state == "Done")
+                and issue.identity not in verified_completed
+            )
             or snapshot.mode != "autonomous"
             or snapshot.topology != "flat"
             or snapshot.risk != "low"
@@ -156,7 +177,13 @@ def plan_evening(
         tasks=tuple(
             IntakeTask(
                 identity=observed[k].identity,
-                content_sha256=issue_content_digest(observed[k]),
+                content_sha256=acceptance_content_digest(
+                    observed[k].title,
+                    requirements_description(observed[k].description)
+                    if issue_content_rule == REQUIREMENTS_V1
+                    else observed[k].description,
+                    rule=issue_content_rule,
+                ),
                 dependencies=tuple(sorted(observed[k].dependencies, key=lambda d: d.identifier)),
                 risk="low",
                 kind="ordinary",
@@ -169,6 +196,7 @@ def plan_evening(
         max_attempt_seconds=request.max_attempt_seconds,
         max_corrections=request.max_corrections,
         supervisor_plan=plan,
+        issue_content_rule=issue_content_rule,
     )
 
 
@@ -178,12 +206,22 @@ def validate_supervisor_draft(
     configuration: RoutingConfiguration,
     policy: EngineeringPolicy,
     now: datetime,
+    *,
+    verified_completed: frozenset[IssueIdentity] = frozenset(),
 ) -> None:
     plan = draft.supervisor_plan
     if (
         plan is None
         or draft.reference()
-        != plan_evening(plan.request, issues, configuration, policy, now).reference()
+        != _plan_evening(
+            plan.request,
+            issues,
+            configuration,
+            policy,
+            now,
+            draft.issue_content_rule,
+            verified_completed,
+        ).reference()
     ):
         raise PlanningRejected("proposal changed; explicit revised manifest required")
 
@@ -235,6 +273,15 @@ def prepare_approved_manifest(snapshot: ControlSnapshot) -> ApprovedManifest:
         policy_revision=plan.policy_reference,
         routing_configuration_hash=plan.routing_configuration_hash,
         planning_hash=plan.digest,
+        issue_content_rule=draft.issue_content_rule,
+        issue_content_snapshot_sha256=content_hash(
+            {
+                "rule": draft.issue_content_rule,
+                "tasks": [t.model_dump(mode="json") for t in draft.tasks],
+            }
+        )
+        if draft.issue_content_rule is not None
+        else None,
         total_time_budget_seconds=plan.request.total_time_budget_seconds,
         not_before=draft.valid_from,
         expires_at=draft.expires_at,

@@ -7,9 +7,11 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from orchestrator.application.linear_sync import SyncConflict, requirements_description
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
     ORCHESTRATOR_REPOSITORY,
+    REQUIREMENTS_V1,
     BacklogCandidate,
     BacklogPage,
     IntakeManifest,
@@ -18,7 +20,7 @@ from orchestrator.domain.intake import (
     LinearIssue,
     ManifestReference,
     SupDiscoveryHandoff,
-    issue_content_digest,
+    acceptance_content_digest,
 )
 
 
@@ -115,7 +117,18 @@ class LinearIntakeAdapter:
             raise IntakeRejected("target issue not eligible for new intake")
         if issue.created_at > manifest.approved_at:
             raise IntakeRejected("issue created after manifest approval")
-        if issue_content_digest(issue) != task.content_sha256:
+        try:
+            description = (
+                requirements_description(issue.description)
+                if manifest.issue_content_rule == REQUIREMENTS_V1
+                else issue.description
+            )
+            digest = acceptance_content_digest(
+                issue.title, description, rule=manifest.issue_content_rule
+            )
+        except (SyncConflict, ValueError):
+            raise IntakeRejected("unsupported or unregistered execution log") from None
+        if digest != task.content_sha256:
             raise IntakeRejected("issue acceptance snapshot changed")
         if issue.parent_id is not None or issue.child_ids:
             # No approved topology/route contract exists in this projection.

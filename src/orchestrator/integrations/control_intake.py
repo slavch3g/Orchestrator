@@ -62,4 +62,5 @@ class ControlIntakeAuthority:
             expires_at=draft.expires_at,
             mode="autonomous",
             tasks=draft.tasks,
+            issue_content_rule=draft.issue_content_rule,
         )

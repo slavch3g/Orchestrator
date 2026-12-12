@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, ConfigDict, Field, model_validator
 
+from orchestrator.domain.intake import Digest, IssueContentRule
 from orchestrator.domain.runner import Contract
 
 Role = Literal["DEV", "REV", "SUP"]
@@ -53,6 +54,12 @@ class ApprovedManifest(AuthorizationContract):
     policy_revision: str = Field(min_length=1, max_length=100)
     routing_configuration_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     planning_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    issue_content_rule: IssueContentRule | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    issue_content_snapshot_sha256: Digest | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     total_time_budget_seconds: float | None = Field(
         default=None, strict=True, gt=0, allow_inf_nan=False
     )
@@ -65,6 +72,8 @@ class ApprovedManifest(AuthorizationContract):
 
     @model_validator(mode="after")
     def valid_manifest(self) -> "ApprovedManifest":
+        if (self.issue_content_rule is None) != (self.issue_content_snapshot_sha256 is None):
+            raise ValueError("the issue content rule and snapshot must be bound together")
         if self.not_before >= self.expires_at or self.approved_at >= self.expires_at:
             raise ValueError("invalid approval window")
         if any(not self.not_before < t.deadline <= self.expires_at for t in self.tasks):

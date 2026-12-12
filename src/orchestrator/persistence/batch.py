@@ -8,7 +8,7 @@ from sqlalchemy import Connection, Engine, insert, select, text, update
 from orchestrator.application.github import REQUIRED_JOBS
 from orchestrator.application.policy_packets import pin_batch
 from orchestrator.domain.authorization import ApprovedManifest
-from orchestrator.domain.batch import BatchRejected, BatchRun, BatchTargetGuard
+from orchestrator.domain.batch import BatchNotFound, BatchRejected, BatchRun, BatchTargetGuard
 from orchestrator.domain.intake import ManifestReference
 from orchestrator.domain.integration_completion import IntegrationRecord
 from orchestrator.domain.jobs import CheckpointSpec, JobRecord, JobSpec, QueueUnavailable
@@ -52,7 +52,7 @@ class PostgresBatchStore:
             select(batch_runs.c.payload).where(batch_runs.c.batch_id == batch_id).with_for_update()
         )
         if raw is None:
-            raise BatchRejected("unknown batch")
+            raise BatchNotFound("unknown batch")
         return BatchRun.model_validate(raw)
 
     @staticmethod
@@ -198,6 +198,7 @@ class PostgresBatchStore:
 
     def acknowledge_sync(self, batch_id: UUID, version: int, issue_id: str) -> BatchRun:
         with queue_transaction(self.engine) as c:
+            self._lock_control(c, batch_id)
             m, _ = self._authority(c, batch_id)
             run = self._get(c, batch_id)
             self._bound(run, m, version)

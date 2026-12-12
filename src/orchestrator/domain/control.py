@@ -13,6 +13,7 @@ from orchestrator.domain.intake import (
     Digest,
     IntakeContract,
     IntakeTask,
+    IssueContentRule,
     ManifestReference,
     require_unique,
 )
@@ -54,6 +55,9 @@ class ManifestDraft(IntakeContract):
     incremental_api_budget: Literal[0] = 0
     quota_reserve_percent: Literal[3] = 3
     supervisor_plan: SupervisorPlan | None = None
+    issue_content_rule: IssueContentRule | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def unique_tasks(self) -> "ManifestDraft":

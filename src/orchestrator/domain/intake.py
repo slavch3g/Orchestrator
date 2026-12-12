@@ -10,6 +10,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 ORCHESTRATOR_PROJECT = UUID("3d39f6ee-a82d-45c8-bbab-541b3bbc93b6")
 ORCHESTRATOR_REPOSITORY = "slavch3g/Orchestrator"
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+IssueContentRule = Literal["requirements-v1"]
+REQUIREMENTS_V1: IssueContentRule = "requirements-v1"
 Identifier = Annotated[str, Field(pattern=r"^LLM-[1-9][0-9]*$")]
 
 
@@ -57,10 +59,17 @@ def issue_content_digest(issue: LinearIssue) -> str:
     return acceptance_content_digest(issue.title, issue.description)
 
 
-def acceptance_content_digest(title: str, description: str) -> str:
+def acceptance_content_digest(
+    title: str, description: str, *, rule: IssueContentRule | None = None
+) -> str:
     """Shared exact-content algorithm; managed synchronization text is included."""
+    content = {"title": title, "description": description}
+    if rule == REQUIREMENTS_V1:
+        content["rule"] = rule
+    elif rule is not None:
+        raise ValueError("unrecognized issue content rule")
     value = json.dumps(
-        {"title": title, "description": description},
+        content,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -108,6 +117,7 @@ class IntakeManifest(IntakeContract):
     mode: Literal["supervised", "autonomous"]
     tasks: tuple[IntakeTask, ...] = Field(min_length=1, max_length=100)
     backlog_discovery: bool = False
+    issue_content_rule: IssueContentRule | None = None
 
     @model_validator(mode="after")
     def consistent_snapshot(self) -> "IntakeManifest":

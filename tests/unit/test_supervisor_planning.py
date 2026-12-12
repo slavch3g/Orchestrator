@@ -20,7 +20,7 @@ from orchestrator.application.supervisor import (
 from orchestrator.control.hosted import create_hosted_app
 from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.control import ControlCommand, ManifestDraft
-from orchestrator.domain.intake import IntakeTask, LinearIssue
+from orchestrator.domain.intake import REQUIREMENTS_V1, IntakeTask, IssueContentRule, LinearIssue
 from orchestrator.domain.model_capabilities import (
     CapabilityCatalog,
     FounderPreferences,
@@ -120,9 +120,29 @@ class Configuration:
         return self.value
 
 
-def prepared_control(*, base_sha: str = "b" * 40) -> tuple[Context, Configuration, ManifestDraft]:
+def prepared_control(
+    *,
+    base_sha: str = "b" * 40,
+    two_tasks: bool = False,
+    issue_content_rule: IssueContentRule | None = REQUIREMENTS_V1,
+) -> tuple[Context, Configuration, ManifestDraft]:
     request, issues, configuration = scenario()
     request = request.model_copy(update={"base_sha": base_sha})
+    if two_tasks:
+        request = request.model_copy(
+            update={
+                "tasks": tuple(t for t in request.tasks if t.snapshot.issue_id != "LLM-103"),
+                "max_tasks": 2,
+            }
+        )
+        configuration = configuration.model_copy(
+            update={
+                "tasks": tuple(
+                    t for t in configuration.tasks if t.task.identity.identifier != "LLM-103"
+                )
+            }
+        )
+        issues = tuple(i for i in issues if i.identity.identifier != "LLM-103")
     c = Context()
     c.safety.issues = {i.identity.id: i for i in issues}
     c.safety.base_sha = lambda: base_sha  # type: ignore[method-assign]
@@ -130,7 +150,18 @@ def prepared_control(*, base_sha: str = "b" * 40) -> tuple[Context, Configuratio
     c.safety.allowed_models = lambda: frozenset({"gpt-6.1-sol"})  # type: ignore[method-assign]
     source = Configuration(configuration)
     c.service = ControlService(c.store, c.auth, c.safety, lambda: c.now, source)
-    return c, source, plan_evening(request, issues, configuration, load_policy(), NOW)
+    return (
+        c,
+        source,
+        plan_evening(
+            request,
+            issues,
+            configuration,
+            load_policy(),
+            NOW,
+            issue_content_rule=issue_content_rule,
+        ),
+    )
 
 
 def command(action: str, proposal: ManifestDraft, version: int = 0) -> ControlCommand:
@@ -436,6 +467,34 @@ def test_tampered_plan_cannot_be_submitted_even_for_a_new_approval() -> None:
     )
     with pytest.raises(PlanningRejected):
         validate_supervisor_draft(changed, issues, config, load_policy(), NOW)
+
+
+def test_requirements_version_and_every_description_byte_are_approved() -> None:
+    c, source, proposal = prepared_control()
+    assert proposal.issue_content_rule == REQUIREMENTS_V1
+    assert proposal.supervisor_plan is not None
+    issues = tuple(c.safety.issues.values())
+    original = issues[0]
+    annotated = original.model_copy(update={"description": original.description + " "})
+    changed = plan_evening(
+        proposal.supervisor_plan.request,
+        (annotated, *issues[1:]),
+        source.value,
+        load_policy(),
+        NOW,
+    )
+    assert changed.reference() != proposal.reference()
+    assert changed.tasks[0].identity == proposal.tasks[0].identity
+    with pytest.raises(ValidationError):
+        ManifestDraft.model_validate(
+            {**proposal.model_dump(), "issue_content_rule": "unrecognized-v2"}
+        )
+
+
+def test_new_sup_approval_requires_explicit_content_rule() -> None:
+    c, _, historical = prepared_control(issue_content_rule=None)
+    with pytest.raises(ControlDenied, match="explicit requirements content rule"):
+        c.service.execute(c.owner, command("plan", historical))
 
 
 def test_historical_control_draft_digest_is_unchanged() -> None:

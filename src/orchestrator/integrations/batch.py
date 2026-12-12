@@ -37,5 +37,6 @@ class BatchIntakeAuthority:
             expires_at=m.expires_at,
             mode="autonomous",
             tasks=snapshot.manifest.tasks,
+            issue_content_rule=snapshot.manifest.issue_content_rule,
             backlog_discovery=self.backlog_discovery,
         )

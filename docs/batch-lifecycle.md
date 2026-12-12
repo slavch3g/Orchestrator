@@ -142,3 +142,20 @@ same issue and anchor, reject a foreign preparation through both direct reservat
 and coordinator dispatch, compare all affected durable rows before/after rejection,
 and then accept the unchanged preparation for its own batch. Stale revision/hash,
 policy pins and a genuinely superseded current approval are also rejected.
+
+## Advancing past verified execution logs
+
+For a manifest with the `requirements-v1` rule, batch completion verifies the
+Linear grant against the approved task, and verifies the confirmed Done
+projection against the durable integration receipt's exact head, base and
+merge. The coordinator acknowledges the pending update once, with the
+validated local Git ref held throughout synchronization. A restart can retry
+readback without duplicating the remote write, integration, or time holds.
+Dependent task selection requires that acknowledgment and rechecks the
+completed history on the validated new head.
+
+An explicitly composed worker reconnect verifier checks the same current
+batch and approved requirements. It accepts completed issues only with the
+durable integration, acknowledgment and current exact Linear readback.
+Fresh planning remains strict. The control response remains metadata-only,
+and the existing worker, transport and funding gates still apply.

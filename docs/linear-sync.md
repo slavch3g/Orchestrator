@@ -161,16 +161,13 @@ must also validate the current persisted checkpoint generation.
 
 ## LLM-54 acceptance digest contract
 
-Synchronization never rewrites an approved manifest, hash, digest or scope. The
-shared `acceptance_content_digest` retains the exact same SHA-256 canonical
-title/full-description algorithm as LLM-54; managed text is included. The result
-reports the observed digest and `manifest_refresh_required`. That flag remains
-true on idempotent retries until trusted control supplies an explicitly
-founder-approved refreshed manifest and matching digest. A grant permits only
-the scoped evidence write, even if its old acceptance digest is stale; it does
-not permit intake/continuation. Grant refresh alone does not rewrite the managed
-projection, avoiding a refresh loop. An immutable acceptance-section alternative
-is not implemented or authorized here. See [the approved contract](linear-intake.md).
+Synchronization never rewrites an approved manifest, hash, digest or scope.
+For legacy approvals, it reports the observed full-content digest and
+`manifest_refresh_required` until the founder explicitly approves a refreshed
+manifest and matching digest. A grant permits only scoped metadata and cannot
+permit intake or continuation. A grant refresh alone leaves the managed
+projection intact. See the versioned requirements rule below for new SUP
+approvals.
 
 ## Validation and integration
 
@@ -191,3 +188,31 @@ successor of `0001` must be reconciled with the scheduler parent's separate
 migration chain during later authorized integration; preserve both schemas and
 Alembic parity. Overlapping files also include `migrations/env.py` and
 `tests/integration/test_migrations.py`. Diagnostics: `.local/llm-55/`.
+
+## Versioned requirements for SUP approvals
+
+New SUP proposals select `requirements-v1` explicitly. The approval binds
+the exact title and description, including spacing and line breaks. The
+approved draft and scheduler manifest also bind the task identities,
+dependencies and their ordered requirements digests. The existing policy,
+scope, acceptance criteria, budget, revision and expiry pins still apply.
+
+Synchronization may append a managed execution log to the approved description.
+The synchronizer recognizes the suffix only when its bytes match the
+authoritative persisted projection. The checkpoint must belong to the issue,
+and its generation is checked at the conditional write. The original separator
+is removed with the exact suffix, so every outside byte still contributes to
+the requirements digest. Forged, moved, removed, duplicated, stale and
+unregistered logs fail closed. Fresh planning and fresh intake reject managed
+markers. A write requires a current scoped grant, matching requirements,
+and exact remote readback before confirmation. A lost write response is
+recovered from the persisted intent and exact readback. A retry may send the
+write again only if the remote issue is still at the original version. If the
+version advanced and the intended log is absent, synchronization stops.
+
+GitHub preflight still requires current synchronized history and the exact
+independent review and candidate evidence. Publishing Done still requires
+verified merge, remote and local cleanup, and a distinct cleanup record.
+The result continues to report the full observed title and description digest.
+Legacy approvals retain their original canonical hashes and require explicit
+refresh when full content changes. Unknown rule versions are rejected.

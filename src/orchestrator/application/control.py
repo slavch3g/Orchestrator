@@ -5,9 +5,10 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from orchestrator.application.linear_sync import MANAGED_MARKER, requirements_description
 from orchestrator.application.model_routing import RoutingConfigurationSource
 from orchestrator.application.supervisor import prepare_approved_manifest, validate_supervisor_draft
-from orchestrator.domain.authorization import ApprovedManifest
+from orchestrator.domain.authorization import ApprovedManifest, AuthorizationDenied
 from orchestrator.domain.control import (
     Capability,
     ControlCommand,
@@ -20,8 +21,10 @@ from orchestrator.domain.control import (
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
     ORCHESTRATOR_REPOSITORY,
+    REQUIREMENTS_V1,
+    IssueIdentity,
     LinearIssue,
-    issue_content_digest,
+    acceptance_content_digest,
 )
 from orchestrator.domain.policy import PolicyRejected
 from orchestrator.policies import load_policy
@@ -63,6 +66,12 @@ class ControlSafety(Protocol):
     def issue(self, issue_id: UUID) -> LinearIssue | None: ...
 
 
+class WorkerRequirements(Protocol):
+    def verify_worker_requirements(
+        self, draft: ManifestDraft, issues: tuple[LinearIssue, ...]
+    ) -> tuple[tuple[LinearIssue, ...], frozenset[IssueIdentity]]: ...
+
+
 class ControlService:
     def __init__(
         self,
@@ -71,9 +80,11 @@ class ControlService:
         safety: ControlSafety,
         clock: Callable[[], datetime],
         routing_configuration: RoutingConfigurationSource | None = None,
+        worker_requirements: WorkerRequirements | None = None,
     ) -> None:
         self._store, self._authority, self._safety, self._clock = store, authority, safety, clock
         self._routing_configuration = routing_configuration
+        self._worker_requirements = worker_requirements
 
     def _permit(self, principal: Principal, capability: Capability) -> None:
         now = self._clock()
@@ -89,7 +100,7 @@ class ControlService:
         ):
             raise ControlDenied("current scoped capability required")
 
-    def _manifest(self, draft: ManifestDraft) -> None:
+    def _manifest(self, draft: ManifestDraft, *, worker_connect: bool = False) -> None:
         now = self._clock()
         if (
             draft.project_id != ORCHESTRATOR_PROJECT
@@ -100,6 +111,7 @@ class ControlService:
             or not draft.valid_from <= now < draft.expires_at
         ):
             raise ControlDenied("stale/out-of-scope manifest or unsupported policy/model")
+        observed_tasks: dict[UUID, LinearIssue] = {}
         if draft.supervisor_plan is not None:
             configuration = (
                 self._routing_configuration.current(draft.batch_id)
@@ -115,18 +127,38 @@ class ControlService:
             if any(i is None for i in issues):
                 raise ControlDenied("current issue/dependency evidence required")
             try:
+                issue_views = tuple(i for i in issues if i is not None)
+                approved_ids = {t.identity.id for t in draft.tasks}
+                completed: frozenset[IssueIdentity] = frozenset()
+                if worker_connect and draft.issue_content_rule == REQUIREMENTS_V1:
+                    if self._worker_requirements is not None:
+                        issue_views, completed = (
+                            self._worker_requirements.verify_worker_requirements(draft, issue_views)
+                        )
+                    elif any(
+                        i.identity.id in approved_ids
+                        and (
+                            i.state_type == "completed"
+                            or i.state == "Done"
+                            or MANAGED_MARKER in i.description
+                        )
+                        for i in issue_views
+                    ):
+                        raise ControlDenied("trusted worker progress verification unavailable")
+                    observed_tasks = {i.identity.id: i for i in issue_views}
                 validate_supervisor_draft(
                     draft,
-                    tuple(i for i in issues if i is not None),
+                    issue_views,
                     configuration,
                     load_policy(),
                     now,
+                    verified_completed=completed,
                 )
-            except (ValueError, PolicyRejected):
+            except (ValueError, PolicyRejected, AuthorizationDenied):
                 raise ControlDenied("invalid or changed SUP proposal") from None
         preceding = set()
         for task in draft.tasks:
-            issue = self._safety.issue(task.identity.id)
+            issue = observed_tasks.get(task.identity.id) or self._safety.issue(task.identity.id)
             if (
                 task.risk != "low"
                 or task.kind != "ordinary"
@@ -137,7 +169,7 @@ class ControlService:
                 or issue.created_at > now
                 or issue.parent_id is not None
                 or issue.child_ids
-                or issue_content_digest(issue) != task.content_sha256
+                or self._content_digest(draft, issue) != task.content_sha256
                 or set(issue.dependencies) != set(task.dependencies)
             ):
                 raise ControlDenied("unknown/changed issue or unsupported nested/exceptional task")
@@ -158,6 +190,25 @@ class ControlService:
                     raise ControlDenied("dependency readiness required")
             preceding.add(task.identity)
 
+    @staticmethod
+    def _content_digest(draft: ManifestDraft, issue: LinearIssue) -> str:
+        try:
+            description = (
+                requirements_description(issue.description)
+                if draft.issue_content_rule == REQUIREMENTS_V1
+                else issue.description
+            )
+            return acceptance_content_digest(
+                issue.title, description, rule=draft.issue_content_rule
+            )
+        except ValueError:
+            raise ControlDenied("unsupported or unregistered execution log") from None
+
+    @staticmethod
+    def _require_new_sup_content_rule(draft: ManifestDraft) -> None:
+        if draft.supervisor_plan is not None and draft.issue_content_rule != REQUIREMENTS_V1:
+            raise ControlDenied("new SUP approval requires an explicit requirements content rule")
+
     def execute(self, principal: Principal, command: ControlCommand) -> ControlReply:
         self._permit(principal, command.action)
         if (
@@ -175,6 +226,7 @@ class ControlService:
                 raise ControlDenied("stale control version")
             if command.action == "plan":
                 assert command.draft is not None
+                self._require_new_sup_content_rule(command.draft)
                 self._manifest(command.draft)
                 if (
                     current is None
@@ -206,12 +258,13 @@ class ControlService:
                         <= self._clock()
                         < current.manifest.expires_at
                     ):
-                        self._manifest(current.manifest)
+                        self._manifest(current.manifest, worker_connect=True)
                     # No queue/lease/dispatch endpoint is enabled by this ticket.
                     result = current
                 elif command.action == "authorize":
                     if current.state != "planned" or not self._safety.quiescent(command.batch_id()):
                         raise ControlDenied("fresh planned manifest and verified stop required")
+                    self._require_new_sup_content_rule(current.manifest)
                     self._manifest(current.manifest)
                     result = current.model_copy(
                         update={

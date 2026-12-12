@@ -12,15 +12,21 @@ from orchestrator.application.linear_sync import (
     desired_state,
     reconcile_description,
     render_block,
+    requirements_description,
     validate_history,
 )
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
     ORCHESTRATOR_REPOSITORY,
+    REQUIREMENTS_V1,
+    IntakeTask,
+    IssueContentRule,
     IssueIdentity,
+    LinearIssue,
     ManifestReference,
     acceptance_content_digest,
 )
+from orchestrator.domain.integration_completion import MergeProof
 from orchestrator.domain.linear_sync import (
     GENERAL_TEAM,
     AuthorizedIssueProjection,
@@ -51,6 +57,7 @@ class SyncCheckpointStore(Protocol):
         expected: SyncCheckpoint | None,
         *,
         recovery: bool = False,
+        expected_issue_version: str | None = None,
     ) -> SyncCheckpoint: ...
 
     def confirm(self, expected: SyncCheckpoint) -> SyncCheckpoint: ...
@@ -98,7 +105,8 @@ class LinearSyncAdapter:
         if now.tzinfo is None or now.utcoffset() is None:
             raise SyncConflict("timezone-aware current time required")
         if (
-            grant.identity != identity
+            grant.issue_content_rule not in (None, REQUIREMENTS_V1)
+            or grant.identity != identity
             or grant.manifest != manifest
             or grant.project_id != ORCHESTRATOR_PROJECT
             or grant.repository != ORCHESTRATOR_REPOSITORY
@@ -107,6 +115,15 @@ class LinearSyncAdapter:
         ):
             raise SyncConflict("stale, invalid or out-of-scope sync authority")
         return current
+
+    @staticmethod
+    def _require_approval(grant: SyncGrant, task: IntakeTask, rule: IssueContentRule) -> None:
+        if (grant.identity, grant.approved_content_sha256, grant.issue_content_rule) != (
+            task.identity,
+            task.content_sha256,
+            rule,
+        ):
+            raise SyncConflict("sync grant does not match approved issue content")
 
     @staticmethod
     def _validate_issue(issue: LinearSyncView, identity: IssueIdentity) -> None:
@@ -121,14 +138,28 @@ class LinearSyncAdapter:
     def reconcile(self, identity: IssueIdentity, manifest: ManifestReference) -> SyncResult:
         return self._reconcile(identity, manifest, recovery=False)
 
+    def reconcile_completion(
+        self, task: IntakeTask, manifest: ManifestReference, merge: MergeProof
+    ) -> SyncResult:
+        return self._reconcile(task.identity, manifest, recovery=False, completion=(task, merge))
+
     def recover(self, identity: IssueIdentity, manifest: ManifestReference) -> SyncResult:
         """Explicit metadata-only permission; never approves the resulting content digest."""
         return self._reconcile(identity, manifest, recovery=True)
 
     def _reconcile(
-        self, identity: IssueIdentity, manifest: ManifestReference, *, recovery: bool
+        self,
+        identity: IssueIdentity,
+        manifest: ManifestReference,
+        *,
+        recovery: bool,
+        completion: tuple[IntakeTask, MergeProof] | None = None,
     ) -> SyncResult:
         current = self._current(identity, manifest)
+        if completion is not None:
+            task, merge = completion
+            self._require_approval(current.grant, task, REQUIREMENTS_V1)
+            self._verify_completion(current.projection, merge)
         if recovery and not current.grant.allow_recovery:
             raise SyncConflict("explicit current metadata recovery authority required")
         projection = canonical_projection(current.projection)
@@ -140,7 +171,35 @@ class LinearSyncAdapter:
             raise SyncConflict("persisted checkpoint required for recovery")
         if checkpoint is not None and checkpoint.identity != identity:
             raise SyncConflict("checkpoint identity mismatch")
+        requirements_v1 = current.grant.issue_content_rule == REQUIREMENTS_V1
+        if (
+            requirements_v1
+            and acceptance_content_digest(
+                issue.title,
+                requirements_description(issue.description, checkpoint),
+                rule=REQUIREMENTS_V1,
+            )
+            != current.grant.approved_content_sha256
+        ):
+            raise SyncConflict("approved requirements changed; explicit manifest refresh required")
+        if requirements_v1 and checkpoint is not None:
+            if checkpoint.expected_issue_version is None:
+                raise SyncConflict("versioned persisted execution log intent required")
+            if not checkpoint.confirmed:
+                already_written = render_block(checkpoint.projection) in issue.description
+                unchanged_version = checkpoint.expected_issue_version == issue.version
+                # A missing intended block is safe to retry only on the exact
+                # original issue version. A readback of that block must be newer.
+                if unchanged_version != (not already_written):
+                    raise SyncConflict("execution log changed while write outcome was uncertain")
         catalog = self._client.phase_catalog()
+        if (
+            completion is not None
+            and checkpoint is not None
+            and checkpoint.confirmed
+            and checkpoint.projection == projection
+        ):
+            self._verify_phase(issue, projection, catalog)
         excluded = {label.id for label in catalog.labels} | set(catalog.retired_phase_ids)
         labels = set(issue.label_ids) - excluded
         if phase is not None:
@@ -163,6 +222,8 @@ class LinearSyncAdapter:
             and not checkpoint.confirmed
             and render_block(checkpoint.projection) in issue.description
         ):
+            if requirements_v1:
+                self._verify_phase(issue, checkpoint.projection, catalog)
             checkpoint = self._checkpoints.confirm(checkpoint)
         if changed:
             checkpoint = self._checkpoints.prepare(
@@ -171,6 +232,7 @@ class LinearSyncAdapter:
                 hashlib.sha256(issue.description.encode()).hexdigest(),
                 checkpoint,
                 recovery=recovery,
+                expected_issue_version=issue.version if requirements_v1 else None,
             )
             projection_digest = hashlib.sha256(projection.model_dump_json().encode()).hexdigest()
             canonical = json.dumps(
@@ -215,6 +277,12 @@ class LinearSyncAdapter:
                 raise SyncConflict("Linear write readback mismatch; reconcile before retry")
             if self._client.phase_catalog() != catalog:
                 raise SyncConflict("phase catalog changed at write; reconcile before retry")
+            if requirements_v1 and (
+                observed.version == issue.version or self._current(identity, manifest) != current
+            ):
+                raise SyncConflict(
+                    "sync version or authority changed at write; reconcile before retry"
+                )
             self._checkpoints.confirm(checkpoint)
         digest = acceptance_content_digest(issue.title, description)
         return SyncResult(
@@ -222,17 +290,99 @@ class LinearSyncAdapter:
             status=status,
             phase=phase,
             observed_content_sha256=digest,
-            manifest_refresh_required=digest != current.grant.approved_content_sha256,
+            manifest_refresh_required=(
+                not requirements_v1 and digest != current.grant.approved_content_sha256
+            ),
         )
 
     def verify_synchronized(
         self, identity: IssueIdentity, manifest: ManifestReference
     ) -> AuthorizedIssueProjection:
         """Read-only integration gate; no cached mirror or implicit refresh."""
+        current, _, _ = self._verified_readback(identity, manifest)
+        return current
+
+    def verify_synchronized_result(
+        self, identity: IssueIdentity, manifest: ManifestReference
+    ) -> SyncResult:
+        """Return the full observed content digest after the exact readback gate."""
+        current, issue, _ = self._verified_readback(identity, manifest)
+        status, phase = desired_state(current.projection)
+        return SyncResult(
+            changed=False,
+            status=status,
+            phase=phase,
+            observed_content_sha256=acceptance_content_digest(issue.title, issue.description),
+            manifest_refresh_required=False,
+        )
+
+    @staticmethod
+    def _verify_phase(
+        issue: LinearSyncView, projection: IssueProjection, catalog: PhaseCatalog
+    ) -> None:
+        status, phase = desired_state(projection)
+        managed_labels = {label.id for label in catalog.labels} | set(catalog.retired_phase_ids)
+        expected = {label.id for label in catalog.labels if label.name == phase}
+        if issue.status != status or set(issue.label_ids) & managed_labels != expected:
+            raise SyncConflict("verified execution log status or phase readback changed")
+
+    def verify_completed_requirements(
+        self,
+        task: IntakeTask,
+        manifest: ManifestReference,
+        *,
+        merge: MergeProof,
+        expected_issue: LinearIssue | None = None,
+    ) -> str:
+        current, requirements = self._verified_task_readback(task, manifest, expected_issue)
+        self._verify_completion(current.projection, merge)
+        return requirements
+
+    @staticmethod
+    def _verify_completion(projection: IssueProjection, merge: MergeProof) -> None:
+        proof = projection.integration
+        if (
+            proof is None
+            or desired_state(projection) != ("Done", None)
+            or (proof.head_sha, proof.base_sha, proof.merge_sha)
+            != (merge.head, merge.base, merge.merge_sha)
+        ):
+            raise SyncConflict("verified exact integration and cleanup projection required")
+
+    def verify_active_requirements(
+        self, task: IntakeTask, manifest: ManifestReference, expected_issue: LinearIssue
+    ) -> str:
+        if self._checkpoints.read(task.identity) is None:
+            # Fresh selected work still goes through the full requirements hash.
+            return requirements_description(expected_issue.description)
+        return self._verified_task_readback(task, manifest, expected_issue)[1]
+
+    def _verified_task_readback(
+        self, task: IntakeTask, manifest: ManifestReference, expected_issue: LinearIssue | None
+    ) -> tuple[AuthorizedIssueProjection, str]:
+        current, observed, requirements = self._verified_readback(task.identity, manifest)
+        self._require_approval(current.grant, task, REQUIREMENTS_V1)
+        if expected_issue is not None and (
+            observed.identity,
+            observed.title,
+            observed.description,
+            observed.status,
+        ) != (
+            expected_issue.identity,
+            expected_issue.title,
+            expected_issue.description,
+            expected_issue.state,
+        ):
+            raise SyncConflict("inconsistent completed issue readback")
+        return current, requirements
+
+    def _verified_readback(
+        self, identity: IssueIdentity, manifest: ManifestReference
+    ) -> tuple[AuthorizedIssueProjection, LinearSyncView, str]:
         current = self._current(identity, manifest)
         projection = canonical_projection(current.projection)
         checkpoint = self._checkpoints.read(identity)
-        if checkpoint is None or not checkpoint.confirmed:
+        if checkpoint is None or checkpoint.identity != identity or not checkpoint.confirmed:
             raise SyncConflict("confirmed persisted synchronization required before integration")
         validate_history(checkpoint.projection, projection)
         if checkpoint.projection != projection:
@@ -240,14 +390,27 @@ class LinearSyncAdapter:
         issue = self._client.issue(identity)
         self._validate_issue(issue, identity)
         reconcile_description(issue.description, projection, checkpoint=checkpoint)
+        rule = current.grant.issue_content_rule
+        requirements = issue.description
+        catalog = None
+        if rule == REQUIREMENTS_V1:
+            if (
+                checkpoint.expected_issue_version is None
+                or checkpoint.expected_issue_version == issue.version
+            ):
+                raise SyncConflict("versioned execution log write readback required")
+            requirements = requirements_description(issue.description, checkpoint)
+            catalog = self._client.phase_catalog()
+            self._verify_phase(issue, projection, catalog)
         if (
-            acceptance_content_digest(issue.title, issue.description)
+            acceptance_content_digest(issue.title, requirements, rule=rule)
             != current.grant.approved_content_sha256
         ):
             raise SyncConflict("explicit approved manifest refresh required before integration")
         if (
             self._current(identity, manifest) != current
             or self._checkpoints.read(identity) != checkpoint
+            or (catalog is not None and self._client.phase_catalog() != catalog)
         ):
             raise SyncConflict("synchronization authority/checkpoint changed during verification")
-        return current
+        return current, issue, requirements
