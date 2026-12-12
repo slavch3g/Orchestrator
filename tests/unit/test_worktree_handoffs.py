@@ -162,6 +162,7 @@ class Harness:
         mode: Literal["supervised", "autonomous"] = "supervised",
         target: str = "llm-13-orchestration",
         nested: bool = True,
+        batch_id: UUID | None = None,
     ) -> None:
         self.repo = root / "repository"
         self.repo.mkdir()
@@ -190,7 +191,11 @@ class Harness:
             risk="low",
             parent_issue_id="LLM-13" if nested else None,
         )
-        m = manifest(base_sha=self.base, policy_revision=self.policy.manifest_reference)
+        m = manifest(
+            base_sha=self.base,
+            policy_revision=self.policy.manifest_reference,
+            batch_id=batch_id or uuid4(),
+        )
         self.manifest = m.model_copy(
             update={
                 "tasks": tuple(
@@ -761,7 +766,10 @@ def test_autonomous_flat_batch_allowed_but_supervised_or_nested_routing_not_infe
 ) -> None:
     good = tmp_path / "good"
     good.mkdir()
-    h = Harness(good, mode="autonomous", target="batch/test", nested=False)
+    batch_id = uuid4()
+    h = Harness(
+        good, mode="autonomous", target=f"batch/{batch_id}", nested=False, batch_id=batch_id
+    )
     assert Path(h.service.prepare(h.context()).path).exists()
     bad = tmp_path / "bad"
     bad.mkdir()

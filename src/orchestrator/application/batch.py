@@ -1,6 +1,6 @@
 """Explicit batch coordination through existing LLM-13 and LLM-15 gates only."""
 
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -14,6 +14,7 @@ from orchestrator.domain.jobs import CheckpointSpec, JobRecord
 from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
 from orchestrator.domain.scheduler import BoundaryEvidence
 from orchestrator.domain.supervisor import SupervisorPlan
+from orchestrator.integrations.git_batch import GitBatchStartup
 from orchestrator.integrations.linear_intake import IntakeRejected, LinearIntakeAdapter
 from orchestrator.integrations.linear_sync import LinearSyncAdapter
 
@@ -36,7 +37,9 @@ class BatchStore(Protocol):
         seconds: float,
         target_guard: BatchTargetGuard,
     ) -> JobRecord: ...
-    def reserve(self, batch_id: UUID, intent: PreparationIntent) -> BatchRun: ...
+    def reserve(
+        self, batch_id: UUID, intent: PreparationIntent, *, startup: GitBatchStartup | None = None
+    ) -> BatchRun: ...
     def integration(self, operation: UUID) -> IntegrationRecord: ...
     def complete(
         self,
@@ -55,6 +58,9 @@ class BatchStore(Protocol):
 class BatchBranches(Protocol):
     def ensure(self, branch: str, anchor: str) -> str: ...
     def head(self, branch: str) -> str: ...
+    def guard_startup(
+        self, batch_id: UUID, expected: str, attempt_id: UUID
+    ) -> AbstractContextManager[GitBatchStartup]: ...
     def guard_head(self, branch: str, expected: str) -> AbstractContextManager[None]:
         """Verify and hold the exact target until the guarded operation finishes."""
         ...
@@ -156,16 +162,15 @@ class BatchCoordinator:
         _, _, run = self.store.context(batch_id)
         self._head(run)
         intent = self.lifecycle.store.get_preparation(attempt_id)
-        with ExitStack() as guard:
-            guard.enter_context(self.branches.guard_head(run.branch, run.head_sha))
-            # Commit the permanent hold before any external startup action.
-            reserved = self.store.reserve(batch_id, intent)
-            try:
-                return await self.lifecycle.dispatch_prepared(
-                    attempt_id, evidence, on_registered=guard.close
-                )
-            except Exception:
-                guard.close()
+        reserved = None
+        try:
+            with self.branches.guard_startup(batch_id, run.head_sha, attempt_id) as startup:
+                self.lifecycle.require_startup(intent, startup, before_reservation=True)
+                # Commit the permanent hold before any external startup action.
+                reserved = self.store.reserve(batch_id, intent, startup=startup)
+                return await self.lifecycle.dispatch_prepared(attempt_id, evidence, startup=startup)
+        except Exception:
+            if reserved is not None:
                 # Unknown external outcomes keep the task and full time hold. The
                 # existing lifecycle/lease verifier owns process stop and recovery.
                 self.store.checkpoint(
@@ -174,7 +179,7 @@ class BatchCoordinator:
                     None,
                     "dispatch requires existing lifecycle reconciliation",
                 )
-                raise
+            raise
 
     def complete(self, batch_id: UUID, operation: UUID) -> BatchRun:
         _, _, run = self.store.context(batch_id)

@@ -54,9 +54,21 @@ Replays are denied even after restart or lost external acknowledgment. The call
 uses `CorrectionLifecycle.dispatch_prepared`, retaining
 the existing singleton lease, preparation fencing, shared correction counter,
 current authorization, quota, quality, funding and original monotonic deadline.
-The lifecycle requires guarded startup for autonomous preparations. The scheduler
-checks the guarded startup path and reserved time for batch attempts. Unknown
-outcomes retain the selected issue and full time hold for existing stop/recovery.
+LLM-88 binds that startup lock to the canonical local repository, the exact
+`batch/<approved UUID>` ref, its integration commit and the prepared attempt.
+Worktree preparation checks the exact batch target and direct ref before creating
+a worktree. This applies to REV even though it checks out the DEV candidate.
+The existing Git adapter issues single-use ownership through the prepared Git
+transaction. The batch store confirms the fresh reservation on that same ownership
+object after commit. A released, terminated or reacquired lock cannot use a prior
+time hold to consume a preparation.
+
+Lifecycle and scheduler startup verify the active transaction and bound scope.
+The scheduler also checks the prepared worktree's Git repository and uses the
+registration port installed by the lifecycle. It releases the lock on the event
+loop after that port returns from durable registration. Unknown outcomes retain
+the selected issue and full time hold for existing stop/recovery. The guard covers
+the local authoritative ref and standard Git writers.
 
 Aggregate time is read from the exact current trusted approved manifest. Missing,
 expired, revoked, changed or unverifiable authority defers execution. Reservation

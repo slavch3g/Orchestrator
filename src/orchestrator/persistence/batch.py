@@ -14,6 +14,7 @@ from orchestrator.domain.integration_completion import IntegrationRecord
 from orchestrator.domain.jobs import CheckpointSpec, JobRecord, JobSpec
 from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
 from orchestrator.domain.supervisor import SupervisorPlan
+from orchestrator.integrations.git_batch import GitBatchStartup
 from orchestrator.persistence.batch_authority import (
     approved_plan,
     current_manifest,
@@ -257,7 +258,9 @@ class PostgresBatchStore:
             )
             return PostgresJobQueue.enqueue_in_transaction(c, spec, reuse_available_at=True)
 
-    def reserve(self, batch_id: UUID, intent: PreparationIntent) -> BatchRun:
+    def reserve(
+        self, batch_id: UUID, intent: PreparationIntent, *, startup: GitBatchStartup | None = None
+    ) -> BatchRun:
         intent = PreparationIntent.model_validate(intent.model_dump())
         with queue_transaction(self.engine) as c:
             m, plan = self._authority(c, batch_id)
@@ -317,15 +320,20 @@ class PostgresBatchStore:
                 )
             ):
                 raise BatchRejected("attempt intent already consumed; never redispatch")
+            attempt_id = intent.lease_identity.attempt_id
+            if startup is not None:
+                if type(startup) is not GitBatchStartup:
+                    raise BatchRejected("batch_target_guard_required_at_reservation")
+                startup.verify(batch_id, run.head_sha, attempt_id)
             c.execute(
                 insert(batch_attempts).values(
-                    attempt_id=intent.lease_identity.attempt_id,
+                    attempt_id=attempt_id,
                     batch_id=batch_id,
                     seconds=seconds,
                     payload=intent.model_dump(mode="json"),
                 )
             )
-            return self._save(
+            reserved = self._save(
                 c,
                 run,
                 run.model_copy(
@@ -336,6 +344,9 @@ class PostgresBatchStore:
                 ),
                 uuid4(),
             )
+        if startup is not None:
+            startup._confirm_reservation(batch_id, reserved.head_sha, attempt_id)
+        return reserved
 
     def complete(
         self,

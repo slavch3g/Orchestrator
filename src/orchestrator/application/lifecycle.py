@@ -1,12 +1,12 @@
 """Bounded DEV/CI/independent REV progression; no activation, merge or agent API."""
 
-from collections.abc import Callable
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from orchestrator.application.leases import StopVerifier
 from orchestrator.application.scheduler import Scheduler, request_hash
 from orchestrator.application.worktree_handoffs import PacketContext, WorktreeHandoffs
+from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.handoffs import (
     DEVRecord,
     EvidenceReference,
@@ -14,7 +14,7 @@ from orchestrator.domain.handoffs import (
     SessionRecord,
     WorktreeRecord,
 )
-from orchestrator.domain.jobs import CheckpointSpec
+from orchestrator.domain.jobs import CheckpointSpec, LeaseIdentity
 from orchestrator.domain.lifecycle import (
     CIEvidence,
     Lifecycle,
@@ -25,6 +25,7 @@ from orchestrator.domain.lifecycle import (
 from orchestrator.domain.policy import content_hash
 from orchestrator.domain.runner import ExecutionRequest
 from orchestrator.domain.scheduler import BoundaryEvidence
+from orchestrator.integrations.git_batch import GitBatchStartup
 
 
 class LifecycleStore(Protocol):
@@ -64,6 +65,7 @@ class CorrectionLifecycle:
         self._consumed: set[UUID] = set()
         self.scheduler.review_binding = self._review_binding
         self.scheduler.dispatch_guard = self._dispatch_guard
+        self.scheduler.register_batch_startup = self._register_started
 
     def _load(self, lifecycle_id: UUID, version: int) -> Lifecycle:
         value = self.store.get(lifecycle_id)
@@ -151,11 +153,41 @@ class CorrectionLifecycle:
         self._prepared[request.attempt_id] = context
         return worktree
 
-    def begin_dispatch(self, attempt_id: UUID) -> ExecutionRequest:
+    def require_startup(
+        self,
+        intent: PreparationIntent,
+        startup: GitBatchStartup | None,
+        *,
+        before_reservation: bool = False,
+    ) -> None:
+        packet = intent.packet
+        if packet.task_data.mode != "autonomous":
+            if startup is not None:
+                raise LifecycleRejected("unexpected_batch_target_guard")
+            return
+        self.handoffs.require_batch_target(packet)
+        if type(startup) is not GitBatchStartup:
+            raise LifecycleRejected("batch_target_guard_required_at_dispatch")
+        try:
+            startup.verify(
+                packet.attempt.policy_pin.batch_id,
+                packet.base_sha,
+                intent.lease_identity.attempt_id,
+                repository=self.handoffs.worktrees.repository,
+            )
+            if not before_reservation:
+                startup.require_reservation()
+        except BatchRejected as exc:
+            raise LifecycleRejected(str(exc)) from exc
+
+    def begin_dispatch(
+        self, attempt_id: UUID, *, startup: GitBatchStartup | None = None
+    ) -> ExecutionRequest:
         intent = self.store.get_preparation(attempt_id)
         context = self._prepared.get(attempt_id)
         if intent.phase != "prepared" or context is None:
             raise LifecycleRejected("preparation_consumed_or_restart_reconciliation_required")
+        self.require_startup(intent, startup)
         request = self.handoffs.execution_request(context, intent.worktree)
         if (
             request_hash(request) != intent.request_hash
@@ -174,6 +206,7 @@ class CorrectionLifecycle:
             ):
                 raise LifecycleRejected("CI_changed_before_dispatch")
             self._dev_receipt(old)
+        self.require_startup(intent, startup)
         self.store.consume_preparation(intent)
         self._consumed.add(attempt_id)
         return request
@@ -195,7 +228,12 @@ class CorrectionLifecycle:
                 )
         return self.handoffs.authenticates_review(identity, request)
 
-    def _dispatch_guard(self, identity: Any, request: ExecutionRequest) -> None:
+    def _dispatch_guard(
+        self,
+        identity: LeaseIdentity,
+        request: ExecutionRequest,
+        startup: GitBatchStartup | None = None,
+    ) -> None:
         intent = self.store.get_preparation(identity.attempt_id)
         context = self._prepared.get(identity.attempt_id)
         if (
@@ -206,6 +244,7 @@ class CorrectionLifecycle:
             or identity.attempt_id not in self._consumed
         ):
             raise LifecycleRejected("consumed_preparation_required_at_dispatch")
+        self.require_startup(intent, startup)
         self.handoffs._current(context)
         if intent.packet.attempt.role == "REV" and not self._review_binding(identity, request):
             raise LifecycleRejected("CI_or_target_changed_at_dispatch")
@@ -223,35 +262,32 @@ class CorrectionLifecycle:
         ):
             self.scheduler.leases.require_reconciliation(intent.lease_identity, "control_restart")
 
+    def _register_started(self, handle: Any, startup: GitBatchStartup | None = None) -> None:
+        attempt_id = handle.request.attempt_id
+        intent = self.store.get_preparation(attempt_id)
+        self.require_startup(intent, startup)
+        self.handoffs.bind_runner(self._prepared[attempt_id], intent.worktree, handle)
+        if intent.packet.attempt.role == "DEV":
+            self.start_dev(intent.lifecycle_id, uuid4(), handle, version=intent.lifecycle_version)
+        else:
+            self.start_rev(intent.lifecycle_id, intent.lifecycle_version, uuid4(), handle)
+
     async def dispatch_prepared(
         self,
         attempt_id: UUID,
         evidence: BoundaryEvidence,
         *,
-        on_registered: Callable[[], None] | None = None,
+        startup: GitBatchStartup | None = None,
     ) -> Any:
         intent = self.store.get_preparation(attempt_id)
-        if intent.packet.task_data.mode == "autonomous" and on_registered is None:
-            raise LifecycleRejected("batch_target_guard_required_at_dispatch")
-        request = self.begin_dispatch(attempt_id)
-        context = self._prepared[attempt_id]
-
-        def register(handle: Any) -> None:
-            self.handoffs.bind_runner(context, intent.worktree, handle)
-            if intent.packet.attempt.role == "DEV":
-                self.start_dev(
-                    intent.lifecycle_id, uuid4(), handle, version=intent.lifecycle_version
-                )
-            else:
-                self.start_rev(intent.lifecycle_id, intent.lifecycle_version, uuid4(), handle)
-
+        request = self.begin_dispatch(attempt_id, startup=startup)
         try:
             return await self.scheduler.dispatch(
                 intent.lease_identity,
                 request,
                 evidence,
-                on_started=register,
-                on_registered=on_registered,
+                on_started=self._register_started if startup is None else None,
+                startup=startup,
             )
         finally:
             saved = self.store.get_preparation(attempt_id)

@@ -81,10 +81,18 @@ class GitWorktrees:
             raise HandoffRejected("repository_identity_mismatch")
         if self._git(self.repository, "rev-parse", "--show-toplevel") != str(self.repository):
             raise HandoffRejected("repository_root_mismatch")
-        if (
-            self._git(self.repository, "rev-parse", "refs/heads/" + self.integration_branch)
-            != self.integration_sha
-        ):
+        ref = "refs/heads/" + self.integration_branch
+        if self.integration_branch.startswith("batch/"):
+            observed = self._git(
+                self.repository,
+                "for-each-ref",
+                "--format=%(objectname):%(objecttype):%(symref)",
+                ref,
+            )
+            expected = f"{self.integration_sha}:commit:"
+        else:
+            observed, expected = self._git(self.repository, "rev-parse", ref), self.integration_sha
+        if observed != expected:
             raise HandoffRejected("authorized_integration_head_changed")
 
     def _path(self, issue: str, role: str, attempt: UUID) -> Path:

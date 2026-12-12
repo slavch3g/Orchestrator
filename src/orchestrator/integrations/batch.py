@@ -1,14 +1,10 @@
-"""Scoped existing-intake projection and explicit local Git branch adapter."""
+"""Scoped existing-intake projection and local batch Git adapter export."""
 
-import subprocess
-from collections.abc import Iterator
-from contextlib import contextmanager
-from pathlib import Path
-from select import select
 from uuid import UUID
 
 from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.intake import ORCHESTRATOR_PROJECT, IntakeManifest
+from orchestrator.integrations.git_batch import GitBatchBranches as GitBatchBranches
 from orchestrator.persistence.batch import PostgresBatchStore
 
 
@@ -43,109 +39,3 @@ class BatchIntakeAuthority:
             tasks=snapshot.manifest.tasks,
             backlog_discovery=self.backlog_discovery,
         )
-
-
-class GitBatchBranches:
-    def __init__(self, repository: Path) -> None:
-        self.repository = repository.resolve()
-
-    def _git(self, *args: str) -> str:
-        result = subprocess.run(
-            ["git", "-C", str(self.repository), *args], capture_output=True, text=True, timeout=15
-        )
-        if result.returncode:
-            raise BatchRejected("scoped Git batch operation failed")
-        return result.stdout.strip()
-
-    @staticmethod
-    def _branch(branch: str) -> None:
-        if not branch.startswith("batch/") or str(UUID(branch[6:])) != branch[6:]:
-            raise BatchRejected("exact UUID batch branch required")
-
-    def head(self, branch: str) -> str:
-        self._branch(branch)
-        self._repository()
-        return self._git("rev-parse", "refs/heads/" + branch)
-
-    def _repository(self) -> None:
-        if self._git("remote", "get-url", "origin") not in {
-            "https://github.com/slavch3g/Orchestrator.git",
-            "git@github.com:slavch3g/Orchestrator.git",
-        }:
-            raise BatchRejected("unsupported repository")
-
-    def ensure(self, branch: str, anchor: str) -> str:
-        self._branch(branch)
-        if len(anchor) != 40 or any(c not in "0123456789abcdef" for c in anchor):
-            raise BatchRejected("exact commit required")
-        self._repository()
-        # Conditional local creation; a retry after lost acknowledgment only
-        # accepts the identical branch/base. Never move an existing ref.
-        subprocess.run(
-            ["git", "-C", str(self.repository), "branch", branch, anchor],
-            capture_output=True,
-            timeout=15,
-        )
-        head = self.head(branch)
-        if head != anchor:
-            raise BatchRejected("existing batch branch differs from approved anchor")
-        return head
-
-    @contextmanager
-    def guard_head(self, branch: str, expected: str) -> Iterator[None]:
-        self._branch(branch)
-        self._repository()
-        if len(expected) != 40 or any(c not in "0123456789abcdef" for c in expected):
-            raise BatchRejected("exact commit required")
-        ref = "refs/heads/" + branch
-        # A verify-only transaction takes Git's normal writer lock at prepare.
-        # It never updates the ref. Fail fast when a Git-first operation holds
-        # the lock and a competing batch transaction already holds DB locks.
-        with subprocess.Popen(
-            [
-                "git",
-                "-C",
-                str(self.repository),
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.filesRefLockTimeout=0",
-                "-c",
-                "core.packedRefsTimeout=0",
-                "update-ref",
-                "--stdin",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        ) as process:
-            assert process.stdin is not None and process.stdout is not None
-            try:
-                try:
-                    process.stdin.write(
-                        f"start\noption no-deref\nverify {ref} {expected}\nprepare\n".encode()
-                    )
-                    for ack in (b"start: ok\n", b"prepare: ok\n"):
-                        if not select([process.stdout], [], [], 5)[0] or (
-                            process.stdout.readline() != ack
-                        ):
-                            raise BatchRejected("cannot lock exact current batch target")
-                    if (
-                        self._git("for-each-ref", "--format=%(objecttype) %(symref)", ref)
-                        != "commit"
-                    ):
-                        raise BatchRejected("batch target must be a direct commit ref")
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    raise BatchRejected("cannot verify exact current batch target") from exc
-                yield
-            finally:
-                try:
-                    process.communicate(b"abort\n", timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.terminate()
-                    try:
-                        process.communicate(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.communicate()
