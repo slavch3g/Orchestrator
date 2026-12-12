@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, select, text
 
 from orchestrator.application.authorization import require_manifest_policy
 from orchestrator.application.github import REQUIRED_JOBS
@@ -74,6 +74,10 @@ def current_manifest(connection: Connection, batch_id: UUID) -> ApprovedManifest
 def run_base(
     connection: Connection, manifest: ApprovedManifest, issue_id: str
 ) -> DispatchBaseProof | None:
+    if connection.scalar(text("SELECT to_regclass('orchestration.supervisor_batches')")) is None:
+        if manifest.planning_hash is not None:
+            raise AuthorizationDenied("SUP batch schema unavailable")
+        return None  # Explicit old-schema migration compatibility; exact anchor only.
     raw = connection.scalar(
         select(batch_runs.c.payload)
         .where(batch_runs.c.batch_id == manifest.batch_id)
@@ -110,6 +114,8 @@ def run_base(
 def reservation(
     connection: Connection, batch_id: UUID, attempt_id: UUID
 ) -> tuple[bool | None, float | None]:
+    if connection.scalar(text("SELECT to_regclass('orchestration.supervisor_batches')")) is None:
+        return None, None
     if (
         connection.scalar(select(batch_runs.c.batch_id).where(batch_runs.c.batch_id == batch_id))
         is None
