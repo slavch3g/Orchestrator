@@ -181,12 +181,18 @@ class Scheduler:
         return JobClaim(job=job, attempt=attempt)
 
     def _evaluate(
-        self, claim: JobClaim, request: ExecutionRequest, evidence: BoundaryEvidence
+        self,
+        claim: JobClaim,
+        request: ExecutionRequest,
+        evidence: BoundaryEvidence,
+        unguarded_dispatch: bool = False,
     ) -> tuple[tuple[str, ...], FundingAssessment | None, QuotaState | None]:
         evidence = BoundaryEvidence.model_validate(evidence)
         reasons: list[str] = []
         try:
             auth = self.authorization.check_attempt(claim.attempt.identity)
+            if auth.batch_reserved is not None and unguarded_dispatch:
+                reasons.append("batch_target_guard_required_at_dispatch")
             if auth.batch_reserved is False or (
                 auth.batch_reserved is True
                 and (
@@ -354,6 +360,7 @@ class Scheduler:
         *,
         resume_from: UUID | None = None,
         on_started: Callable[[Any], None] | None = None,
+        on_registered: Callable[[], None] | None = None,
     ) -> SchedulerEvent:
         started = self.clock.monotonic()
         hard = self._deadline(request)
@@ -372,6 +379,8 @@ class Scheduler:
             )
             raise LeaseRejected("scheduler_resume_requires_verified_new_attempt")
         guard = self.dispatch_guard
+        if on_registered is not None and (guard is None or on_started is None):
+            raise LeaseRejected("lifecycle_registration_callback_required")
         if guard is not None:
             if on_started is None:
                 raise LeaseRejected("lifecycle_registration_callback_required")
@@ -382,7 +391,7 @@ class Scheduler:
                 lambda: self._resume_checkpoint(claim, request, resume_from), hard
             )
         reasons, funding, quota = await self._bounded(
-            lambda: self._evaluate(claim, request, evidence), hard
+            lambda: self._evaluate(claim, request, evidence, on_registered is None), hard
         )
         event = self._event(claim, request, "dispatch", started, reasons, funding, quota)
         saved, created = await self._bounded(lambda: self.journal.record(event), hard)
@@ -412,6 +421,10 @@ class Scheduler:
             )
             if on_started is not None:
                 await self._bounded(lambda: on_started(handle), hard)
+            if on_registered is not None:
+                # The caller owns the startup guard. Release on the event loop
+                # only after the registration transaction returned successfully.
+                on_registered()
         except BaseException:
             if handle is not None and self.runner.owns_handle(handle, request):
                 await self._stop_owned_after_authority_loss(identity, handle, hard)

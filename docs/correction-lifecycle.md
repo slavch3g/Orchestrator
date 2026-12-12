@@ -48,6 +48,9 @@ retaining exact attempt tracking and the unresolved reservation. If invalidation
 commits before the final gate, no runner starts. If it follows that gate, the intent
 and registration/stop path retain ownership for exact-attempt reconciliation; no
 database lock is held across provider I/O.
+Autonomous batch dispatch also requires the startup guard described in the
+[batch contract](batch-lifecycle.md). The scheduler signals the guard owner after
+the registration transaction returns successfully, before entering worker monitoring.
 Even an initial attempt that never registered is durably discoverable by attempt ID
 and lifecycle identity, independently of local Python/controller memory.
 

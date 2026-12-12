@@ -92,3 +92,40 @@ full validation, fresh CI and handoff. Actual model/reasoning remain unknown. Ex
 final head/base, checks, CI, measured correction/rollup effort and independent re-review
 checkpoint are recorded in Linear and
 `/Users/admin/Documents/Orchestrator/.local/evidence/llm-66-correction-a/HANDOFF.md`.
+
+## Correction D1 — 12 December 2026
+
+Georgi authorized one additional supervised DEV attempt after corrections A, B
+and C. The reviewed head was `5b96d1c49e1d19d6cd5d364f158057a2d3eadb47` and the
+authorized parent was `c3db8b82249660bfa89fed03c6ba57c353b7e089`. The exception
+applies to this DEV attempt. The runtime limit and counters retain their existing
+policy.
+
+The original coordinator observed the Git target, then looked up the preparation
+and committed a time reservation without locking the ref. The primary regression
+moves the ref in that interval using disposable Git and real PostgreSQL. At the
+reviewed head, the expected rejection was absent and reservation state changed.
+The corrected coordinator takes the existing verify-only ref lock before the
+reservation and retains it through the scheduler's launch decision and durable
+registration. The scheduler releases it before calling the monitor. The regression
+checks the exact affected rows and that the lifecycle boundary is never called
+for a moved ref.
+
+The startup test attempts standard Git writes at reservation commit, worker startup
+and registration. It tests a competing DB-first enqueue during startup and a
+successful Git write while monitoring is still suspended. Startup success uses a
+local synthetic runner. A separate test exercises the real funding denial and
+quarantine. Other regressions cover missing, symbolic and non-commit refs, guard
+release after startup rejection, exception, timeout and task cancellation, replay
+after restart, and current authority, deadline, preparation and aggregate budget.
+
+Selection can still store ACTIVE after the observed ref moves during intake. The
+stored selection and journal can require reconciliation. Exact-ref validation
+blocks enqueue, preparation and dispatch from progressing on the moved target.
+Revocation after authorized PREPARING intent can leave the single local branch
+at the approved anchor. The current authority check blocks READY and execution.
+Both windows are contained state or local-ref effects. DEV assessed neither as an
+independent integration blocker and recorded them for SUP disposition.
+
+Detailed diagnostics live in `.local/evidence/llm-66-correction-d/` in the shared
+checkout. Linear records the final SHA, validation, CI and measured effort.

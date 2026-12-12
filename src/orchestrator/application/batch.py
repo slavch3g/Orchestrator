@@ -1,6 +1,6 @@
 """Explicit batch coordination through existing LLM-13 and LLM-15 gates only."""
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -156,19 +156,25 @@ class BatchCoordinator:
         _, _, run = self.store.context(batch_id)
         self._head(run)
         intent = self.lifecycle.store.get_preparation(attempt_id)
-        reserved = self.store.reserve(batch_id, intent)  # Permanent intent before external action.
-        try:
-            return await self.lifecycle.dispatch_prepared(attempt_id, evidence)
-        except Exception:
-            # Unknown external outcomes keep the task and full time hold. The
-            # existing lifecycle/lease verifier owns process stop and recovery.
-            self.store.checkpoint(
-                batch_id,
-                reserved.version,
-                None,
-                "dispatch requires existing lifecycle reconciliation",
-            )
-            raise
+        with ExitStack() as guard:
+            guard.enter_context(self.branches.guard_head(run.branch, run.head_sha))
+            # Commit the permanent hold before any external startup action.
+            reserved = self.store.reserve(batch_id, intent)
+            try:
+                return await self.lifecycle.dispatch_prepared(
+                    attempt_id, evidence, on_registered=guard.close
+                )
+            except Exception:
+                guard.close()
+                # Unknown external outcomes keep the task and full time hold. The
+                # existing lifecycle/lease verifier owns process stop and recovery.
+                self.store.checkpoint(
+                    batch_id,
+                    reserved.version,
+                    None,
+                    "dispatch requires existing lifecycle reconciliation",
+                )
+                raise
 
     def complete(self, batch_id: UUID, operation: UUID) -> BatchRun:
         _, _, run = self.store.context(batch_id)

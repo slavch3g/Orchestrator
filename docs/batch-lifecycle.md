@@ -40,13 +40,23 @@ packet, durable preparation, attempt, active lease and fencing token; the saved
 preparation must match exactly. These checks reuse current authorization and
 preparation authority, without adding an approval path. A rejected reservation
 changes neither batch projection, budget, journal, preparation nor queue and cannot
-reach external dispatch. Replays are denied even after restart or lost external
-acknowledgment. The actual call is CorrectionLifecycle.dispatch_prepared, retaining
+reach external dispatch. The coordinator acquires the verify-only Git writer lock
+for the exact direct batch ref and validated commit after reading the preparation
+and before reserving time. An absent, moved, symbolic or unverifiable target aborts
+before the reservation. The same lock covers the reservation commit, the scheduler's
+startup decision and registration of the confirmed runner handle. The scheduler
+releases it after registration returns successfully and before `continue_owned`.
+Rejection, exception, timeout and cancellation unwind the guard. Batch operations
+that already hold database locks fail promptly on Git contention. No database
+transaction spans provider startup or worker monitoring.
+
+Replays are denied even after restart or lost external acknowledgment. The call
+uses `CorrectionLifecycle.dispatch_prepared`, retaining
 the existing singleton lease, preparation fencing, shared correction counter,
 current authorization, quota, quality, funding and original monotonic deadline.
-Direct scheduler dispatch of SUP work also requires the reserved time bound.
-Unknown outcomes retain the selected issue and intent for existing stop/recovery;
-this ticket does not implement LLM-68 monitoring or automatic retries.
+The lifecycle requires guarded startup for autonomous preparations. The scheduler
+checks the guarded startup path and reserved time for batch attempts. Unknown
+outcomes retain the selected issue and full time hold for existing stop/recovery.
 
 Aggregate time is read from the exact current trusted approved manifest. Missing,
 expired, revoked, changed or unverifiable authority defers execution. Reservation

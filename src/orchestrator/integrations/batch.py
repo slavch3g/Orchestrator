@@ -99,7 +99,8 @@ class GitBatchBranches:
             raise BatchRejected("exact commit required")
         ref = "refs/heads/" + branch
         # A verify-only transaction takes Git's normal writer lock at prepare.
-        # It never updates the ref. Keep the process open through the DB commit.
+        # It never updates the ref. Fail fast when a Git-first operation holds
+        # the lock and a competing batch transaction already holds DB locks.
         with subprocess.Popen(
             [
                 "git",
@@ -107,6 +108,10 @@ class GitBatchBranches:
                 str(self.repository),
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "core.filesRefLockTimeout=0",
+                "-c",
+                "core.packedRefsTimeout=0",
                 "update-ref",
                 "--stdin",
             ],

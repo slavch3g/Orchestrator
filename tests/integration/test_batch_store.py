@@ -9,7 +9,8 @@ from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from threading import Barrier
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -21,7 +22,9 @@ from orchestrator.application.batch import BatchCoordinator
 from orchestrator.application.control import ControlService
 from orchestrator.application.lifecycle import CorrectionLifecycle
 from orchestrator.application.policy_packets import compile_packet, pin_batch
+from orchestrator.application.scheduler import Scheduler
 from orchestrator.application.supervisor import plan_evening
+from orchestrator.application.worktree_handoffs import PacketContext, WorktreeHandoffs
 from orchestrator.domain.authorization import AuthorizationDenied
 from orchestrator.domain.batch import BatchRejected, BatchRun
 from orchestrator.domain.handoffs import WorktreeRecord
@@ -31,24 +34,32 @@ from orchestrator.domain.integration_completion import (
     IntegrationRecord,
     MergeProof,
 )
-from orchestrator.domain.jobs import CheckpointSpec, IdempotencyConflict, JobClaim, JobRecord
+from orchestrator.domain.jobs import CheckpointSpec, IdempotencyConflict, JobRecord
 from orchestrator.domain.lifecycle import CIEvidence, LifecycleRejected, PreparationIntent
 from orchestrator.domain.policy import PacketAttempt
-from orchestrator.domain.scheduler import BoundaryEvidence
+from orchestrator.domain.runner import ExecutionRequest
+from orchestrator.domain.scheduler import BoundaryEvidence, SchedulerUnavailable
 from orchestrator.integrations.batch import GitBatchBranches
+from orchestrator.integrations.git_worktrees import GitWorktrees
 from orchestrator.persistence.authorization import PostgresAuthorizationStore
 from orchestrator.persistence.authorization_tables import authorized_attempts
 from orchestrator.persistence.batch import PostgresBatchStore
 from orchestrator.persistence.batch_tables import batch_attempts, batch_events, batch_runs
 from orchestrator.persistence.completion_tables import integrations
 from orchestrator.persistence.control_events import PostgresControlStore, control_events
+from orchestrator.persistence.credits import PostgresCreditStore
 from orchestrator.persistence.job_queue import PostgresJobQueue
+from orchestrator.persistence.leases import PostgresLeaseStore
 from orchestrator.persistence.lifecycle import PostgresLifecycleStore
 from orchestrator.persistence.lifecycle_tables import preparation_events, preparation_intents
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
+from orchestrator.persistence.quota import PostgresQuotaStore
 from orchestrator.persistence.routing import PostgresRoutingAuthority
+from orchestrator.persistence.scheduler import PostgresSchedulerJournal
+from orchestrator.persistence.worktree_records import FileWorktreeRecords
 from orchestrator.policies import load_policy
 from tests.integration.test_job_queue import spec
+from tests.integration.test_lifecycle import OwnedRunner
 from tests.unit import test_control_plane, test_supervisor_planning
 from tests.unit.test_supervisor_planning import command, prepared_control
 from tests.unit.test_worktree_handoffs import git
@@ -77,7 +88,7 @@ class Env:
     def select(self, *eligible: str) -> None:
         self.run = self.store.select(self.id, self.run.version, tuple(eligible), self.run.head_sha)
 
-    def intent(self, seconds: float = 600) -> PreparationIntent:
+    def packet_context(self, seconds: float = 600) -> PacketContext:
         identifier = self.run.active_issue
         assert identifier is not None
         permission = next(
@@ -122,19 +133,20 @@ class Env:
             for t in self.proposal.supervisor_plan.ordered_tasks
             if t.input.snapshot.issue_id == identifier
         )
+        policy = load_policy()
         packet = compile_packet(
-            load_policy(),
-            self.manifest,
-            JobClaim(job=claim.job, attempt=claim.attempt),
-            attempt,
-            task,
-            self.auth.current_time(),
+            policy, self.manifest, claim, attempt, task, self.auth.current_time()
         )
+        return PacketContext(policy, self.manifest, claim, attempt, task, packet, 0)
+
+    def intent(self, seconds: float = 600) -> PreparationIntent:
+        context = self.packet_context(seconds)
+        packet, attempt = context.packet, context.attempt
         now = self.auth.current_time()
         worktree = WorktreeRecord(
             ownership_id=uuid4(),
             repository=self.manifest.repository,
-            issue_id=identifier,
+            issue_id=context.task.issue_id,
             attempt_id=attempt.attempt_id,
             session_id=attempt.session_id,
             role="DEV",
@@ -142,7 +154,7 @@ class Env:
             authorized_base_sha=self.run.head_sha,
             checkout_sha=self.run.head_sha,
             path="synthetic-test-worktree",
-            branch=identifier.lower() + "-test",
+            branch=context.task.issue_id.lower() + "-test",
             created_at=now,
         )
         intent = PreparationIntent(
@@ -150,9 +162,9 @@ class Env:
             lifecycle_version=0,
             packet=packet,
             worktree=worktree,
-            lease_identity=claim.attempt.identity,
+            lease_identity=context.claim.attempt.identity,
             request_hash="a" * 64,
-            deadline=claim.attempt.deadline,
+            deadline=context.claim.attempt.deadline,
             remaining_seconds=seconds - 1,
             monotonic_deadline=time.monotonic() + seconds - 1,
             prepared_at=now,
@@ -628,6 +640,7 @@ def test_foreign_preparation_cannot_reserve_or_dispatch(
     lifecycle.dispatch_prepared = AsyncMock()
     branches = Mock()
     branches.head.return_value = env.run.head_sha
+    branches.guard_head.return_value = nullcontext()
     coordinator = BatchCoordinator(env.store, branches, Mock(), lifecycle, Mock(), Mock())
     with pytest.raises(BatchRejected, match="receiving batch"):
         if via_dispatch:
@@ -838,8 +851,10 @@ def test_database_history_is_protected(env: Env) -> None:
             c.execute(delete(batch_runs).where(batch_runs.c.batch_id == env.id))
 
 
-def test_budget_exhaustion_preserves_prior_holds(env: Env) -> None:
-    env.select("LLM-101")
+def test_budget_exhaustion_preserves_prior_holds(
+    selected_git: tuple[Env, BatchCoordinator],
+) -> None:
+    env, coordinator = selected_git
     with env.engine.begin() as c:
         env.run = env.store._save(
             c,
@@ -853,9 +868,21 @@ def test_budget_exhaustion_preserves_prior_holds(env: Env) -> None:
             uuid4(),
         )
     intent = env.intent()
-    with pytest.raises(BatchRejected):
+    before = reservation_state(env.engine)
+    with pytest.raises(BatchRejected, match="aggregate time reservation"):
         env.store.reserve(env.id, intent)
+    lifecycle = cast(Mock, coordinator.lifecycle)
+    lifecycle.store.get_preparation.return_value = intent
+    lifecycle.dispatch_prepared = AsyncMock()
+    with pytest.raises(BatchRejected, match="aggregate time reservation"):
+        asyncio.run(
+            coordinator.dispatch(env.id, intent.lease_identity.attempt_id, BoundaryEvidence())
+        )
+    assert reservation_state(env.engine) == before
+    lifecycle.dispatch_prepared.assert_not_awaited()
     assert env.store.get(env.id).reserved_seconds == 3900
+    with coordinator.branches.guard_head(env.run.branch, env.run.head_sha):
+        pass
 
 
 def test_missing_aggregate_on_revised_legacy_manifest_defers(env: Env) -> None:
@@ -870,3 +897,365 @@ def test_missing_aggregate_on_revised_legacy_manifest_defers(env: Env) -> None:
     env.auth.approve_manifest(legacy)
     with pytest.raises(BatchRejected):
         env.store.context(env.id)
+
+
+def test_dispatch_rejects_target_moved_after_preliminary_validation(
+    selected_git: tuple[Env, BatchCoordinator], tmp_path: Path
+) -> None:
+    env, coordinator = selected_git
+    intent = env.intent()
+    attempt_id = intent.lease_identity.attempt_id
+    git(tmp_path, "commit", "--allow-empty", "-m", "unapproved integration head")
+    moved = git(tmp_path, "rev-parse", "HEAD")
+    ref = f"refs/heads/{env.run.branch}"
+    lifecycle = cast(Mock, coordinator.lifecycle)
+    store = PostgresLifecycleStore(env.engine)
+
+    def load_then_move(attempt_id: UUID) -> PreparationIntent:
+        preparation = store.get_preparation(attempt_id)
+        git(tmp_path, "update-ref", ref, moved, env.run.head_sha)
+        return preparation
+
+    lifecycle.store.get_preparation.side_effect = load_then_move
+    lifecycle.dispatch_prepared = AsyncMock()
+    before = reservation_state(env.engine)
+    try:
+        with pytest.raises(BatchRejected):
+            asyncio.run(coordinator.dispatch(env.id, attempt_id, BoundaryEvidence()))
+    finally:
+        assert reservation_state(env.engine) == before
+        lifecycle.dispatch_prepared.assert_not_awaited()
+        assert coordinator.branches.head(env.run.branch) == moved
+
+
+@pytest.mark.parametrize("invalid_target", ["missing", "symbolic", "non-commit"])
+def test_dispatch_rejects_invalid_ref_without_reserving(
+    selected_git: tuple[Env, BatchCoordinator], tmp_path: Path, invalid_target: str
+) -> None:
+    env, coordinator = selected_git
+    intent = env.intent()
+    ref = f"refs/heads/{env.run.branch}"
+    lifecycle = cast(Mock, coordinator.lifecycle)
+    lifecycle.dispatch_prepared = AsyncMock()
+    lifecycle.store.get_preparation.return_value = intent
+    if invalid_target == "missing":
+        git(tmp_path, "update-ref", "-d", ref, env.run.head_sha)
+    elif invalid_target == "symbolic":
+        # Resolves to the approved SHA. A plain rev-parse accepts this alias.
+        git(tmp_path, "symbolic-ref", ref, "refs/heads/develop")
+    else:
+        tree = git(tmp_path, "rev-parse", "HEAD^{tree}")
+        # Simulate a corrupt loose branch that Git's branch writer cannot make.
+        (tmp_path / ".git" / ref).write_text(tree + "\n")
+    before = reservation_state(env.engine)
+    with pytest.raises(BatchRejected):
+        asyncio.run(
+            coordinator.dispatch(env.id, intent.lease_identity.attempt_id, BoundaryEvidence())
+        )
+    assert reservation_state(env.engine) == before
+    lifecycle.dispatch_prepared.assert_not_awaited()
+
+
+@pytest.fixture
+def prepared_git(
+    selected_git: tuple[Env, BatchCoordinator],
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Env, BatchCoordinator, PacketContext, OwnedRunner]:
+    env, coordinator = selected_git
+    context = env.packet_context()
+    private_root = tmp_path_factory.mktemp("batch-dispatch-control").resolve()
+    records = FileWorktreeRecords(private_root / "records")
+    worktrees = GitWorktrees(
+        tmp_path.resolve(), private_root / "worktrees", records, env.run.branch, env.run.head_sha
+    )
+    runner = OwnedRunner()
+    scheduler = Scheduler(
+        PostgresJobQueue(env.engine),
+        PostgresLeaseStore(env.engine),
+        env.auth,
+        PostgresQuotaStore(env.engine),
+        PostgresCreditStore(env.engine),
+        PostgresSchedulerJournal(env.engine),
+        runner,
+    )
+    lifecycle = CorrectionLifecycle(
+        PostgresLifecycleStore(env.engine),
+        WorktreeHandoffs(worktrees, records, env.auth, runner, scheduler.clock),
+        scheduler,
+        coordinator.ci,
+        frozenset({"quality"}),
+    )
+    coordinator.lifecycle = lifecycle
+    coordinator.prepare(env.id, uuid4(), context)
+    return env, coordinator, context, runner
+
+
+def test_dispatch_holds_target_through_reservation_and_registration_then_releases(
+    prepared_git: tuple[Env, BatchCoordinator, PacketContext, OwnedRunner],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env, coordinator, context, runner = prepared_git
+    lifecycle = coordinator.lifecycle
+    scheduler = lifecycle.scheduler
+    attempt_id = context.attempt.attempt_id
+    git(tmp_path, "commit", "--allow-empty", "-m", "competing integration commit")
+    moved = git(tmp_path, "rev-parse", "HEAD")
+    ref = f"refs/heads/{env.run.branch}"
+    blocked: list[str] = []
+
+    def try_move(when: str) -> None:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(tmp_path),
+                "-c",
+                "core.filesRefLockTimeout=0",
+                "update-ref",
+                ref,
+                moved,
+                env.run.head_sha,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert result.returncode != 0 and "cannot lock ref" in result.stderr
+        blocked.append(when)
+
+    store = cast(PostgresBatchStore, coordinator.store)
+    save = store._save
+
+    def observe_commit(c: Connection, previous: BatchRun, value: BatchRun, key: UUID) -> BatchRun:
+        result = save(c, previous, value, key)
+        event.listen(c, "commit", lambda _: try_move("reservation commit"), once=True)
+        return result
+
+    monkeypatch.setattr(store, "_save", observe_commit)
+    real_evaluate = scheduler._evaluate
+    make_event = scheduler._event
+
+    def simulate_disabled_start_branch(*args: Any) -> Any:
+        reasons, funding, _ = real_evaluate(*args)
+        assert "funding_capability_gap" in reasons
+        assert "batch_target_guard_required_at_dispatch" not in reasons
+        assert "batch_aggregate_time_not_reserved" not in reasons
+        assert funding is not None and not funding.dispatch_enabled
+        # Only this scheduler instance enters the dormant branch, with a local
+        # handle and no provider transport or enabled production funding record.
+        return (), SimpleNamespace(dispatch_enabled=True), None
+
+    def record_synthetic_decision(*args: Any) -> Any:
+        return make_event(*args[:5])
+
+    async def start(request: ExecutionRequest) -> Any:
+        assert env.store.get(env.id).reserved_seconds == context.attempt.time_budget_seconds
+        assert lifecycle.store.get_preparation(attempt_id).phase == "dispatching"
+        try_move("worker startup")
+        # Exercise the opposite DB-to-Git ordering while startup owns the ref.
+        with pytest.raises(BatchRejected, match="cannot lock exact current batch target"):
+            coordinator.enqueue(env.id, "DEV", uuid4(), 60)
+        return runner.attach(request)
+
+    register = lifecycle.start_dev
+
+    def register_while_locked(*args: Any, **kwargs: Any) -> Any:
+        try_move("registration")
+        result = register(*args, **kwargs)
+        try_move("registered before acknowledgment")
+        return result
+
+    monkeypatch.setattr(scheduler, "_evaluate", simulate_disabled_start_branch)
+    monkeypatch.setattr(scheduler, "_event", record_synthetic_decision)
+    monkeypatch.setattr(runner, "start", start)
+    monkeypatch.setattr(lifecycle, "start_dev", register_while_locked)
+
+    async def exercise() -> None:
+        monitoring = asyncio.Event()
+        finish_monitoring = asyncio.Event()
+        monitor_result = object()
+
+        async def monitor(*_: Any) -> Any:
+            monitoring.set()
+            await finish_monitoring.wait()
+            return monitor_result
+
+        monkeypatch.setattr(scheduler, "continue_owned", monitor)
+        pending = asyncio.create_task(coordinator.dispatch(env.id, attempt_id, BoundaryEvidence()))
+        reached_monitor = asyncio.create_task(monitoring.wait())
+        try:
+            await asyncio.wait(
+                (pending, reached_monitor), timeout=10, return_when=asyncio.FIRST_COMPLETED
+            )
+            if pending.done():
+                await pending
+            assert reached_monitor.done()
+            assert lifecycle.store.get_preparation(attempt_id).phase == "registered"
+            assert blocked == [
+                "reservation commit",
+                "worker startup",
+                "registration",
+                "registered before acknowledgment",
+            ]
+            assert list(runner.handles) == [attempt_id]
+            # Monitoring is suspended, so this succeeds only after startup
+            # released its Git lock and before dispatch returns.
+            git(tmp_path, "update-ref", ref, moved, env.run.head_sha)
+        finally:
+            finish_monitoring.set()
+            reached_monitor.cancel()
+        assert await pending is monitor_result
+
+    asyncio.run(exercise())
+    after = reservation_state(env.engine)
+    assert len(after[batch_attempts.fullname]) == 1
+    assert len(after[jobs.fullname]) == 1
+    assert coordinator.branches.head(env.run.branch) == moved
+
+
+@pytest.mark.parametrize("terminal", ["rejection", "exception", "timeout", "cancellation"])
+def test_dispatch_releases_target_and_retains_uncertain_reservation(
+    selected_git: tuple[Env, BatchCoordinator], tmp_path: Path, terminal: str
+) -> None:
+    env, coordinator = selected_git
+    intent = env.intent()
+    attempt_id = intent.lease_identity.attempt_id
+    ref = f"refs/heads/{env.run.branch}"
+    git(tmp_path, "commit", "--allow-empty", "-m", "post-startup integration commit")
+    moved = git(tmp_path, "rev-parse", "HEAD")
+    lifecycle = cast(Mock, coordinator.lifecycle)
+    lifecycle.store = PostgresLifecycleStore(env.engine)
+    failure = {
+        "rejection": LifecycleRejected,
+        "exception": OSError,
+        "timeout": TimeoutError,
+        "cancellation": asyncio.CancelledError,
+    }[terminal]
+
+    async def exercise() -> None:
+        entered_startup = asyncio.Event()
+
+        async def dispatch(*_: Any, **__: Any) -> None:
+            entered_startup.set()
+            if terminal == "timeout":
+                async with asyncio.timeout(0):
+                    await asyncio.Event().wait()
+            if terminal == "cancellation":
+                await asyncio.Event().wait()
+            raise failure("synthetic startup result")
+
+        lifecycle.dispatch_prepared = AsyncMock(side_effect=dispatch)
+        with pytest.raises(failure):
+            if terminal == "cancellation":
+                pending = asyncio.create_task(
+                    coordinator.dispatch(env.id, attempt_id, BoundaryEvidence())
+                )
+                await asyncio.wait_for(entered_startup.wait(), 10)
+                pending.cancel()
+                await pending
+            else:
+                await coordinator.dispatch(env.id, attempt_id, BoundaryEvidence())
+
+    asyncio.run(exercise())
+    git(tmp_path, "update-ref", ref, moved, env.run.head_sha)
+    lifecycle.dispatch_prepared.assert_awaited_once()
+    held = env.store.get(env.id)
+    assert held.reserved_seconds == intent.packet.attempt.time_budget_seconds
+    assert held.active_issue == env.run.active_issue
+    assert held.state == ("ACTIVE" if terminal == "cancellation" else "DEFERRED")
+    assert lifecycle.store.get_preparation(attempt_id) == intent
+
+    # Restore the fixture target, restart both adapters and prove the same
+    # preparation cannot be dispatched a second time even after resumption.
+    git(tmp_path, "update-ref", ref, env.run.head_sha, moved)
+    env.engine.dispose()
+    restarted = git_coordinator(env, tmp_path)
+    restarted_lifecycle = cast(Mock, restarted.lifecycle)
+    restarted_lifecycle.store = PostgresLifecycleStore(env.engine)
+    restarted_lifecycle.dispatch_prepared = AsyncMock()
+    if held.state == "DEFERRED":
+        restarted.store.resume(env.id, held.version, restarted.branches.head(held.branch))
+    before = reservation_state(env.engine)
+    with pytest.raises(BatchRejected, match="already consumed"):
+        asyncio.run(restarted.dispatch(env.id, attempt_id, BoundaryEvidence()))
+    assert reservation_state(env.engine) == before
+    restarted_lifecycle.dispatch_prepared.assert_not_awaited()
+    git(tmp_path, "update-ref", ref, moved, env.run.head_sha)
+
+
+def test_dispatch_keeps_production_funding_denial_and_reconciliation(
+    prepared_git: tuple[Env, BatchCoordinator, PacketContext, OwnedRunner],
+) -> None:
+    env, coordinator, context, runner = prepared_git
+    attempt_id = context.attempt.attempt_id
+    result = asyncio.run(coordinator.dispatch(env.id, attempt_id, BoundaryEvidence()))
+    assert result.action == "blocked" and "funding_capability_gap" in result.reasons
+    assert not runner.handles
+    assert coordinator.lifecycle.store.get_preparation(attempt_id).phase == "reconciling"
+    assert env.store.get(env.id).reserved_seconds == context.attempt.time_budget_seconds
+    with coordinator.branches.guard_head(env.run.branch, env.run.head_sha):
+        pass
+
+
+def test_autonomous_preparation_cannot_use_unguarded_dispatch_path(
+    prepared_git: tuple[Env, BatchCoordinator, PacketContext, OwnedRunner],
+) -> None:
+    env, coordinator, context, runner = prepared_git
+    lifecycle = coordinator.lifecycle
+    attempt_id = context.attempt.attempt_id
+    intent = lifecycle.store.get_preparation(attempt_id)
+    before = reservation_state(env.engine)
+    with pytest.raises(LifecycleRejected, match="batch_target_guard_required"):
+        asyncio.run(lifecycle.dispatch_prepared(attempt_id, BoundaryEvidence()))
+    assert reservation_state(env.engine) == before
+
+    # Even a trusted internal direct reservation is not sufficient for a bare
+    # scheduler caller to bypass the coordinated Git startup path.
+    scheduler = lifecycle.scheduler
+    scheduler.dispatch_guard = None
+    env.store.reserve(env.id, intent)
+    request = lifecycle.handoffs.execution_request(context, intent.worktree)
+    result = asyncio.run(scheduler.dispatch(intent.lease_identity, request, BoundaryEvidence()))
+    assert (
+        result.action == "blocked" and "batch_target_guard_required_at_dispatch" in result.reasons
+    )
+    assert not runner.handles
+
+
+@pytest.mark.parametrize("authority_loss", ["revoked", "deadline"])
+def test_dispatch_rechecks_current_authority_and_original_deadline(
+    prepared_git: tuple[Env, BatchCoordinator, PacketContext, OwnedRunner],
+    monkeypatch: pytest.MonkeyPatch,
+    authority_loss: str,
+) -> None:
+    env, coordinator, context, runner = prepared_git
+    attempt_id = context.attempt.attempt_id
+    lifecycle = coordinator.lifecycle
+    intent = lifecycle.store.get_preparation(attempt_id)
+    if authority_loss == "revoked":
+        original_get = lifecycle.store.get_preparation
+
+        def revoke_after_read(attempt_id: UUID) -> PreparationIntent:
+            saved = original_get(attempt_id)
+            env.auth.revoke(env.manifest.approval_id)
+            return saved
+
+        monkeypatch.setattr(lifecycle.store, "get_preparation", revoke_after_read)
+        before = reservation_state(env.engine)
+        with pytest.raises(BatchRejected, match="current unrevoked"):
+            asyncio.run(coordinator.dispatch(env.id, attempt_id, BoundaryEvidence()))
+        assert reservation_state(env.engine) == before
+    else:
+        # Advance only the scheduler clock so the persisted original monotonic
+        # deadline expires at its startup boundary, with no sleeping or renewal.
+        monkeypatch.setattr(lifecycle.scheduler, "clock", Mock(wraps=lifecycle.scheduler.clock))
+        cast(Mock, lifecycle.scheduler.clock).monotonic.return_value = intent.monotonic_deadline
+        with pytest.raises(SchedulerUnavailable, match="deadline_expired"):
+            asyncio.run(coordinator.dispatch(env.id, attempt_id, BoundaryEvidence()))
+        assert env.store.get(env.id).reserved_seconds == context.attempt.time_budget_seconds
+        assert lifecycle.store.get_preparation(attempt_id).phase == "reconciling"
+    assert not runner.handles
+    with coordinator.branches.guard_head(env.run.branch, env.run.head_sha):
+        pass

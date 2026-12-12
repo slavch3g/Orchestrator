@@ -1,5 +1,6 @@
 """Bounded DEV/CI/independent REV progression; no activation, merge or agent API."""
 
+from collections.abc import Callable
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
@@ -222,8 +223,16 @@ class CorrectionLifecycle:
         ):
             self.scheduler.leases.require_reconciliation(intent.lease_identity, "control_restart")
 
-    async def dispatch_prepared(self, attempt_id: UUID, evidence: BoundaryEvidence) -> Any:
+    async def dispatch_prepared(
+        self,
+        attempt_id: UUID,
+        evidence: BoundaryEvidence,
+        *,
+        on_registered: Callable[[], None] | None = None,
+    ) -> Any:
         intent = self.store.get_preparation(attempt_id)
+        if intent.packet.task_data.mode == "autonomous" and on_registered is None:
+            raise LifecycleRejected("batch_target_guard_required_at_dispatch")
         request = self.begin_dispatch(attempt_id)
         context = self._prepared[attempt_id]
 
@@ -238,7 +247,11 @@ class CorrectionLifecycle:
 
         try:
             return await self.scheduler.dispatch(
-                intent.lease_identity, request, evidence, on_started=register
+                intent.lease_identity,
+                request,
+                evidence,
+                on_started=register,
+                on_registered=on_registered,
             )
         finally:
             saved = self.store.get_preparation(attempt_id)
