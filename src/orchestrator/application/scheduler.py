@@ -187,6 +187,14 @@ class Scheduler:
         reasons: list[str] = []
         try:
             auth = self.authorization.check_attempt(claim.attempt.identity)
+            if auth.batch_reserved is False or (
+                auth.batch_reserved is True
+                and (
+                    auth.batch_time_allowance is None
+                    or request.time_budget_seconds > auth.batch_time_allowance
+                )
+            ):
+                reasons.append("batch_aggregate_time_not_reserved")
             if (
                 auth.attempt_id != request.attempt_id
                 or (auth.batch_id, auth.manifest_revision, auth.manifest_hash)

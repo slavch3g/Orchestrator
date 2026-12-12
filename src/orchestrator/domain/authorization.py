@@ -120,6 +120,19 @@ class ExceptionalApproval(AuthorizationContract):
         return self
 
 
+class DispatchBaseProof(AuthorizationContract):
+    """Derived from trusted batch/integration records, never an agent grant."""
+
+    batch_id: UUID
+    manifest_revision: int = Field(strict=True, gt=0)
+    manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    issue_id: str = Field(pattern=r"^LLM-\d+$")
+    branch: str
+    anchor_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    operations: tuple[UUID, ...] = Field(min_length=1)
+
+
 class AuthorizationDecision(AuthorizationContract):
     attempt_id: UUID
     batch_id: UUID
@@ -129,6 +142,9 @@ class AuthorizationDecision(AuthorizationContract):
     exceptional_approval_id: UUID | None
     evaluated_at: AwareDatetime
     valid_until: AwareDatetime
+    integration_base: DispatchBaseProof | None = Field(default=None, exclude_if=lambda v: v is None)
+    batch_reserved: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+    batch_time_allowance: float | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class AuthorizationDenied(Exception):

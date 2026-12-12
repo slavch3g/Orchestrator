@@ -4,11 +4,12 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, Engine, insert, select, update
 
-from orchestrator.application.authorization import evaluate_authorization
+from orchestrator.application.authorization import dispatch_base, evaluate_authorization
 from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.jobs import AttemptRecord, IdempotencyConflict, JobRecord
 from orchestrator.domain.lifecycle import Lifecycle, LifecycleRejected, PreparationIntent
 from orchestrator.persistence.authorization_tables import authorized_attempts, batches, manifests
+from orchestrator.persistence.batch_authority import run_base
 from orchestrator.persistence.lifecycle_tables import (
     lifecycle_events,
     lifecycles,
@@ -92,11 +93,17 @@ class PostgresLifecycleStore:
         ):
             raise LifecycleRejected("authority_missing_revoked_or_superseded")
         manifest = ApprovedManifest.model_validate(row["payload"])
+        proof = (
+            run_base(c, manifest, packet.task_data.issue_id)
+            if not reducing
+            else packet.attempt.policy_pin.integration_base
+        )
         if (
             manifest.digest != pin.manifest_hash
             or row["manifest_hash"] != manifest.digest
             or manifest.policy_revision != f"{pin.policy_revision}@{pin.policy_hash}"
-            or manifest.base_sha != packet.base_sha
+            or dispatch_base(manifest, proof, packet.task_data.issue_id) != packet.base_sha
+            or proof != packet.attempt.policy_pin.integration_base
             or (not reducing and not manifest.not_before <= now < manifest.expires_at)
         ):
             raise LifecycleRejected("authority_pin_base_or_expiry")
@@ -151,7 +158,7 @@ class PostgresLifecycleStore:
                 )
             ):
                 raise LifecycleRejected("active_fenced_authorized_runner_required")
-            evaluate_authorization(manifest, job, attempt, now)
+            evaluate_authorization(manifest, job, attempt, now, integration_base=proof)
         return attempt
 
     @staticmethod

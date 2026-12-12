@@ -65,7 +65,7 @@ def test_upgrade_from_each_branch_preserves_existing_data_and_merges_heads(
         with engine.connect() as connection:
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0065_parent_integration"
+                == "0066_supervisor_batches"
             )
             assert (
                 connection.scalar(

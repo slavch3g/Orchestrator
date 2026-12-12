@@ -6,7 +6,10 @@ from alembic.script import ScriptDirectory
 
 def test_parent_migration_graph_has_one_history_preserving_join() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["0065_parent_integration"]
+    assert scripts.get_heads() == ["0066_supervisor_batches"]
+    assert (
+        scripts.get_revision("0066_supervisor_batches").down_revision == "0065_parent_integration"
+    )
     join = scripts.get_revision("0065_parent_integration")
     assert join is not None
     assert isinstance(join.down_revision, tuple)

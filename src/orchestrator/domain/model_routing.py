@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from orchestrator.domain.authorization import AuthorizationContract
+from orchestrator.domain.authorization import AuthorizationContract, DispatchBaseProof
 from orchestrator.domain.funding import FundingAssessment, FundingMode
 from orchestrator.domain.intake import Digest, IssueIdentity
 from orchestrator.domain.model_capabilities import (
@@ -74,6 +74,7 @@ class RoutingRequest(AuthorizationContract):
     deadline: AwareDatetime
     time_budget_seconds: float = Field(strict=True, gt=0, le=1800, allow_inf_nan=False)
     funding_mode: FundingMode = "subscription"
+    integration_base: DispatchBaseProof | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class RoutingObservation(AuthorizationContract):

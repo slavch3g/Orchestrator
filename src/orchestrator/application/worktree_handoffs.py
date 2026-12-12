@@ -113,6 +113,7 @@ class WorktreeHandoffs:
         pin = packet.attempt.policy_pin
         if (
             decision.attempt_id != packet.attempt.attempt_id
+            or decision.integration_base != pin.integration_base
             or (decision.batch_id, decision.manifest_revision, decision.manifest_hash)
             != (pin.batch_id, pin.manifest_revision, pin.manifest_hash)
             or not decision.evaluated_at <= now < decision.valid_until

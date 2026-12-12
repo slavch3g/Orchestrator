@@ -1,5 +1,10 @@
 # Approved architecture baseline — LLM-8 / LLM-10
 
+LLM-66 adds [batch-level persistence and coordination](batch-lifecycle.md) above
+the existing issue lifecycle, with no second approval authority. The manifest base
+remains an immutable anchor; explicitly approved trusted integration proofs permit
+later validated batch heads through existing authorization/packet/lifecycle gates.
+
 LLM-63 adds domain SUP planning contracts and an application planner that composes
 the existing routing recommendations, task snapshots and immutable manifest pins.
 The existing authenticated control service owns exact proposal approval; existing

@@ -1,0 +1,78 @@
+# Persistent flat batch coordination — LLM-66
+
+This explicitly invoked internal library composes existing LLM-63 approval,
+LLM-13 issue preparation/dispatch/corrections and LLM-15 intake/evidence ports.
+It exposes no mounted API, worker activation, provider probe or live funding path.
+No agent can approve a manifest, supply trusted receipts or directly write SQL.
+
+`BatchCoordinator.open` persists PREPARING before creating the sole deterministic
+`batch/<batch UUID>` branch at the immutable manifest anchor. A repeated open
+inspects the same intent/branch; it never creates another branch or moves a ref.
+The scoped local Git adapter checks repository identity and preserves checkout,
+unrelated branches and edits. Remote write/dispatch transports remain unactivated.
+
+The projection transitions PREPARING → READY → ACTIVE → READY/FINAL_CHECKS.
+DEFERRED retains the active issue, original budget holds and checkpoint; resume
+requires current authority and exact branch head. There is one row and one active
+issue pointer per batch. Selection locks current authorization and the batch row,
+compares versions, filters only the immutable ordered flat issue set and uses
+existing fresh Linear intake/dependency checks. Unknown or blocked tasks cannot
+inject new work. Independent eligible work can be selected. Backlog discovery
+remains the existing scoped proposal API and never adds tasks to the run.
+
+Every dispatch first commits a unique attempt reservation and its complete existing
+LLM-13 PreparationIntent. Replays are denied even after restart or lost external
+acknowledgment. The actual call is CorrectionLifecycle.dispatch_prepared, retaining
+the existing singleton lease, preparation fencing, shared correction counter,
+current authorization, quota, quality, funding and original monotonic deadline.
+Direct scheduler dispatch of SUP work also requires the reserved time bound.
+Unknown outcomes retain the selected issue and intent for existing stop/recovery;
+this ticket does not implement LLM-68 monitoring or automatic retries.
+
+Aggregate time is read from the exact current trusted approved manifest. Missing,
+expired, revoked, changed or unverifiable authority defers execution. Reservation
+charges the attempt's full authorized duration once, including DEV, REV and
+corrections, before the external call. Holds are conservative and nonrefundable in
+this implementation; they are not reported as measured usage or spend. A failed
+or ambiguous call cannot reset them. A smaller requested attempt budget may be used
+within the task envelope. Actual usage settlement/refunds are not implemented.
+
+## Explicitly approved integration-base extension
+
+On 12 December Georgi authorized extending existing gates for proven batch-head
+advances. The immutable ApprovedManifest.base_sha remains the anchor and its hash
+is unchanged. DispatchBaseProof binds the exact batch/revision/hash, selected issue,
+sole branch, anchor, current head and ordered existing integration operation IDs.
+Only trusted database reads establish the proof. A typed object or UUID supplied
+by an agent cannot establish authority.
+
+The entire chain must consist of existing completed issue IntegrationRecords,
+with matching policy pins, exact prior head/merge parent, identical reviewed/merge
+trees, confirmed target containment and verified source cleanup. Current parent CI
+must name the exact new head/base and all required jobs. Subsequent routing, packet
+compilation, persisted lifecycle binding, authorization and handoff checks compose
+the same proof; the Git worktree gate still requires the exact validated head.
+Without a verified chain the original exact-base denial remains. Original calls
+without the optional proof preserve historical pin/packet serialization.
+
+Completion requires the existing trusted integration receipt and fresh parent CI.
+It advances the head and completion sequence atomically, then leaves durable
+`sync_pending`. The existing LinearSyncAdapter reconciles and verifies authoritative
+evidence before the pending marker is acknowledged; failure blocks next selection.
+No alternate status writer or approval/scheduling engine is introduced.
+
+Approved revisions cannot silently reinterpret an existing run. A changed revision
+defers that run without resetting budget/history; explicit control reconciliation
+is required. Final batch review/report/integration belongs to LLM-70, and actual
+activation/funding/pilot execution remain separately blocked.
+
+Migration0066_supervisor_batches follows0065_parent_integration, adding the batch
+projection, append-only transition journal and append-only attempt reservations.
+History cannot be deleted/truncated; identity, versions and time holds cannot
+regress. Downgrade refuses persisted batch history. Startup never migrates.
+
+Adversarial regressions exercise concurrent selection, unapproved task injection,
+dependency order, duplicate intent after restart, revoked authority, exhausted
+aggregate holds, durable deferred checkpoints, malformed/stale CI, wrong merge
+parents and the positive anchor→verified-head→next-task path. Historical manifest,
+packet, lifecycle, singleton/quota/funding and route regressions remain required.

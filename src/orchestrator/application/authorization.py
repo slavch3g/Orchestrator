@@ -8,6 +8,7 @@ from orchestrator.domain.authorization import (
     ApprovedManifest,
     AuthorizationDecision,
     AuthorizationDenied,
+    DispatchBaseProof,
     ExceptionalApproval,
 )
 from orchestrator.domain.jobs import AttemptRecord, JobRecord
@@ -30,6 +31,8 @@ def evaluate_authorization(
     attempt: AttemptRecord,
     now: datetime,
     exceptional: ExceptionalApproval | None = None,
+    *,
+    integration_base: DispatchBaseProof | None = None,
 ) -> AuthorizationDecision:
     """Pure policy after authoritative current-revision/revocation lookup.
 
@@ -43,7 +46,7 @@ def evaluate_authorization(
         attempt = AttemptRecord.model_validate(attempt.model_dump())
         if exceptional is not None:
             exceptional = ExceptionalApproval.model_validate(exceptional)
-        return _evaluate(manifest, job, attempt, now, exceptional)
+        return _evaluate(manifest, job, attempt, now, exceptional, integration_base)
     except (ValidationError, TypeError, ValueError, AttributeError):
         raise AuthorizationDenied("invalid_authorization_input") from None
 
@@ -54,6 +57,7 @@ def _evaluate(
     a: AttemptRecord,
     now: datetime,
     e: ExceptionalApproval | None,
+    integration_base: DispatchBaseProof | None,
 ) -> AuthorizationDecision:
     def require(condition: bool, reason: str) -> None:
         if not condition:
@@ -77,7 +81,7 @@ def _evaluate(
             m.digest,
             m.project_id,
             m.repository,
-            m.base_sha,
+            dispatch_base(m, integration_base, j.issue_id),
             m.policy_revision,
         ),
         "manifest_binding",
@@ -162,4 +166,29 @@ def _evaluate(
         exceptional_approval_id=exceptional_id,
         evaluated_at=now,
         valid_until=until,
+        integration_base=integration_base,
     )
+
+
+def dispatch_base(
+    manifest: ApprovedManifest, proof: DispatchBaseProof | None, issue_id: str
+) -> str:
+    """Pure binding only; trusted persistence must independently establish the proof."""
+    if proof is None:
+        return manifest.base_sha
+    proof = DispatchBaseProof.model_validate(proof.model_dump())
+    if (
+        (
+            proof.batch_id,
+            proof.manifest_revision,
+            proof.manifest_hash,
+            proof.anchor_sha,
+            proof.issue_id,
+        )
+        != (manifest.batch_id, manifest.revision, manifest.digest, manifest.base_sha, issue_id)
+        or proof.branch != f"batch/{manifest.batch_id}"
+        or proof.head_sha == proof.anchor_sha
+        or len(set(proof.operations)) != len(proof.operations)
+    ):
+        raise AuthorizationDenied("unproven_batch_integration_base")
+    return proof.head_sha

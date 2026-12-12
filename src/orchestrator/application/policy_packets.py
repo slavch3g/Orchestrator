@@ -8,6 +8,7 @@ from orchestrator.application.authorization import evaluate_authorization, requi
 from orchestrator.domain.authorization import (
     ApprovedManifest,
     AuthorizationDenied,
+    DispatchBaseProof,
     ExceptionalApproval,
 )
 from orchestrator.domain.jobs import JobClaim
@@ -23,7 +24,11 @@ from orchestrator.domain.policy import (
 from orchestrator.policies import validate_policy
 
 
-def pin_batch(manifest: ApprovedManifest, policy: EngineeringPolicy) -> BatchPolicyPin:
+def pin_batch(
+    manifest: ApprovedManifest,
+    policy: EngineeringPolicy,
+    integration_base: DispatchBaseProof | None = None,
+) -> BatchPolicyPin:
     """Bind the content hash through the existing immutable manifest field.
 
     This is derived from an already approved snapshot, never a new approval.
@@ -35,6 +40,10 @@ def pin_batch(manifest: ApprovedManifest, policy: EngineeringPolicy) -> BatchPol
         if manifest.policy_revision != policy.manifest_reference:
             raise PolicyRejected("manifest_policy_pin_mismatch")
         routing_hash = require_manifest_policy(manifest)
+        if integration_base is not None:
+            from orchestrator.application.authorization import dispatch_base
+
+            dispatch_base(manifest, integration_base, integration_base.issue_id)
         return BatchPolicyPin(
             batch_id=manifest.batch_id,
             manifest_revision=manifest.revision,
@@ -42,6 +51,7 @@ def pin_batch(manifest: ApprovedManifest, policy: EngineeringPolicy) -> BatchPol
             policy_revision=policy.revision,
             policy_hash=policy.digest,
             routing_configuration_hash=routing_hash,
+            integration_base=integration_base,
         )
     except (ValidationError, AuthorizationDenied, TypeError, ValueError, AttributeError):
         raise PolicyRejected("invalid_policy_or_manifest") from None
@@ -69,7 +79,7 @@ def compile_packet(
         claim = JobClaim.model_validate(claim.model_dump(warnings="none"))
         attempt = PacketAttempt.model_validate(attempt.model_dump(warnings="none"))
         task = TaskSnapshot.model_validate(task.model_dump(warnings="none"))
-        if attempt.policy_pin != pin_batch(manifest, policy):
+        if attempt.policy_pin != pin_batch(manifest, policy, attempt.policy_pin.integration_base):
             raise PolicyRejected("attempt_policy_pin_mismatch")
         if task.mode == "autonomous" and (
             task.topology != "flat" or task.risk != "low" or attempt.reasoning in {"max", "ultra"}
@@ -111,7 +121,14 @@ def compile_packet(
                 raise PolicyRejected("independent_exact_head_base_review_required")
         elif attempt.review_target is not None:
             raise PolicyRejected("DEV_cannot_claim_independent_review")
-        decision = evaluate_authorization(manifest, job, owned, now, exceptional)
+        decision = evaluate_authorization(
+            manifest,
+            job,
+            owned,
+            now,
+            exceptional,
+            integration_base=attempt.policy_pin.integration_base,
+        )
         return TaskPacket(
             project_id=manifest.project_id,
             repository=manifest.repository,

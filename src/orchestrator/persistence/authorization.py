@@ -26,6 +26,7 @@ from orchestrator.persistence.authorization_tables import (
     exceptional_approvals,
     manifests,
 )
+from orchestrator.persistence.batch_authority import reservation, run_base
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
 from orchestrator.persistence.transactions import database_now, queue_transaction
 
@@ -224,7 +225,12 @@ class PostgresAuthorizationStore:
                 ):
                     raise AuthorizationDenied("exceptional_record_integrity")
                 decision = evaluate_authorization(
-                    manifest, job, attempt, database_now(c), exceptional
+                    manifest,
+                    job,
+                    attempt,
+                    database_now(c),
+                    exceptional,
+                    integration_base=run_base(c, manifest, job.issue_id),
                 )
                 # Count distinct authorized attempts across ALL jobs for this
                 # task/role/revision. Re-enqueueing cannot reset retry allowance.
@@ -275,7 +281,21 @@ class PostgresAuthorizationStore:
                 # Ledger work may wait. Recheck authoritative time immediately
                 # before commit; a late decision rolls the allowance back.
                 decision = evaluate_authorization(
-                    manifest, job, attempt, database_now(c), exceptional
+                    manifest,
+                    job,
+                    attempt,
+                    database_now(c),
+                    exceptional,
+                    integration_base=run_base(c, manifest, job.issue_id),
+                )
+                reserved, allowance = reservation(c, job.batch_id, identity.attempt_id)
+                if manifest.planning_hash is not None and reserved is None:
+                    reserved = False
+                decision = decision.model_copy(
+                    update={
+                        "batch_reserved": reserved,
+                        "batch_time_allowance": allowance,
+                    }
                 )
             # Commit ACK loss raises unavailable, never returns authority.
             return decision

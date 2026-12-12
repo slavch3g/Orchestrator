@@ -27,6 +27,9 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             for schema in schemas & set(inspector.get_schema_names()):
                 allowed = (
                     {
+                        "supervisor_batches",
+                        "supervisor_batch_events",
+                        "supervisor_batch_attempts",
                         "scheduler_events",
                         "source_integrations",
                         "source_integration_events",
@@ -68,7 +71,7 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             assert schemas <= set(inspect(connection).get_schema_names())
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0065_parent_integration"
+                == "0066_supervisor_batches"
             )
             assert set(inspect(connection).get_table_names(schema="audit")) == {
                 "linear_sync_checkpoints",

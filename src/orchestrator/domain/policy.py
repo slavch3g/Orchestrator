@@ -7,7 +7,12 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from orchestrator.domain.authorization import AuthorizationContract, Effort, Model
+from orchestrator.domain.authorization import (
+    AuthorizationContract,
+    DispatchBaseProof,
+    Effort,
+    Model,
+)
 
 
 def content_hash(value: Any) -> str:
@@ -69,6 +74,7 @@ class BatchPolicyPin(AuthorizationContract):
     policy_revision: str
     policy_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     routing_configuration_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    integration_base: DispatchBaseProof | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class TaskSnapshot(AuthorizationContract):
