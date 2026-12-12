@@ -246,3 +246,24 @@ def test_final_llm15_parent_has_only_develop_as_upstream(base: str) -> None:
 )
 def test_llm63_exact_child_parent_routes(head: str, base: str, allowed: bool) -> None:
     assert (validate_route(head, base).returncode == 0) == allowed
+
+
+@pytest.mark.parametrize(
+    ("head", "base", "allowed"),
+    [
+        ("llm-88-dispatch-guard", "llm-66-batch-lifecycle", True),
+        ("llm-88-dispatch-guard-extra", "llm-66-batch-lifecycle", False),
+        ("LLM-88-dispatch-guard", "llm-66-batch-lifecycle", False),
+        ("refs/heads/llm-88-dispatch-guard", "llm-66-batch-lifecycle", False),
+        ("standalone", "llm-66-batch-lifecycle", False),
+        ("llm-89-linear-sync", "llm-66-batch-lifecycle", False),
+        ("llm-88-dispatch-guard", "llm-30-supervisor", False),
+        ("llm-88-dispatch-guard", "develop", False),
+        ("llm-88-dispatch-guard", "main", False),
+        ("llm-88-dispatch-guard", "batch/example", False),
+        ("llm-88-dispatch-guard", "llm-66-batch-lifecycle-extra", False),
+        ("llm-66-batch-lifecycle", "llm-30-supervisor", True),
+    ],
+)
+def test_llm88_exact_child_route(head: str, base: str, allowed: bool) -> None:
+    assert (validate_route(head, base).returncode == 0) == allowed

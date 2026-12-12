@@ -6,8 +6,10 @@ from sqlalchemy import Connection, Engine, insert, select, update
 
 from orchestrator.application.authorization import dispatch_base, evaluate_authorization
 from orchestrator.domain.authorization import ApprovedManifest
+from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.jobs import AttemptRecord, IdempotencyConflict, JobRecord
 from orchestrator.domain.lifecycle import Lifecycle, LifecycleRejected, PreparationIntent
+from orchestrator.integrations.git_batch import GitBatchStartup
 from orchestrator.persistence.authorization_tables import authorized_attempts, batches, manifests
 from orchestrator.persistence.batch_authority import run_base
 from orchestrator.persistence.lifecycle_tables import (
@@ -272,7 +274,28 @@ class PostgresLifecycleStore:
             )
             self._binding(c, intent, active=True, preparing=True)
 
-    def consume_preparation(self, intent: PreparationIntent) -> None:
+    @staticmethod
+    def _require_startup(intent: PreparationIntent, startup: GitBatchStartup | None) -> None:
+        packet = intent.packet
+        if packet.task_data.mode != "autonomous":
+            if startup is not None:
+                raise LifecycleRejected("unexpected_batch_target_guard")
+            return
+        if type(startup) is not GitBatchStartup:
+            raise LifecycleRejected("batch_target_guard_required_at_dispatch")
+        try:
+            startup.verify(
+                packet.attempt.policy_pin.batch_id,
+                packet.base_sha,
+                intent.lease_identity.attempt_id,
+            )
+            startup.require_reservation()
+        except BatchRejected as exc:
+            raise LifecycleRejected(str(exc)) from exc
+
+    def consume_preparation(
+        self, intent: PreparationIntent, *, startup: GitBatchStartup | None = None
+    ) -> None:
         with queue_transaction(self.engine) as c:
             c.execute(
                 select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update()
@@ -284,6 +307,7 @@ class PostgresLifecycleStore:
             self._binding(c, intent, active=True, preparing=True)
             self._phase(c, intent.lease_identity.attempt_id, "dispatching")
             self._binding(c, intent, active=True, preparing=True)
+            self._require_startup(intent, startup)
 
     def quarantine_preparation(self, attempt_id: UUID) -> None:
         with queue_transaction(self.engine) as c:
@@ -337,7 +361,13 @@ class PostgresLifecycleStore:
             raise LifecycleRejected("exact_attempt_stop_not_reconciled")
 
     def save(
-        self, value: Lifecycle, expected_version: int, event_id: UUID, command_hash: str
+        self,
+        value: Lifecycle,
+        expected_version: int,
+        event_id: UUID,
+        command_hash: str,
+        *,
+        startup: GitBatchStartup | None = None,
     ) -> Lifecycle:
         value = Lifecycle.model_validate(value.model_dump())
         with queue_transaction(self.engine) as c:
@@ -504,4 +534,6 @@ class PostgresLifecycleStore:
                 ).all()
                 for attempt_id in pending:
                     self._phase(c, attempt_id, "reconciling")
+            if value.phase in {"DEV", "REV"}:
+                self._require_startup(intent, startup)
             return value

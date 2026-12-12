@@ -3,6 +3,10 @@ set -eu
 
 # Routing is an additional deterministic check, not merge/scope authorization.
 case "$PR_BASE" in
+  llm-66-batch-lifecycle)
+    if [ "$PR_HEAD" != llm-88-dispatch-guard ]; then
+      echo 'LLM-66 child route requires explicit authorization'; exit 1
+    fi ;;
   llm-30-supervisor)
     case "$PR_HEAD" in
       llm-63-sup-manifest-planning|llm-66-batch-lifecycle) ;;
@@ -16,6 +20,9 @@ case "$PR_BASE" in
     esac ;;
   *) echo 'Unexpected PR target'; exit 1 ;;
 esac
+if [ "$PR_HEAD" = llm-88-dispatch-guard ] && [ "$PR_BASE" != llm-66-batch-lifecycle ]; then
+  echo 'LLM-88 child must target llm-66-batch-lifecycle'; exit 1
+fi
 if [ "$PR_HEAD" = llm-63-sup-manifest-planning ] && [ "$PR_BASE" != llm-30-supervisor ]; then
   echo 'LLM-63 child must target llm-30-supervisor'; exit 1
 fi
