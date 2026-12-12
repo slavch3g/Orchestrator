@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -21,7 +22,14 @@ from orchestrator.control.hosted import create_hosted_app
 from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.control import ControlCommand
 from orchestrator.domain.handoffs import HandoffContext, REVHandoff
-from orchestrator.domain.intake import REQUIREMENTS_V1, BacklogPage, IssueIdentity, LinearIssue
+from orchestrator.domain.intake import (
+    REQUIREMENTS_V1,
+    BacklogPage,
+    IssueContentRule,
+    IssueIdentity,
+    LinearIssue,
+    acceptance_content_digest,
+)
 from orchestrator.domain.integration_completion import IntegrationPlan
 from orchestrator.domain.lifecycle import CIEvidence
 from orchestrator.domain.linear_sync import (
@@ -32,6 +40,7 @@ from orchestrator.domain.linear_sync import (
     PhaseCatalog,
     SyncGrant,
 )
+from orchestrator.domain.scheduler import BoundaryEvidence
 from orchestrator.integrations.batch import BatchIntakeAuthority
 from orchestrator.integrations.linear_intake import IntakeRejected, LinearIntakeAdapter
 from orchestrator.integrations.linear_sync import LinearSyncAdapter
@@ -350,6 +359,32 @@ def integrate_a(
     return plan.operation_id
 
 
+@contextmanager
+def two_task_batch(
+    queue_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rule: IssueContentRule | None = REQUIREMENTS_V1,
+) -> Iterator[tuple[Env, BatchCoordinator, LinearRemote]]:
+    git(tmp_path, "init", "-b", "develop")
+    git(tmp_path, "remote", "add", "origin", "https://github.com/slavch3g/Orchestrator.git")
+    git(tmp_path, "commit", "--allow-empty", "-m", "approved anchor")
+    anchor = git(tmp_path, "rev-parse", "HEAD")
+    with authorized_env(
+        queue_engine, monkeypatch, base_sha=anchor, two_tasks=True, issue_content_rule=rule
+    ) as env:
+        durable = PostgresSyncCheckpointStore(env.engine)
+        remote = LinearRemote(env, durable)
+        coordinator = git_coordinator(env, tmp_path)
+        coordinator.intake = LinearIntakeAdapter(
+            ReadRemote(remote), BatchIntakeAuthority(env.store), env.auth.current_time
+        )
+        coordinator.sync = LinearSyncAdapter(remote, remote, env.auth.current_time, durable)
+        env.run = coordinator.open(env.id)
+        yield env, coordinator, remote
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -374,22 +409,14 @@ def test_two_task_completion(
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    git(tmp_path, "init", "-b", "develop")
-    git(tmp_path, "remote", "add", "origin", "https://github.com/slavch3g/Orchestrator.git")
-    git(tmp_path, "commit", "--allow-empty", "-m", "approved anchor")
-    anchor = git(tmp_path, "rev-parse", "HEAD")
     rule = None if case == "legacy" else REQUIREMENTS_V1
-    with authorized_env(
-        queue_engine, monkeypatch, base_sha=anchor, two_tasks=True, issue_content_rule=rule
-    ) as env:
-        durable = PostgresSyncCheckpointStore(env.engine)
-        remote = LinearRemote(env, durable)
-        coordinator = git_coordinator(env, tmp_path)
-        coordinator.intake = LinearIntakeAdapter(
-            ReadRemote(remote), BatchIntakeAuthority(env.store), env.auth.current_time
-        )
-        coordinator.sync = LinearSyncAdapter(remote, remote, env.auth.current_time, durable)
-        env.run = coordinator.open(env.id)
+    with two_task_batch(queue_engine, tmp_path, monkeypatch, rule=rule) as (
+        env,
+        coordinator,
+        remote,
+    ):
+        anchor = env.run.anchor_sha
+        durable = remote.durable
         first, second = env.proposal.tasks
         with pytest.raises(IntakeRejected, match="dependency not ready"):
             coordinator.intake.intake(env.run.reference, second.identity)
@@ -505,3 +532,279 @@ def test_two_task_completion(
         assert job.issue_id == second.identity.identifier
         assert job.base_sha == pending.head_sha and job.manifest_hash == env.manifest.digest
         assert store.get(env.id).reserved_seconds == 1200
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["legacy_rule", "legacy_refresh", "legacy_text", "versioned_rule", "versioned_digest"],
+)
+def test_completion_requires_the_approved_rule_and_digest(
+    queue_engine: Engine,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    rule = None if change.startswith("legacy") else REQUIREMENTS_V1
+    with two_task_batch(queue_engine, tmp_path, monkeypatch, rule=rule) as (
+        env,
+        coordinator,
+        remote,
+    ):
+        env.run = coordinator.select(env.id)
+        operation = integrate_a(env, coordinator, tmp_path, tmp_path_factory, monkeypatch, remote)
+        current = remote.current_projection
+        assert current is not None
+        original = remote.view
+
+        if change == "legacy_refresh":
+            with pytest.raises(SyncConflict, match="explicit approved manifest refresh"):
+                coordinator.complete(env.id, operation)
+            assert remote.view.status == "Done" and len(remote.writes) == 1
+        elif change == "legacy_text":
+            remote.view = original.model_copy(update={"description": original.description + " "})
+            with pytest.raises(SyncConflict, match="explicit approved manifest refresh"):
+                coordinator.complete(env.id, operation)
+            assert not remote.writes and remote.durable.read(remote.identity) is None
+        else:
+            replacement = {
+                "legacy_rule": REQUIREMENTS_V1,
+                "versioned_rule": None,
+                "versioned_digest": REQUIREMENTS_V1,
+            }[change]
+            digest = acceptance_content_digest(
+                original.title, original.description, rule=replacement
+            )
+            if change == "versioned_digest":
+                digest = "f" * 64
+            remote.current_projection = current.model_copy(
+                update={
+                    "grant": current.grant.model_copy(
+                        update={
+                            "issue_content_rule": replacement,
+                            "approved_content_sha256": digest,
+                        }
+                    )
+                }
+            )
+            with pytest.raises(
+                SyncConflict, match="sync grant does not match approved issue content"
+            ):
+                coordinator.complete(env.id, operation)
+            assert remote.view == original
+            assert not remote.writes and remote.durable.read(remote.identity) is None
+
+        pending = env.store.get(env.id)
+        assert pending.sync_pending == env.proposal.tasks[0].identity.identifier
+        assert pending.reference == env.run.reference and pending.reserved_seconds == 1200
+        ledger = reservation_state(env.engine)
+        checkpoint = remote.durable.read(remote.identity)
+        write_count = len(remote.writes)
+        if change == "legacy_refresh":
+            digest = acceptance_content_digest(remote.view.title, remote.view.description)
+            remote.current_projection = current.model_copy(
+                update={
+                    "grant": current.grant.model_copy(update={"approved_content_sha256": digest})
+                }
+            )
+        expected = (
+            "explicit approved manifest refresh"
+            if change == "legacy_text"
+            else "sync grant does not match"
+        )
+        with pytest.raises(SyncConflict, match=expected):
+            coordinator.synchronize(env.id)
+        with pytest.raises(BatchRejected, match="completion synchronization is pending"):
+            coordinator.select(env.id)
+        assert reservation_state(env.engine) == ledger
+        assert remote.durable.read(remote.identity) == checkpoint
+        assert len(remote.writes) == write_count
+
+
+@pytest.mark.parametrize(
+    ("when", "change"),
+    [
+        ("before_write", "dependency"),
+        ("during_write", "dependency"),
+        ("after_ack", "dependency"),
+        ("after_ack", "dependency_status"),
+        ("after_ack", "parent"),
+        ("after_ack", "project"),
+    ],
+)
+def test_completed_issue_scope_must_still_match_approval(
+    queue_engine: Engine,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+    change: str,
+) -> None:
+    with two_task_batch(queue_engine, tmp_path, monkeypatch) as (env, coordinator, remote):
+        first, second = env.proposal.tasks
+        env.run = coordinator.select(env.id)
+        operation = integrate_a(env, coordinator, tmp_path, tmp_path_factory, monkeypatch, remote)
+        original = remote.issues[first.identity.id]
+        ready_dependency = remote.issues[first.dependencies[0].id]
+        write = remote.apply_if_unchanged
+
+        def drift() -> None:
+            added = IssueIdentity(id=uuid4(), identifier="LLM-901")
+            if change == "dependency_status":
+                remote.issues[ready_dependency.identity.id] = ready_dependency.model_copy(
+                    update={"state": "Todo", "state_type": "unstarted"}
+                )
+            else:
+                changes: dict[str, dict[str, object]] = {
+                    "dependency": {"dependencies": (*original.dependencies, added)},
+                    "parent": {"parent_id": added.id},
+                    "project": {"project_id": uuid4()},
+                }
+                remote.issues[first.identity.id] = original.model_copy(update=changes[change])
+
+        if when == "after_ack":
+            before = coordinator.complete(env.id, operation)
+            ledger = reservation_state(env.engine)
+            checkpoint = remote.durable.read(first.identity)
+            drift()
+            with pytest.raises(IntakeRejected):
+                coordinator.select(env.id)
+            assert reservation_state(env.engine) == ledger
+            assert remote.durable.read(first.identity) == checkpoint
+            assert env.store.get(env.id) == before
+            assert env.store.get(env.id).sync_pending is None
+        else:
+            if when == "during_write":
+
+                def drift_after_write(
+                    expected: LinearSyncView, patch: LinearSyncPatch, grant: SyncGrant
+                ) -> bool:
+                    applied = write(expected, patch, grant)
+                    drift()
+                    return applied
+
+                monkeypatch.setattr(remote, "apply_if_unchanged", drift_after_write)
+            else:
+                drift()
+            with pytest.raises(IntakeRejected, match="dependency snapshot changed"):
+                coordinator.complete(env.id, operation)
+            before = env.store.get(env.id)
+            assert before.sync_pending == first.identity.identifier
+            assert before.completed == (first.identity.identifier,)
+            ledger = reservation_state(env.engine)
+            with pytest.raises(IntakeRejected, match="dependency snapshot changed"):
+                coordinator.synchronize(env.id)
+            assert reservation_state(env.engine) == ledger
+            assert len(remote.writes) == int(when == "during_write")
+            if when == "before_write":
+                assert remote.durable.read(first.identity) is None
+
+        remote.issues[first.identity.id] = original
+        remote.issues[ready_dependency.identity.id] = ready_dependency
+        if when == "during_write":
+            monkeypatch.setattr(remote, "apply_if_unchanged", write)
+        synced = coordinator.synchronize(env.id)
+        assert synced.sync_pending is None and synced.reserved_seconds == before.reserved_seconds
+        assert len(remote.writes) == 1
+        assert coordinator.select(env.id).active_issue == second.identity.identifier
+
+
+@pytest.mark.parametrize("action", ["enqueue", "prepare", "dispatch"])
+@pytest.mark.parametrize("change", ["text", "dependency"])
+def test_selected_task_drift_stops_before_new_actions(
+    queue_engine: Engine,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    change: str,
+) -> None:
+    with two_task_batch(queue_engine, tmp_path, monkeypatch) as (env, coordinator, remote):
+        _, second = env.proposal.tasks
+        env.run = coordinator.select(env.id)
+        operation = integrate_a(env, coordinator, tmp_path, tmp_path_factory, monkeypatch, remote)
+        assert coordinator.complete(env.id, operation).sync_pending is None
+        env.run = coordinator.select(env.id)
+        assert env.run.active_issue == second.identity.identifier
+        lifecycle_id, enqueue_id = uuid4(), uuid4()
+        if action in {"prepare", "dispatch"}:
+            context, runner = prepare_git(
+                env, coordinator, tmp_path, tmp_path_factory, prepare_attempt=action == "dispatch"
+            )
+        original = remote.issues[second.identity.id]
+        added = IssueIdentity(id=uuid4(), identifier="LLM-902")
+        update = (
+            {"description": original.description + " "}
+            if change == "text"
+            else {"dependencies": (*original.dependencies, added)}
+        )
+        remote.issues[second.identity.id] = original.model_copy(update=update)
+        ledger = reservation_state(env.engine)
+        with pytest.raises(
+            (IntakeRejected, SyncConflict), match="snapshot changed|requirements changed"
+        ):
+            if action == "enqueue":
+                coordinator.enqueue(env.id, "DEV", enqueue_id, 300)
+            elif action == "prepare":
+                coordinator.prepare(env.id, lifecycle_id, context)
+            else:
+                asyncio.run(
+                    coordinator.dispatch(env.id, context.attempt.attempt_id, BoundaryEvidence())
+                )
+        assert reservation_state(env.engine) == ledger
+        assert env.store.get(env.id).reserved_seconds == 1200
+        assert len(remote.writes) == 1
+        remote.issues[second.identity.id] = original
+
+        if action == "enqueue":
+            job = coordinator.enqueue(env.id, "DEV", enqueue_id, 300)
+            assert coordinator.enqueue(env.id, "DEV", enqueue_id, 300) == job
+            assert job.issue_id == second.identity.identifier and job.base_sha == env.run.head_sha
+        elif action == "prepare":
+            coordinator.prepare(env.id, lifecycle_id, context)
+            preparation = coordinator.lifecycle.store.get_preparation(context.attempt.attempt_id)
+            assert preparation.lifecycle_id == lifecycle_id and preparation.phase == "prepared"
+            assert not runner.handles
+            assert env.store.get(env.id).reserved_seconds == 1200
+        else:
+            result = asyncio.run(
+                coordinator.dispatch(env.id, context.attempt.attempt_id, BoundaryEvidence())
+            )
+            assert result.action == "blocked" and not runner.handles
+            assert env.store.get(env.id).reserved_seconds == 1800
+
+
+def test_selected_verified_in_progress_log_allows_authorized_work(
+    queue_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with two_task_batch(queue_engine, tmp_path, monkeypatch) as (env, coordinator, remote):
+        first = env.proposal.tasks[0]
+        env.run = coordinator.select(env.id)
+        remote.current_projection = AuthorizedIssueProjection(
+            grant=SyncGrant(
+                manifest=env.run.reference,
+                identity=first.identity,
+                project_id=env.proposal.project_id,
+                repository=env.proposal.repository,
+                valid_from=env.proposal.valid_from,
+                expires_at=env.proposal.expires_at,
+                allow_sync=True,
+                approved_content_sha256=first.content_sha256,
+                issue_content_rule=env.proposal.issue_content_rule,
+            ),
+            projection=IssueProjection(revision=1, stage="dev"),
+        )
+        assert coordinator.sync.reconcile(first.identity, env.run.reference).changed
+        assert remote.view.status == "In Progress"
+        with pytest.raises(IntakeRejected, match="not eligible for new intake"):
+            coordinator.intake.intake(env.run.reference, first.identity)
+        op = uuid4()
+        original = coordinator.enqueue(env.id, "DEV", op, 300)
+        assert coordinator.enqueue(env.id, "DEV", op, 300) == original
+        assert reconnect(env, coordinator, monkeypatch, remote) == 200
+        ledger = reservation_state(env.engine)
+        remote.view = remote.view.model_copy(update={"description": remote.view.description + " "})
+        with pytest.raises(SyncConflict, match="registered suffix"):
+            coordinator.enqueue(env.id, "DEV", uuid4(), 300)
+        assert reservation_state(env.engine) == ledger
+        assert len(remote.writes) == 1

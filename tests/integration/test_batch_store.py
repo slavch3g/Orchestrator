@@ -35,7 +35,13 @@ from orchestrator.domain.handoffs import (
     HandoffRejected,
     WorktreeRecord,
 )
-from orchestrator.domain.intake import REQUIREMENTS_V1, IssueContentRule
+from orchestrator.domain.intake import (
+    REQUIREMENTS_V1,
+    IntakeManifest,
+    IntakeTask,
+    IssueContentRule,
+    LinearIssue,
+)
 from orchestrator.domain.integration_completion import (
     CleanupProof,
     IntegrationPlan,
@@ -370,6 +376,15 @@ def reservation_state(engine: Engine) -> dict[str, list[str]]:
 def git_coordinator(env: Env, repository: Path) -> BatchCoordinator:
     intake, lifecycle = Mock(), Mock()
     intake._current.return_value.tasks = env.proposal.tasks
+    intake._current.return_value.issue_content_rule = env.proposal.issue_content_rule
+
+    def observed_issue(_manifest: IntakeManifest, task: IntakeTask) -> LinearIssue:
+        issue = env.c.safety.issues[task.identity.id]
+        if task.identity.identifier in env.store.get(env.id).completed:
+            return issue.model_copy(update={"state": "Done", "state_type": "completed"})
+        return issue
+
+    intake.read_approved_issue.side_effect = observed_issue
     lifecycle.handoffs.authoritative_now.side_effect = env.auth.current_time
     return BatchCoordinator(
         PostgresBatchStore(env.engine),
@@ -486,7 +501,7 @@ def test_complete_holds_exact_git_ref_through_commit_and_sync(
 
     monkeypatch.setattr(store, "_save", save_with_competing_writer)
     sync = cast(Mock, coordinator.sync)
-    sync.reconcile.side_effect = lambda *_: try_move("sync")
+    sync.reconcile_completion.side_effect = lambda *_, **__: try_move("sync")
     before = reservation_state(env.engine)
     completed = coordinator.complete(env.id, record.plan.operation_id)
     assert blocked == ["commit", "sync"]
@@ -497,12 +512,12 @@ def test_complete_holds_exact_git_ref_through_commit_and_sync(
     after = reservation_state(env.engine)
     assert len(after[batch_events.fullname]) == len(before[batch_events.fullname]) + 2
     assert set(before[batch_events.fullname]) < set(after[batch_events.fullname])
-    sync.reconcile.assert_called_once()
-    sync.verify_synchronized.assert_called_once()
+    sync.reconcile_completion.assert_called_once()
+    sync.verify_completed_requirements.assert_called_once()
     with pytest.raises(BatchRejected):
         coordinator.complete(env.id, record.plan.operation_id)
     assert reservation_state(env.engine) == after
-    sync.reconcile.assert_called_once()
+    sync.reconcile_completion.assert_called_once()
 
 
 def test_completion_sync_retry_rechecks_target_after_restart(
@@ -513,7 +528,7 @@ def test_completion_sync_retry_rechecks_target_after_restart(
     assert record.merge is not None
     merge = record.merge.merge_sha
     ref = f"refs/heads/{env.run.branch}"
-    cast(Mock, coordinator.sync).reconcile.side_effect = InterruptedError
+    cast(Mock, coordinator.sync).reconcile_completion.side_effect = InterruptedError
     with pytest.raises(InterruptedError):
         coordinator.complete(env.id, record.plan.operation_id)
     pending = env.store.get(env.id)
@@ -534,8 +549,8 @@ def test_completion_sync_retry_rechecks_target_after_restart(
     assert completed.sync_pending is None and completed.completed == pending.completed
     assert completed.version == pending.version + 1
     assert restarted.synchronize(env.id) == completed
-    sync.reconcile.assert_called_once()
-    sync.verify_synchronized.assert_called_once()
+    sync.reconcile_completion.assert_called_once()
+    sync.verify_completed_requirements.assert_called_once()
 
 
 def test_enqueue_retry_reuses_schedule_after_restart_and_rejects_conflict(
@@ -1040,6 +1055,8 @@ def prepare_git(
     coordinator: BatchCoordinator,
     tmp_path: Path,
     tmp_path_factory: pytest.TempPathFactory,
+    *,
+    prepare_attempt: bool = True,
 ) -> tuple[PacketContext, OwnedRunner]:
     context = env.packet_context()
     private_root = tmp_path_factory.mktemp("batch-dispatch-control").resolve()
@@ -1065,7 +1082,8 @@ def prepare_git(
         frozenset({"quality"}),
     )
     coordinator.lifecycle = lifecycle
-    coordinator.prepare(env.id, uuid4(), context)
+    if prepare_attempt:
+        coordinator.prepare(env.id, uuid4(), context)
     return context, runner
 
 

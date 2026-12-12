@@ -12,13 +12,12 @@ from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.batch import BatchNotFound, BatchRejected, BatchRun, BatchTargetGuard
 from orchestrator.domain.control import ManifestDraft
 from orchestrator.domain.intake import (
-    REQUIREMENTS_V1,
     IntakeManifest,
     IntakeTask,
     IssueIdentity,
     LinearIssue,
 )
-from orchestrator.domain.integration_completion import IntegrationRecord
+from orchestrator.domain.integration_completion import IntegrationRecord, MergeProof
 from orchestrator.domain.jobs import CheckpointSpec, JobRecord, QueueUnavailable
 from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
 from orchestrator.domain.scheduler import BoundaryEvidence
@@ -116,31 +115,62 @@ class BatchCoordinator:
         ):
             raise BatchRejected("fresh exact required batch CI missing")
 
-    def _completed_requirements(
-        self, run: BatchRun, task: IntakeTask, expected_issue: LinearIssue | None = None
-    ) -> str:
+    def _completed_merge(self, run: BatchRun, task: IntakeTask) -> MergeProof:
         identifier = task.identity.identifier
         if identifier not in run.completed:
             raise BatchRejected("trusted batch completion required")
         operation = run.operations[run.completed.index(identifier)]
         record = self.store.integration(operation)
-        if record.merge is None:
+        if record.merge is None or record.plan.issue_id != identifier:
             raise BatchRejected("trusted exact merge required for synchronization")
+        return record.merge
+
+    def _completed_requirements(
+        self,
+        run: BatchRun,
+        manifest: IntakeManifest,
+        task: IntakeTask,
+        expected_issue: LinearIssue | None = None,
+    ) -> str:
+        issue = self.intake.read_approved_issue(manifest, task)
+        if (issue.state, issue.state_type) != ("Done", "completed") or (
+            expected_issue is not None and issue != expected_issue
+        ):
+            raise SyncConflict("completed issue state or scope readback changed")
         return self.sync.verify_completed_requirements(
             task,
             run.reference,
-            merge=record.merge,
-            expected_issue=expected_issue,
+            merge=self._completed_merge(run, task),
+            rule=manifest.issue_content_rule,
+            expected_issue=issue,
         )
 
     def _verify_acknowledged_history(self, run: BatchRun, manifest: IntakeManifest) -> None:
-        if manifest.issue_content_rule != REQUIREMENTS_V1:
-            return
         if run.sync_pending is not None:
-            raise BatchRejected("batch completion synchronization is pending")
+            raise BatchRejected("batch not ready: completion synchronization is pending")
         for task in manifest.tasks:
             if task.identity.identifier in run.completed:
-                self._completed_requirements(run, task)
+                self._completed_requirements(run, manifest, task)
+
+    def _active_requirements(
+        self,
+        manifest: IntakeManifest,
+        task: IntakeTask,
+        issue: LinearIssue,
+    ) -> str:
+        if (issue.state, issue.state_type) not in {
+            ("Backlog", "backlog"),
+            ("Todo", "unstarted"),
+            ("In Progress", "started"),
+            ("In Review", "started"),
+        }:
+            raise SyncConflict("selected issue is no longer in an eligible workflow state")
+        return self.sync.verify_active_requirements(
+            task,
+            manifest.reference,
+            issue,
+            rule=manifest.issue_content_rule,
+        )
 
     def verify_worker_requirements(
         self, draft: ManifestDraft, issues: tuple[LinearIssue, ...]
@@ -168,9 +198,7 @@ class BatchCoordinator:
                 verified.append(issue)
                 continue
             if issue.identity.identifier in run.completed:
-                if (issue.state, issue.state_type) != ("Done", "completed"):
-                    raise SyncConflict("completed issue state readback changed")
-                description = self._completed_requirements(run, task, issue)
+                description = self._completed_requirements(run, manifest, task, issue)
                 completed.add(issue.identity)
             elif issue.state_type == "completed" or issue.state == "Done":
                 raise BatchRejected("trusted batch completion required for reconnect")
@@ -178,7 +206,7 @@ class BatchCoordinator:
                 MANAGED_MARKER in issue.description or issue.identity.identifier == run.active_issue
             ):
                 # A new active issue can still have its initial untouched content.
-                description = self.sync.verify_active_requirements(task, run.reference, issue)
+                description = self._active_requirements(manifest, task, issue)
             else:
                 description = issue.description
             verified.append(issue.model_copy(update={"description": description}))
@@ -214,14 +242,25 @@ class BatchCoordinator:
     def enqueue(self, batch_id: UUID, role: str, operation_id: UUID, seconds: float) -> JobRecord:
         _, _, run = self.store.context(batch_id)
         self._head(run)
-        self._verify_prior_completions(run)
+        self._verify_selected_requirements(run)
         return self.store.enqueue(
             batch_id, run.version, role, operation_id, seconds, self.branches.guard_head
         )
 
-    def _verify_prior_completions(self, run: BatchRun) -> None:
-        if run.completed:
-            self._verify_acknowledged_history(run, self.intake._current(run.reference))
+    def _verify_selected_requirements(self, run: BatchRun) -> None:
+        if run.state != "ACTIVE" or run.active_issue is None or run.sync_pending is not None:
+            raise BatchRejected("current synchronized selected task required")
+        manifest = self.intake._current(run.reference)
+        self._verify_acknowledged_history(run, manifest)
+        task = next(
+            (task for task in manifest.tasks if task.identity.identifier == run.active_issue),
+            None,
+        )
+        if task is None:
+            raise BatchRejected("selected task missing from approved scope")
+        issue = self.intake.read_approved_issue(manifest, task)
+        self._active_requirements(manifest, task, issue)
+        self.intake.require_unchanged(manifest)
 
     def prepare(
         self, batch_id: UUID, lifecycle_id: UUID, context: PacketContext, version: int = 0
@@ -244,21 +283,23 @@ class BatchCoordinator:
             or context.packet.base_sha != run.head_sha
         ):
             raise BatchRejected("current exact selected packet required")
-        self._verify_prior_completions(run)
         old = self.lifecycle.store.find(batch_id, context.task.issue_id)
         if old is not None and old.corrections > plan.request.max_corrections:
             raise BatchRejected("approved shared correction allowance exhausted")
+        self._verify_selected_requirements(run)
         self.lifecycle.prepare_attempt(lifecycle_id, context, version=version)
 
     async def dispatch(self, batch_id: UUID, attempt_id: UUID, evidence: BoundaryEvidence) -> Any:
         _, _, run = self.store.context(batch_id)
         self._head(run)
         intent = self.lifecycle.store.get_preparation(attempt_id)
+        if intent.packet.attempt.policy_pin.batch_id != batch_id:
+            raise BatchRejected("preparation does not bind receiving batch")
         reserved = None
         try:
             with self.branches.guard_startup(batch_id, run.head_sha, attempt_id) as startup:
-                self._verify_prior_completions(run)
                 self.lifecycle.require_startup(intent, startup, before_reservation=True)
+                self._verify_selected_requirements(run)
                 # Commit the permanent hold before any external startup action.
                 try:
                     reserved = self.store.reserve(batch_id, intent, startup=startup)
@@ -301,13 +342,15 @@ class BatchCoordinator:
             )
             if task is None:
                 raise BatchRejected("pending completion is missing from approved scope")
-            if manifest.issue_content_rule == REQUIREMENTS_V1:
-                record = self.store.integration(run.operations[-1])
-                if record.merge is None or record.plan.issue_id != run.sync_pending:
-                    raise BatchRejected("trusted exact merge required for synchronization")
-                self.sync.reconcile_completion(task, run.reference, record.merge)
-                self._completed_requirements(run, task)
-            else:
-                self.sync.reconcile(task.identity, run.reference)
-                self.sync.verify_synchronized(task.identity, run.reference)
+            issue = self.intake.read_approved_issue(manifest, task)
+            merge = self._completed_merge(run, task)
+            self.sync.reconcile_completion(
+                task,
+                run.reference,
+                merge,
+                rule=manifest.issue_content_rule,
+                expected_issue=issue,
+            )
+            self._completed_requirements(run, manifest, task)
+            self.intake.require_unchanged(manifest)
             return self.store.acknowledge_sync(batch_id, run.version, run.sync_pending)
