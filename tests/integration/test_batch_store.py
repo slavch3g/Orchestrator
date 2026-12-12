@@ -4,7 +4,9 @@ import asyncio
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -30,6 +32,7 @@ from orchestrator.domain.jobs import CheckpointSpec, JobClaim
 from orchestrator.domain.lifecycle import CIEvidence, LifecycleRejected, PreparationIntent
 from orchestrator.domain.policy import PacketAttempt
 from orchestrator.domain.scheduler import BoundaryEvidence
+from orchestrator.integrations.batch import GitBatchBranches
 from orchestrator.persistence.authorization import PostgresAuthorizationStore
 from orchestrator.persistence.authorization_tables import authorized_attempts
 from orchestrator.persistence.batch import PostgresBatchStore
@@ -45,16 +48,17 @@ from orchestrator.policies import load_policy
 from tests.integration.test_job_queue import spec
 from tests.unit import test_control_plane, test_supervisor_planning
 from tests.unit.test_supervisor_planning import command, prepared_control
+from tests.unit.test_worktree_handoffs import git
 
 
 class Env:
-    def __init__(self, engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, engine: Engine, monkeypatch: pytest.MonkeyPatch, *, base_sha: str) -> None:
         self.engine = engine
         self.auth = PostgresAuthorizationStore(engine)
         now = self.auth.current_time()
         monkeypatch.setattr(test_control_plane, "NOW", now)
         monkeypatch.setattr(test_supervisor_planning, "NOW", now)
-        self.c, source, self.proposal = prepared_control()
+        self.c, source, self.proposal = prepared_control(base_sha=base_sha)
         self.source = source
         service = self.service = ControlService(
             PostgresControlStore(engine), self.c.auth, self.c.safety, self.auth.current_time, source
@@ -66,7 +70,6 @@ class Env:
         self.store = PostgresBatchStore(engine)
         self.id = self.manifest.batch_id
         self.run = self.store.create(self.id)
-        self.run = self.store.ready(self.id, self.run.version, self.manifest.base_sha)
 
     def select(self, *eligible: str) -> None:
         self.run = self.store.select(self.id, self.run.version, tuple(eligible), self.run.head_sha)
@@ -226,13 +229,15 @@ class Env:
         return record, ci
 
 
-@pytest.fixture
-def env(queue_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
-    value = Env(queue_engine, monkeypatch)
+@contextmanager
+def authorized_env(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, *, base_sha: str = "b" * 40
+) -> Iterator[Env]:
+    value = Env(engine, monkeypatch, base_sha=base_sha)
     try:
         yield value
     finally:
-        with queue_engine.begin() as c:
+        with engine.begin() as c:
             assert c.scalar(text("SELECT current_database()")) == "orchestrator_test"
             c.execute(
                 text("ALTER TABLE audit.control_events DISABLE TRIGGER preserve_control_events")
@@ -241,24 +246,21 @@ def env(queue_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
             c.execute(
                 text("ALTER TABLE audit.control_events ENABLE TRIGGER preserve_control_events")
             )
+
+
+@pytest.fixture
+def env(queue_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
+    with authorized_env(queue_engine, monkeypatch) as value:
+        value.run = value.store.ready(value.id, value.run.version, value.manifest.base_sha)
+        yield value
 
 
 @pytest.fixture
 def other_env(env: Env, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
     # Independently authorized, with the same issue set and immutable anchor.
-    value = Env(env.engine, monkeypatch)
-    try:
+    with authorized_env(env.engine, monkeypatch) as value:
+        value.run = value.store.ready(value.id, value.run.version, value.manifest.base_sha)
         yield value
-    finally:
-        with env.engine.begin() as c:
-            assert c.scalar(text("SELECT current_database()")) == "orchestrator_test"
-            c.execute(
-                text("ALTER TABLE audit.control_events DISABLE TRIGGER preserve_control_events")
-            )
-            c.execute(delete(control_events).where(control_events.c.batch_id == value.id))
-            c.execute(
-                text("ALTER TABLE audit.control_events ENABLE TRIGGER preserve_control_events")
-            )
 
 
 def reservation_state(engine: Engine) -> dict[str, list[str]]:
@@ -278,6 +280,85 @@ def reservation_state(engine: Engine) -> dict[str, list[str]]:
                 authorized_attempts,
             )
         }
+
+
+@pytest.mark.parametrize("interrupt_after_creation", [False, True])
+def test_open_recovers_interrupted_branch_creation(
+    queue_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    interrupt_after_creation: bool,
+) -> None:
+    git(tmp_path, "init", "-b", "develop")
+    git(tmp_path, "remote", "add", "origin", "https://github.com/slavch3g/Orchestrator.git")
+    git(tmp_path, "commit", "--allow-empty", "-m", "approved anchor")
+    anchor = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "commit", "--allow-empty", "-m", "different commit")
+    unrelated_head = git(tmp_path, "rev-parse", "HEAD")
+
+    with authorized_env(queue_engine, monkeypatch, base_sha=anchor) as env:
+        intent = env.run
+        before = reservation_state(queue_engine)
+        refs_before = git(tmp_path, "branch", "--list")
+        branches = GitBatchBranches(tmp_path)
+        coordinator = BatchCoordinator(env.store, branches, Mock(), Mock(), Mock(), Mock())
+        with monkeypatch.context() as fault:
+            target, method = (
+                (env.store, "ready") if interrupt_after_creation else (branches, "ensure")
+            )
+            fault.setattr(target, method, Mock(side_effect=InterruptedError))
+            with pytest.raises(InterruptedError):
+                coordinator.open(env.id)
+
+        assert env.store.get(env.id) == intent
+        assert reservation_state(queue_engine) == before
+        if interrupt_after_creation:
+            assert branches.head(intent.branch) == anchor
+        else:
+            assert git(tmp_path, "branch", "--list") == refs_before
+
+        checkpoint = CheckpointSpec(
+            checkpoint_id=uuid4(), artifact_ref="checkpoints/test.json", content_hash="a" * 64
+        )
+        with pytest.raises(BatchRejected, match="preparation.*open"):
+            env.store.checkpoint(env.id, intent.version, checkpoint, "interrupted branch creation")
+        with pytest.raises(BatchRejected):
+            env.store.resume(env.id, intent.version, anchor)
+        with pytest.raises(BatchRejected):
+            env.store.select(env.id, intent.version, ("LLM-101",), anchor)
+        assert reservation_state(queue_engine) == before
+
+        # Reconnect with fresh adapters. Neither needs in-memory progress from the
+        # interrupted coordinator or a second branch name.
+        queue_engine.dispose()
+        store = PostgresBatchStore(queue_engine)
+        restarted_branches = GitBatchBranches(tmp_path)
+        restarted = BatchCoordinator(store, restarted_branches, Mock(), Mock(), Mock(), Mock())
+        if not interrupt_after_creation:
+            git(tmp_path, "branch", intent.branch, unrelated_head)
+            wrong_refs = git(tmp_path, "show-ref", "--heads")
+            with pytest.raises(BatchRejected, match="differs from approved anchor"):
+                restarted.open(env.id)
+            assert git(tmp_path, "show-ref", "--heads") == wrong_refs
+            assert reservation_state(queue_engine) == before
+            # Remove only the conflicting ref deliberately planted by this fixture.
+            git(tmp_path, "update-ref", "-d", f"refs/heads/{intent.branch}", unrelated_head)
+
+        ready = restarted.open(env.id)
+        assert ready == intent.model_copy(update={"version": intent.version + 1, "state": "READY"})
+        with pytest.raises(BatchRejected):
+            store.ready(env.id, intent.version, anchor)
+        assert restarted.open(env.id) == ready
+        assert git(tmp_path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads") == (
+            f"refs/heads/{intent.branch} {anchor}\nrefs/heads/develop {unrelated_head}"
+        )
+        assert git(tmp_path, "branch", "--show-current") == "develop"
+        after = reservation_state(queue_engine)
+        events = after.pop(batch_events.fullname)
+        assert set(before.pop(batch_events.fullname)) < set(events)
+        assert len(events) == 2
+        assert after.pop(batch_runs.fullname) != before.pop(batch_runs.fullname)
+        assert after == before
 
 
 @pytest.mark.parametrize("via_dispatch", [False, True])

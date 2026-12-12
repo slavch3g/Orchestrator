@@ -8,6 +8,10 @@ No agent can approve a manifest, supply trusted receipts or directly write SQL.
 `BatchCoordinator.open` persists PREPARING before creating the sole deterministic
 `batch/<batch UUID>` branch at the immutable manifest anchor. A repeated open
 inspects the same intent/branch; it never creates another branch or moves a ref.
+Checkpoints during PREPARING are rejected and leave the intent and journal intact.
+After interruption, call `open` again with current authority. It creates a missing
+branch or acknowledges the existing branch at the exact anchor before marking the
+batch READY. An existing branch at a different commit blocks acknowledgment.
 The scoped local Git adapter checks repository identity and preserves checkout,
 unrelated branches and edits. Remote write/dispatch transports remain unactivated.
 

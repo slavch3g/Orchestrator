@@ -120,10 +120,12 @@ class Configuration:
         return self.value
 
 
-def prepared_control() -> tuple[Context, Configuration, ManifestDraft]:
+def prepared_control(*, base_sha: str = "b" * 40) -> tuple[Context, Configuration, ManifestDraft]:
     request, issues, configuration = scenario()
+    request = request.model_copy(update={"base_sha": base_sha})
     c = Context()
     c.safety.issues = {i.identity.id: i for i in issues}
+    c.safety.base_sha = lambda: base_sha  # type: ignore[method-assign]
     c.safety.policy_sha256 = lambda: load_policy().digest  # type: ignore[method-assign]
     c.safety.allowed_models = lambda: frozenset({"gpt-6.1-sol"})  # type: ignore[method-assign]
     source = Configuration(configuration)

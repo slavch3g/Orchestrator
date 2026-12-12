@@ -336,6 +336,8 @@ class PostgresBatchStore:
             run = self._get(c, batch_id)
             if run.version != version or run.state == "FINAL_CHECKS":
                 raise BatchRejected("stale checkpoint")
+            if run.state == "PREPARING":
+                raise BatchRejected("batch preparation must be recovered through open")
             return self._save(
                 c,
                 run,
