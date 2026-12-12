@@ -63,6 +63,16 @@ transaction. The batch store confirms the fresh reservation on that same ownersh
 object after commit. A released, terminated or reacquired lock cannot use a prior
 time hold to consume a preparation.
 
+Reservation, preparation consumption and lifecycle registration recheck ownership
+inside their PostgreSQL transactions after the blocking writes and before commit.
+Loss observed there rolls back that operation. Earlier committed holds remain
+charged. If PostgreSQL may have committed, or a reservation committed but lost its
+Git owner before attestation, control quarantines the exact preparation and lease
+for verified recovery. A cancellation or deadline violation invalidates registration
+even if its database thread is still running. A registration that already committed
+can be recovered using trusted stop evidence and cannot start monitoring on an
+unconfirmed result.
+
 Lifecycle and scheduler startup verify the active transaction and bound scope.
 The scheduler also checks the prepared worktree's Git repository and uses the
 registration port installed by the lifecycle. It releases the lock on the event

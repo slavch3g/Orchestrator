@@ -448,11 +448,12 @@ class Scheduler:
             if startup is not None:
                 assert register_batch is not None
                 await self._bounded(lambda: register_batch(handle, startup), hard)
-                startup.require_live()
-                startup.release()
+                startup.confirm_registration()
             elif on_started is not None:
                 await self._bounded(lambda: on_started(handle), hard)
         except BaseException:
+            if startup is not None:
+                startup.cancel_startup()
             if handle is not None and self.runner.owns_handle(handle, request):
                 await self._stop_owned_after_authority_loss(identity, handle, hard)
             else:

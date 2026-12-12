@@ -10,7 +10,7 @@ from orchestrator.application.worktree_handoffs import PacketContext
 from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.batch import BatchRejected, BatchRun, BatchTargetGuard
 from orchestrator.domain.integration_completion import IntegrationRecord
-from orchestrator.domain.jobs import CheckpointSpec, JobRecord
+from orchestrator.domain.jobs import CheckpointSpec, JobRecord, QueueUnavailable
 from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
 from orchestrator.domain.scheduler import BoundaryEvidence
 from orchestrator.domain.supervisor import SupervisorPlan
@@ -167,7 +167,11 @@ class BatchCoordinator:
             with self.branches.guard_startup(batch_id, run.head_sha, attempt_id) as startup:
                 self.lifecycle.require_startup(intent, startup, before_reservation=True)
                 # Commit the permanent hold before any external startup action.
-                reserved = self.store.reserve(batch_id, intent, startup=startup)
+                try:
+                    reserved = self.store.reserve(batch_id, intent, startup=startup)
+                except QueueUnavailable as exc:
+                    self.lifecycle.quarantine_uncertain_startup(intent, exc)
+                    raise
                 return await self.lifecycle.dispatch_prepared(attempt_id, evidence, startup=startup)
         except Exception:
             if reserved is not None:

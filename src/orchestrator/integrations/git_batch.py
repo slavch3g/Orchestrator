@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from select import select
+from threading import Event
 from typing import Self, final
 from uuid import UUID
 
@@ -151,6 +152,8 @@ class GitBatchStartup:
         self._process: subprocess.Popen[bytes] | None = None
         self._entered = False
         self._reserved = False
+        self._startup_cancelled = Event()
+        self._registration_confirmed = False
 
     def __enter__(self) -> Self:
         if self._entered:
@@ -168,6 +171,21 @@ class GitBatchStartup:
         process = self._process
         if process is None or process.poll() is not None:
             raise BatchRejected("batch_target_guard_not_live")
+        if self._startup_cancelled.is_set():
+            raise BatchRejected("batch_target_guard_startup_cancelled")
+
+    @property
+    def registration_confirmed(self) -> bool:
+        return self._registration_confirmed
+
+    def cancel_startup(self) -> None:
+        # A cancelled await does not stop an in-flight database thread.
+        self._startup_cancelled.set()
+
+    def confirm_registration(self) -> None:
+        self.require_live()
+        self.release()
+        self._registration_confirmed = True
 
     def _confirm_reservation(self, batch_id: UUID, head: str, attempt_id: UUID) -> None:
         # Called by the trusted store only after the new reservation commits.

@@ -11,7 +11,7 @@ from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.batch import BatchRejected, BatchRun, BatchTargetGuard
 from orchestrator.domain.intake import ManifestReference
 from orchestrator.domain.integration_completion import IntegrationRecord
-from orchestrator.domain.jobs import CheckpointSpec, JobRecord, JobSpec
+from orchestrator.domain.jobs import CheckpointSpec, JobRecord, JobSpec, QueueUnavailable
 from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
 from orchestrator.domain.supervisor import SupervisorPlan
 from orchestrator.integrations.git_batch import GitBatchStartup
@@ -344,8 +344,15 @@ class PostgresBatchStore:
                 ),
                 uuid4(),
             )
+            if startup is not None:
+                startup.verify(batch_id, run.head_sha, attempt_id)
         if startup is not None:
-            startup._confirm_reservation(batch_id, reserved.head_sha, attempt_id)
+            try:
+                startup._confirm_reservation(batch_id, reserved.head_sha, attempt_id)
+            except BatchRejected:
+                raise QueueUnavailable(
+                    "batch_reservation_committed_guard_lost_reconcile_required"
+                ) from None
         return reserved
 
     def complete(

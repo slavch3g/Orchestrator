@@ -53,6 +53,11 @@ Autonomous batch dispatch also requires the live startup ownership described in 
 protected the newly committed reservation and uses the lifecycle's registration
 port. After the registration transaction returns successfully, the scheduler
 releases the guard before entering worker monitoring.
+The persistence gates recheck that owner after the SQL work for consumption and
+registration. Cancellation invalidates the guard for pending writes. If a
+transaction may have committed, the preparation and singleton lease require exact
+reconciliation before the slot can be released, including when a registration
+event arrived after the caller lost its acknowledgment.
 Even an initial attempt that never registered is durably discoverable by attempt ID
 and lifecycle identity, independently of local Python/controller memory.
 
