@@ -242,9 +242,17 @@ def reservation(
 
 
 def validate_chain(connection: Connection, manifest: ApprovedManifest, run: BatchRun) -> str:
+    verified_chain(connection, manifest, run, approved_plan(connection, manifest))
+    return run.head_sha
+
+
+def verified_chain(
+    connection: Connection, manifest: ApprovedManifest, run: BatchRun, plan: SupervisorPlan
+) -> tuple[IntegrationRecord, ...]:
     head = run.anchor_sha
     previous = head
-    allowed = {t.input.snapshot.issue_id for t in approved_plan(connection, manifest).ordered_tasks}
+    receipts: list[IntegrationRecord] = []
+    allowed = {t.input.snapshot.issue_id for t in plan.ordered_tasks}
     if not (set(run.completed) | {f.issue_id for f in run.failures}) <= allowed:
         raise AuthorizationDenied("unapproved completed issue")
     for index, (identifier, operation) in enumerate(
@@ -272,7 +280,8 @@ def validate_chain(connection: Connection, manifest: ApprovedManifest, run: Batc
             else None
         )
         if (
-            record.phase != "done"
+            record.plan.operation_id != operation
+            or record.phase != "done"
             or record.plan.kind != "issue"
             or pin != pin_batch(manifest, load_policy(), proof)
             or record.merge is None
@@ -295,6 +304,7 @@ def validate_chain(connection: Connection, manifest: ApprovedManifest, run: Batc
             or not record.merge.target_contains_merge
         ):
             raise AuthorizationDenied("invalid completed batch integration chain")
+        receipts.append(record)
         previous, head = head, record.merge.merge_sha
     if head != run.head_sha or (
         run.operations
@@ -308,4 +318,4 @@ def validate_chain(connection: Connection, manifest: ApprovedManifest, run: Batc
         )
     ):
         raise AuthorizationDenied("unvalidated batch head")
-    return head
+    return tuple(receipts)

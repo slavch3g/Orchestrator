@@ -65,7 +65,7 @@ def test_upgrade_from_each_branch_preserves_existing_data_and_merges_heads(
         with engine.connect() as connection:
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0068_verified_quota_retry"
+                == "0095_batch_pr_request"
             )
             assert (
                 connection.scalar(

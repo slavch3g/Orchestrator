@@ -6,7 +6,10 @@ from alembic.script import ScriptDirectory
 
 def test_parent_migration_graph_has_one_history_preserving_join() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["0068_verified_quota_retry"]
+    assert scripts.get_heads() == ["0095_batch_pr_request"]
+    assert (
+        scripts.get_revision("0095_batch_pr_request").down_revision == "0068_verified_quota_retry"
+    )
     assert (
         scripts.get_revision("0068_verified_quota_retry").down_revision == "0066_supervisor_batches"
     )

@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from uuid import UUID, uuid4
 
+from pydantic import ValidationError
 from sqlalchemy import Connection, Engine, insert, select, text, update
 
 from orchestrator.application.github import REQUIRED_JOBS
@@ -16,6 +17,12 @@ from orchestrator.domain.batch import (
     BatchTargetGuard,
     StoppedBatchAttempt,
     UnboundBatchClaim,
+)
+from orchestrator.domain.batch_pr import (
+    BatchPRConfirmation,
+    BatchPRLookup,
+    BatchPRRequest,
+    BatchPRSendDecision,
 )
 from orchestrator.domain.intake import ManifestReference
 from orchestrator.domain.integration_completion import IntegrationRecord
@@ -41,6 +48,11 @@ from orchestrator.persistence.batch_authority import (
     selected_attempt_role,
     validate_chain,
 )
+from orchestrator.persistence.batch_pr import (
+    BatchPRRecords,
+    require_current_evidence,
+    verified_final_binding,
+)
 from orchestrator.persistence.batch_tables import batch_attempts, batch_events, batch_runs
 from orchestrator.persistence.completion_tables import integrations
 from orchestrator.persistence.job_queue import PostgresJobQueue
@@ -57,8 +69,9 @@ from orchestrator.policies import load_policy
 
 
 class PostgresBatchStore:
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, *, pr_records: BatchPRRecords | None = None) -> None:
         self.engine = engine
+        self._pr_records = pr_records
 
     @staticmethod
     def _lock_control(c: Connection, batch_id: UUID) -> None:
@@ -111,14 +124,17 @@ class PostgresBatchStore:
                 )
             )
         else:
-            c.execute(
+            updated = c.scalar(
                 update(batch_runs)
                 .where(
                     batch_runs.c.batch_id == value.reference.batch_id,
                     batch_runs.c.version == old.version,
                 )
                 .values(version=value.version, payload=value.model_dump(mode="json"))
+                .returning(batch_runs.c.version)
             )
+            if updated != value.version:
+                raise BatchRejected("batch version changed before journal write")
         c.execute(
             insert(batch_events).values(
                 event_id=event_id,
@@ -785,7 +801,8 @@ class PostgresBatchStore:
                 raise BatchRejected("settled active integration required")
             record = IntegrationRecord.model_validate(raw)
             if (
-                record.phase != "done"
+                record.plan.operation_id != operation
+                or record.phase != "done"
                 or record.merge is None
                 or record.plan.issue_id != run.active_issue
                 or record.plan.target != run.branch
@@ -816,10 +833,6 @@ class PostgresBatchStore:
             )
             # Validate the whole authoritative receipt chain before advancing.
             self._save(c, run, value, uuid4())
-            # run_base needs an active target; use the last issue only for this
-            # read validation, without persisting an executable selection.
-            from orchestrator.persistence.batch_authority import validate_chain
-
             validate_chain(c, m, value)
             return value
 
@@ -866,3 +879,109 @@ class PostgresBatchStore:
                 ),
                 uuid4(),
             )
+
+    def reserve_final_pr(
+        self, batch_id: UUID, expected_version: int
+    ) -> BatchPRSendDecision | BatchPRLookup:
+        """Reserve once; only an acknowledged first commit carries a send decision."""
+        if type(expected_version) is not int or expected_version < 1:
+            raise BatchRejected("a positive journal version is required")
+        try:
+            with queue_transaction(self.engine) as c:
+                slot = c.execute(
+                    select(execution_slot.c.active_attempt_id)
+                    .where(execution_slot.c.slot_id == 1)
+                    .with_for_update()
+                ).one()
+                self._lock_control(c, batch_id)
+                manifest, plan = self._authority(c, batch_id)
+                run = self._get(c, batch_id)
+                if run.final_pr_request is not None:
+                    return BatchPRLookup(batch_id, "already_reserved")
+                if run.version != expected_version:
+                    return BatchPRLookup(batch_id, "stale_version")
+                self._bound(run, manifest, expected_version)
+                binding, finalized_at = verified_final_binding(c, manifest, plan, run, slot[0])
+                raw = self._pr_records.current_evidence(c, batch_id) if self._pr_records else None
+                now = database_now(c)
+                if not manifest.not_before <= now < manifest.expires_at:
+                    raise BatchRejected("batch approval expired before reservation")
+                evidence = require_current_evidence(raw, binding, finalized_at, now)
+                valid_from = max(
+                    manifest.not_before,
+                    manifest.approved_at,
+                    evidence.refs_observed_at,
+                    evidence.regression.observed_at,
+                    evidence.review.observed_at,
+                    evidence.permit.valid_from,
+                )
+                expires_at = min(
+                    manifest.expires_at,
+                    evidence.refs_expires_at,
+                    evidence.regression.expires_at,
+                    evidence.review.expires_at,
+                    evidence.permit.expires_at,
+                )
+                request = BatchPRRequest.reserve(evidence, run.version + 1, now)
+                self._save(
+                    c,
+                    run,
+                    run.model_copy(
+                        update={"version": request.journal_version, "final_pr_request": request}
+                    ),
+                    request.operation_id,
+                )
+                if not valid_from <= database_now(c) < expires_at:
+                    raise BatchRejected("batch PR authority or evidence expired while writing")
+        except QueueUnavailable:
+            return BatchPRLookup(batch_id, "commit_unknown")
+        return BatchPRSendDecision._after_commit(request)
+
+    def lookup_final_pr(
+        self, batch_id: UUID
+    ) -> tuple[BatchPRRequest, BatchPRConfirmation | None] | None:
+        """Inspect the durable outcome after any restart or uncertain reply."""
+        run = self.get(batch_id)
+        if run.final_pr_request is None:
+            return None
+        return run.final_pr_request, run.final_pr_confirmation
+
+    def confirm_final_pr(self, batch_id: UUID, proof_id: UUID) -> BatchPRConfirmation:
+        """Bind one independently verified creation receipt to the existing request."""
+        with queue_transaction(self.engine) as c:
+            self._lock_control(c, batch_id)
+            manifest, _ = self._authority(c, batch_id)
+            run = self._get(c, batch_id)
+            self._bound(run, manifest, run.version)
+            request = run.final_pr_request
+            if request is None or self._pr_records is None:
+                raise BatchRejected("committed request and trusted confirmation source required")
+            raw = self._pr_records.verified_confirmation(c, request, proof_id)
+            if raw is None:
+                raise BatchRejected("no current verified PR confirmation for this request")
+            try:
+                proof = BatchPRConfirmation.model_validate(raw.model_dump())
+            except ValidationError:
+                raise BatchRejected("invalid verified PR confirmation") from None
+            now = database_now(c)
+            if (
+                proof.proof_id != proof_id
+                or not proof.matches(request)
+                or proof.observed_at > now
+                or now >= manifest.expires_at
+            ):
+                raise BatchRejected("verified PR confirmation does not bind this current request")
+            if run.final_pr_confirmation is not None:
+                if proof != run.final_pr_confirmation:
+                    raise BatchRejected("conflicting PR confirmation")
+                return proof
+            self._save(
+                c,
+                run,
+                run.model_copy(update={"version": run.version + 1, "final_pr_confirmation": proof}),
+                proof.proof_id,
+            )
+            valid_from = max(manifest.not_before, manifest.approved_at, proof.observed_at)
+            if not valid_from <= database_now(c) < manifest.expires_at:
+                raise BatchRejected("batch PR confirmation authority expired while writing")
+            return proof
