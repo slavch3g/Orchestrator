@@ -170,3 +170,40 @@ batch and approved requirements. It accepts completed issues only with the
 durable integration, acknowledgment and current exact Linear readback.
 Fresh planning remains strict. The control response remains metadata-only,
 and the existing worker, transport and funding gates still apply.
+
+## Monitoring and failed-task isolation
+
+Consumers can read bounded, ordered batch events after a persisted version.
+The event read does not trigger work. An exact stop event is handled through
+the lifecycle and the existing lease
+verifier. The batch records a terminal failure only after the stopped attempt
+and its current approved lifecycle agree. The batch event atomically records
+the failed task and clears its selection while retaining the pending sync,
+the verified stop, and all prior time holds. A pending stop retains the execution
+slot. A pending or inconsistent Linear readback blocks further selection.
+
+A failed task stays out of the verified merge history and cannot satisfy an
+approved dependency. Once the scoped execution log is verified and acknowledged,
+the existing selection rules can admit eligible independent work. Replaying
+the stop or recovering after an ambiguous acknowledgment reads existing evidence
+and avoids a duplicate log, hold or task start. Fresh Git, CI, user requirements,
+authority, quota, funding and deadline checks still govern each new start.
+
+New restricted SUP approvals bind a shared two-attempt ceiling across DEV and
+REV, including requeued jobs. An explicitly tighter correction or role limit
+still applies. Previously approved hashes keep their original interpretation.
+A denied start retains its preparation and reservation until exact stop
+reconciliation. A verified quota-only pause can retain eligible lifecycle
+progress. A new start still requires fresh post-reset telemetry through the
+existing scheduler gate and uses the original allowance.
+
+Migration 0068 retains the unique active preparation guard and permits
+multiple historical preparations at a lifecycle version only after trusted
+control verifies an unstarted, resolved quota pause. Older preparation
+history stays immutable.
+
+An active selection with stale intake or a moved target can be explicitly
+deferred without modifying any Git history or releasing a reservation.
+Revocation between branch intent and creation keeps the scoped branch and the
+original pending preparation. This work preserves existing partial READY and
+final integration behavior.

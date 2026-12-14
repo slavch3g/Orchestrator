@@ -10,7 +10,7 @@ case "$PR_BASE" in
     esac ;;
   llm-30-supervisor)
     case "$PR_HEAD" in
-      llm-63-sup-manifest-planning|llm-66-batch-lifecycle) ;;
+      llm-63-sup-manifest-planning|llm-66-batch-lifecycle|llm-68-monitoring) ;;
       *) echo 'LLM-30 child route requires explicit authorization'; exit 1 ;;
     esac ;;
   develop|main|batch/*|llm-11-scheduler|llm-13-orchestration|llm-15-integrations) ;;
@@ -32,6 +32,9 @@ if [ "$PR_HEAD" = llm-63-sup-manifest-planning ] && [ "$PR_BASE" != llm-30-super
 fi
 if [ "$PR_HEAD" = llm-66-batch-lifecycle ] && [ "$PR_BASE" != llm-30-supervisor ]; then
   echo 'LLM-66 child must target llm-30-supervisor'; exit 1
+fi
+if [ "$PR_HEAD" = llm-68-monitoring ] && [ "$PR_BASE" != llm-30-supervisor ]; then
+  echo 'LLM-68 child must target llm-30-supervisor'; exit 1
 fi
 if [ "$PR_HEAD" = llm-30-supervisor ] && [ "$PR_BASE" != develop ]; then
   echo 'Supervised LLM-30 parent must target develop'; exit 1

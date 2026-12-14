@@ -70,7 +70,7 @@ def scenario() -> tuple[EveningRequest, tuple[LinearIssue, ...], RoutingConfigur
         expires_at=NOW + timedelta(hours=2),
         max_tasks=3,
         max_attempt_seconds=1800,
-        max_corrections=3,
+        max_corrections=1,
         total_time_budget_seconds=4000,
     )
     observed = (second, external, independent, first)
@@ -364,7 +364,7 @@ def test_exact_authenticated_approval_handoff_revision_and_revocation() -> None:
     assert not approved.execution_allowed
     assert manifest.planning_hash == proposal.supervisor_plan.digest  # type: ignore[union-attr]
     assert manifest.approval_id == approved.snapshot.approval_id
-    assert len(manifest.tasks) == 6 and all(t.max_attempts == 4 for t in manifest.tasks)
+    assert len(manifest.tasks) == 6 and all(t.max_attempts == 2 for t in manifest.tasks)
     assert all(
         t.scope_hash
         == next(
@@ -677,10 +677,14 @@ def test_aggregate_correction_estimates_fit_authorized_attempt_count_and_cap(
     )
     if excess_seconds:
         with pytest.raises(PlanningRejected):
-            plan_evening(request, issues, configuration, load_policy(), NOW)
+            plan_evening(
+                request, issues, configuration, load_policy(), NOW, pilot_attempt_limit=None
+            )
     else:
         # With multiple rounds, aggregate correction effort can exceed ONE cap.
-        assert plan_evening(request, issues, configuration, load_policy(), NOW).supervisor_plan
+        assert plan_evening(
+            request, issues, configuration, load_policy(), NOW, pilot_attempt_limit=None
+        ).supervisor_plan
 
 
 def test_approved_budget_is_hash_bound_and_pre_budget_SUP_hash_is_preserved() -> None:

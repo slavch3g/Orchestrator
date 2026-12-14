@@ -15,6 +15,18 @@ from orchestrator.domain.lifecycle import CIEvidence
 type BatchTargetGuard = Callable[[str, str], AbstractContextManager[None]]
 
 
+class BatchFailure(AuthorizationContract):
+    issue_id: str = Field(pattern=r"^LLM-[1-9][0-9]*$")
+    lifecycle_id: UUID
+    attempt_id: UUID
+    verification_id: UUID
+    role: Literal["DEV", "REV"]
+    correction: int = Field(ge=0, le=3)
+    base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    outcome: Literal["succeeded", "failed", "timed_out", "interrupted", "cancelled"]
+    reason: str = Field(min_length=1, max_length=1000)
+
+
 class BatchRun(AuthorizationContract):
     reference: ManifestReference
     version: int = Field(strict=True, gt=0)
@@ -24,6 +36,7 @@ class BatchRun(AuthorizationContract):
     state: Literal["PREPARING", "READY", "ACTIVE", "DEFERRED", "FINAL_CHECKS"]
     active_issue: str | None = None
     completed: tuple[str, ...] = ()
+    failures: tuple[BatchFailure, ...] = Field(default=(), exclude_if=lambda v: not v)
     operations: tuple[UUID, ...] = ()
     total_seconds: float = Field(gt=0, allow_inf_nan=False)
     reserved_seconds: float = Field(default=0, ge=0, allow_inf_nan=False)
@@ -44,6 +57,13 @@ class BatchRun(AuthorizationContract):
             raise ValueError("unique append-only completion history required")
         if len(self.completed) != len(self.operations) or self.active_issue in self.completed:
             raise ValueError("completion/active identity mismatch")
+        failed = {item.issue_id for item in self.failures}
+        if (
+            len(failed) != len(self.failures)
+            or failed.intersection(self.completed)
+            or self.active_issue in failed
+        ):
+            raise ValueError("unique failed issues must remain outside completion and selection")
         if self.state == "ACTIVE" and self.active_issue is None:
             raise ValueError("single active issue required")
         if self.state in {"PREPARING", "READY", "FINAL_CHECKS"} and self.active_issue is not None:

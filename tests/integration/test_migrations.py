@@ -71,7 +71,7 @@ def test_postgresql_migration_round_trip(monkeypatch: pytest.MonkeyPatch) -> Non
             assert schemas <= set(inspect(connection).get_schema_names())
             assert (
                 connection.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0066_supervisor_batches"
+                == "0068_verified_quota_retry"
             )
             assert set(inspect(connection).get_table_names(schema="audit")) == {
                 "linear_sync_checkpoints",

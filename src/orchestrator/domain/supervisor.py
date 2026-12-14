@@ -62,6 +62,7 @@ class PlannedTask(AuthorizationContract):
 
 class SupervisorPlan(AuthorizationContract):
     request: EveningRequest
+    pilot_attempt_limit: Literal[2] | None = Field(default=None, exclude_if=lambda v: v is None)
     policy_reference: str
     routing_configuration_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     ordered_tasks: tuple[PlannedTask, ...] = Field(min_length=1, max_length=50)

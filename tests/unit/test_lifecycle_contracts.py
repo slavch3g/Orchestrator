@@ -23,7 +23,7 @@ def test_failure_uses_one_bounded_counter_and_invalidates_evidence(
         used_attempts=(dev.session.lease_identity.attempt_id,),
         reason="fixture",
     )
-    failed = correction(value, "CI_or_DEV_or_REV_failure")
+    failed = correction(value, "CI_or_DEV_or_REV_failure", approved_limit=3)
     assert failed.corrections == min(round_number + 1, 3)
     assert failed.phase == ("FAILED" if round_number == 3 else "CORRECTION")
     assert failed.ci is None and failed.rev_record_id is None

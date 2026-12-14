@@ -133,7 +133,7 @@ def validate_chain(connection: Connection, manifest: ApprovedManifest, run: Batc
     head = run.anchor_sha
     previous = head
     allowed = {t.input.snapshot.issue_id for t in approved_plan(connection, manifest).ordered_tasks}
-    if not set(run.completed) <= allowed:
+    if not (set(run.completed) | {f.issue_id for f in run.failures}) <= allowed:
         raise AuthorizationDenied("unapproved completed issue")
     for index, (identifier, operation) in enumerate(
         zip(run.completed, run.operations, strict=True)

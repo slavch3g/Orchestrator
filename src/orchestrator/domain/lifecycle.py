@@ -96,8 +96,8 @@ class PreparationIntent(AuthorizationContract):
     phase: Literal["prepared", "dispatching", "registered", "reconciling", "resolved"] = "prepared"
 
 
-def correction(state: Lifecycle, reason: str) -> Lifecycle:
-    exhausted = state.corrections == 3
+def correction(state: Lifecycle, reason: str, *, approved_limit: int) -> Lifecycle:
+    exhausted = state.corrections >= approved_limit
     return state.model_copy(
         update={
             "phase": "FAILED" if exhausted else "CORRECTION",

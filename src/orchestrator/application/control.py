@@ -208,6 +208,8 @@ class ControlService:
     def _require_new_sup_content_rule(draft: ManifestDraft) -> None:
         if draft.supervisor_plan is not None and draft.issue_content_rule != REQUIREMENTS_V1:
             raise ControlDenied("new SUP approval requires an explicit requirements content rule")
+        if draft.supervisor_plan is not None and draft.supervisor_plan.pilot_attempt_limit != 2:
+            raise ControlDenied("new SUP approval requires a pinned pilot attempt limit")
 
     def execute(self, principal: Principal, command: ControlCommand) -> ControlReply:
         self._permit(principal, command.action)

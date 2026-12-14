@@ -147,7 +147,7 @@ class Env:
         self.run = self.store.select(self.id, self.run.version, tuple(eligible), self.run.head_sha)
 
     def packet_context(
-        self, seconds: float = 600, *, review: ReviewTarget | None = None
+        self, seconds: float = 600, *, review: ReviewTarget | None = None, round_number: int = 0
     ) -> PacketContext:
         identifier = self.run.active_issue
         assert identifier is not None
@@ -179,8 +179,8 @@ class Env:
             attempt_id=claim.attempt.attempt_id,
             session_id=uuid4(),
             role=role,
-            number=1,
-            correction_round=0,
+            number=claim.attempt.attempt_number,
+            correction_round=round_number,
             deadline=claim.attempt.deadline,
             time_budget_seconds=seconds,
             model="gpt-6.1-sol",
@@ -198,9 +198,15 @@ class Env:
         )
         policy = load_policy()
         packet = compile_packet(
-            policy, self.manifest, claim, attempt, task, self.auth.current_time()
+            policy,
+            self.manifest,
+            claim,
+            attempt,
+            task,
+            self.auth.current_time(),
+            lifecycle_round=round_number,
         )
-        return PacketContext(policy, self.manifest, claim, attempt, task, packet, 0)
+        return PacketContext(policy, self.manifest, claim, attempt, task, packet, round_number)
 
     def intent(self, seconds: float = 600) -> PreparationIntent:
         context = self.packet_context(seconds)

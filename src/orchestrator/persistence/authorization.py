@@ -8,7 +8,7 @@ from datetime import datetime
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Connection, Engine, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from orchestrator.application.authorization import evaluate_authorization, require_manifest_policy
@@ -29,6 +29,21 @@ from orchestrator.persistence.authorization_tables import (
 from orchestrator.persistence.batch_authority import reservation, run_base
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
 from orchestrator.persistence.transactions import database_now, queue_transaction
+
+
+def task_attempt_counts(
+    connection: Connection, manifest: ApprovedManifest, issue_id: str
+) -> dict[str, int]:
+    rows = connection.execute(
+        select(authorized_attempts.c.role, func.count())
+        .where(
+            authorized_attempts.c.batch_id == manifest.batch_id,
+            authorized_attempts.c.revision == manifest.revision,
+            authorized_attempts.c.issue_id == issue_id,
+        )
+        .group_by(authorized_attempts.c.role)
+    )
+    return {role: count for role, count in rows}
 
 
 class PostgresAuthorizationStore:
@@ -244,22 +259,16 @@ class PostgresAuthorizationStore:
                     .one_or_none()
                 )
                 if existing is None:
-                    used = c.scalar(
-                        select(func.count())
-                        .select_from(authorized_attempts)
-                        .where(
-                            authorized_attempts.c.batch_id == job.batch_id,
-                            authorized_attempts.c.revision == job.manifest_revision,
-                            authorized_attempts.c.issue_id == job.issue_id,
-                            authorized_attempts.c.role == job.role,
-                        )
-                    )
+                    used = task_attempt_counts(c, manifest, job.issue_id)
                     permission = next(
                         t
                         for t in manifest.tasks
                         if (t.issue_id, t.role) == (job.issue_id, job.role)
                     )
-                    if used is None or used >= permission.max_attempts:
+                    if used.get(job.role, 0) >= permission.max_attempts or (
+                        manifest.pilot_attempt_limit is not None
+                        and sum(used.values()) >= manifest.pilot_attempt_limit
+                    ):
                         raise AuthorizationDenied("task_attempt_allowance_exhausted")
                     c.execute(
                         insert(authorized_attempts).values(

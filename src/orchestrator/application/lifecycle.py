@@ -24,7 +24,7 @@ from orchestrator.domain.lifecycle import (
 )
 from orchestrator.domain.policy import content_hash
 from orchestrator.domain.runner import ExecutionRequest
-from orchestrator.domain.scheduler import BoundaryEvidence
+from orchestrator.domain.scheduler import BoundaryEvidence, is_quota_pause
 from orchestrator.integrations.git_batch import GitBatchStartup
 
 
@@ -39,6 +39,7 @@ class LifecycleStore(Protocol):
     def resolve_preparation(self, attempt_id: UUID) -> None: ...
     def find(self, batch_id: UUID, issue_id: str) -> Lifecycle | None: ...
     def get(self, lifecycle_id: UUID) -> Lifecycle: ...
+    def correction_limit(self, state: Lifecycle) -> int: ...
     def save(
         self,
         value: Lifecycle,
@@ -74,6 +75,9 @@ class CorrectionLifecycle:
         self.scheduler.review_binding = self._review_binding
         self.scheduler.dispatch_guard = self._dispatch_guard
         self.scheduler.register_batch_startup = self._register_started
+
+    def _correction(self, state: Lifecycle, reason: str) -> Lifecycle:
+        return correction(state, reason, approved_limit=self.store.correction_limit(state))
 
     def _load(self, lifecycle_id: UUID, version: int) -> Lifecycle:
         value = self.store.get(lifecycle_id)
@@ -407,7 +411,7 @@ class CorrectionLifecycle:
         attempt = self.scheduler.queue.get_attempt(attempt_id)
         if attempt is None or attempt.identity != intent.lease_identity:
             raise LifecycleRejected("preparation_attempt_identity_changed")
-        self.scheduler.recover(
+        stopped = self.scheduler.recover(
             intent.lease_identity,
             attempt.verification_id or verification_id,
             attempt.reported_outcome or "interrupted",
@@ -417,7 +421,14 @@ class CorrectionLifecycle:
         old = self.store.find(
             intent.packet.attempt.policy_pin.batch_id, intent.packet.task_data.issue_id
         )
-        if old is not None and old.phase != "FAILED":
+        dispatch = self.scheduler.journal.dispatch_event(attempt_id)
+        quota_pause = (
+            stopped.execution_ref is None
+            and dispatch is not None
+            and dispatch.identity == stopped.identity
+            and is_quota_pause(dispatch)
+        )
+        if old is not None and old.phase != "FAILED" and not quota_pause:
             self._save(
                 old,
                 old.model_copy(
@@ -593,7 +604,7 @@ class CorrectionLifecycle:
                     }
                 )
             else:
-                value = correction(old, "deterministic_CI_failed")
+                value = self._correction(old, "deterministic_CI_failed")
         elif any(v != "success" for v in evidence.checks.values()):
             if old.phase == "CI":
                 return old
@@ -791,7 +802,7 @@ class CorrectionLifecycle:
             retry=False,
         )
         if old.pending_outcome != "succeeded":
-            value = correction(old, "attempt_failed_or_interrupted")
+            value = self._correction(old, "attempt_failed_or_interrupted")
         elif old.session.packet.attempt.role == "DEV":
             value = old.model_copy(
                 update={
@@ -810,7 +821,7 @@ class CorrectionLifecycle:
                 or not self._target_matches(old, evidence)
                 or any(v != "success" for v in evidence.checks.values())
             ):
-                value = correction(old, "REV_or_CI_rejected")
+                value = self._correction(old, "REV_or_CI_rejected")
             else:
                 if old.rev_record_id is None:
                     raise LifecycleRejected("trusted_REV_receipt_missing")
