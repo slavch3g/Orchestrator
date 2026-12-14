@@ -142,3 +142,31 @@ same issue and anchor, reject a foreign preparation through both direct reservat
 and coordinator dispatch, compare all affected durable rows before/after rejection,
 and then accept the unchanged preparation for its own batch. Stale revision/hash,
 policy pins and a genuinely superseded current approval are also rejected.
+
+## Advancing past verified execution logs
+
+Batch completion compares the current Linear grant with the exact approved
+manifest reference, issue identity, content rule and digest, both before
+reconciliation and before acknowledgment. A historical approval still requires
+its exact full-content digest. A grant-only change cannot satisfy refresh.
+With `requirements-v1`, the synchronizer can verify the exact registered log
+and hash the original requirements. Both paths check the Done projection against
+the durable integration receipt's exact head, base and merge.
+
+The coordinator checks the completed issue's identity, project, topology and
+approved dependencies before the Linear write, again before acknowledgment,
+and before relying on its completion for later work. Dependencies must still
+be ready. It acknowledges the update once with the exact local Git ref held.
+A restart can retry readback while preserving existing writes and time holds.
+
+Before enqueue, attempt preparation and fenced reservation, the coordinator
+checks the selected issue's approved scope, requirements and live dependency
+readiness. Existing work can be In Progress or In Review with the configured
+state type. Any managed log must have a verified persisted checkpoint and
+current grant. Fresh intake still accepts only Backlog or Todo.
+
+An explicitly composed worker reconnect verifier checks the same current
+batch and approved requirements. It accepts completed issues only with the
+durable integration, acknowledgment and current exact Linear readback.
+Fresh planning remains strict. The control response remains metadata-only,
+and the existing worker, transport and funding gates still apply.

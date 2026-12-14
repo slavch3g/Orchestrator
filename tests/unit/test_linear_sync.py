@@ -20,6 +20,7 @@ from orchestrator.application.linear_sync import (
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
     ORCHESTRATOR_REPOSITORY,
+    REQUIREMENTS_V1,
     IssueIdentity,
     ManifestReference,
     acceptance_content_digest,
@@ -150,11 +151,17 @@ class MemoryCheckpoints:
         expected: SyncCheckpoint | None,
         *,
         recovery: bool = False,
+        expected_issue_version: str | None = None,
     ) -> SyncCheckpoint:
         if expected != self.state:
             raise SyncConflict("concurrent checkpoint change")
         self.state = prepare_checkpoint(
-            identity, projection, initial_digest, self.state, recovery=recovery
+            identity,
+            projection,
+            initial_digest,
+            self.state,
+            recovery=recovery,
+            expected_issue_version=expected_issue_version,
         )
         return self.state
 
@@ -853,3 +860,31 @@ def test_catalog_drift_or_readback_failure_cannot_report_success(
     monkeypatch.setattr(client, "issue", read)
     with pytest.raises(SyncConflict, match="readback mismatch"):
         adapter.reconcile(IDENTITY, MANIFEST)
+
+
+def test_requirements_rule_rejects_an_exact_log_without_a_persisted_intent(
+    context: tuple[Source, Client, LinearSyncAdapter],
+) -> None:
+    source, client, adapter = context
+    assert source.value is not None
+    original = client.view
+    source.value = source.value.model_copy(
+        update={
+            "grant": source.value.grant.model_copy(
+                update={
+                    "issue_content_rule": REQUIREMENTS_V1,
+                    "approved_content_sha256": acceptance_content_digest(
+                        original.title, original.description, rule=REQUIREMENTS_V1
+                    ),
+                }
+            )
+        }
+    )
+    client.view = original.model_copy(
+        update={
+            "description": original.description + "\n\n" + render_block(source.value.projection)
+        }
+    )
+    with pytest.raises(SyncConflict, match="unregistered execution log"):
+        adapter.reconcile(IDENTITY, MANIFEST)
+    assert not client.writes and client.checkpoints.state is None

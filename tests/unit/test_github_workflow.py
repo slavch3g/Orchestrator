@@ -6,7 +6,7 @@ import pytest
 from orchestrator.application.github import GitHubRejected
 from orchestrator.application.linear_sync import SyncConflict
 from orchestrator.domain.github import CleanupEvidence, GitHubGrant, ReviewEvidence
-from orchestrator.domain.intake import acceptance_content_digest
+from orchestrator.domain.intake import REQUIREMENTS_V1, acceptance_content_digest
 from orchestrator.domain.linear_sync import AuthorizedIssueProjection, IssueProjection
 from orchestrator.integrations.github_workflow import SyncGitHubWorkflow
 from orchestrator.integrations.linear_sync import LinearSyncAdapter
@@ -61,7 +61,8 @@ def approve(source: Source, client: Client, permission: GitHubGrant) -> GitHubGr
     return permission.model_copy(update={"manifest": reference})
 
 
-def test_bridge_uses_persisted_sync_exact_evidence_cleanup_lifecycle_and_explicit_refresh() -> None:
+@pytest.mark.parametrize("legacy", [True, False])
+def test_bridge_uses_persisted_sync_exact_evidence_cleanup_lifecycle(legacy: bool) -> None:
     source, client = Source(), Client()
     client.source = source
     dev = record(outcome="passed")
@@ -71,6 +72,19 @@ def test_bridge_uses_persisted_sync_exact_evidence_cleanup_lifecycle_and_explici
     )
     sync = LinearSyncAdapter(source, client, lambda: NOW, client.checkpoints)
     assert source.value is not None
+    if not legacy:
+        source.value = source.value.model_copy(
+            update={
+                "grant": source.value.grant.model_copy(
+                    update={
+                        "issue_content_rule": REQUIREMENTS_V1,
+                        "approved_content_sha256": acceptance_content_digest(
+                            client.view.title, client.view.description, rule=REQUIREMENTS_V1
+                        ),
+                    }
+                )
+            }
+        )
     permission = grant().model_copy(
         update={
             "identity": IDENTITY,
@@ -100,25 +114,37 @@ def test_bridge_uses_persisted_sync_exact_evidence_cleanup_lifecycle_and_explici
     bridge = SyncGitHubWorkflow(source, records, sync, lambda: NOW, authority)
     with pytest.raises(SyncConflict, match="persisted"):
         bridge.preflight(permission, evidence)
-    assert sync.reconcile(IDENTITY, permission.manifest).manifest_refresh_required
-    with pytest.raises(SyncConflict, match="manifest refresh"):
-        bridge.preflight(permission, evidence)
-    permission = approve(source, client, permission)
+    assert sync.reconcile(IDENTITY, permission.manifest).manifest_refresh_required == legacy
+    if legacy:
+        with pytest.raises(SyncConflict, match="manifest refresh"):
+            bridge.preflight(permission, evidence)
+        permission = approve(source, client, permission)
+    else:
+        original = client.view
+        client.view = original.model_copy(
+            update={"description": "changed\n" + original.description}
+        )
+        with pytest.raises(SyncConflict, match="manifest refresh"):
+            bridge.preflight(permission, evidence)
+        client.view = original
     bridge.preflight(permission, evidence)
     merge = GitHub().receipt.model_copy(
         update={"source_branch": permission.route.head_branch, "observed_at": NOW}
     )
     result = bridge.merged(permission, merge, evidence)
-    assert result.manifest_refresh_required and client.view.status == "In Progress"
+    assert result.manifest_refresh_required == legacy
+    assert client.view.status == "In Progress"
     assert source.value is not None and source.value.projection.integration is not None
     assert source.value.projection.integration.dev_attempt_id == dev.attempt_id
     count = records.writes
-    permission = approve(source, client, permission)
+    if legacy:
+        permission = approve(source, client, permission)
     assert not bridge.merged(permission, merge, evidence).changed and records.writes == count
     active, result = bridge.cleanup_started(permission, merge)
     assert active and result.phase is not None and result.phase.value == "Clean-up"
-    assert result.manifest_refresh_required
-    permission = approve(source, client, permission)
+    assert result.manifest_refresh_required == legacy
+    if legacy:
+        permission = approve(source, client, permission)
     partial = CleanupEvidence(
         merge=merge,
         remote_verified_absent=True,
@@ -132,11 +158,14 @@ def test_bridge_uses_persisted_sync_exact_evidence_cleanup_lifecycle_and_explici
     assert source.value.projection.attempts[-1].elapsed_seconds is None
     with pytest.raises(GitHubRejected, match="fresh"):
         bridge.cleanup_started(permission, merge)
-    permission = approve(source, client, permission).model_copy(
+    if legacy:
+        permission = approve(source, client, permission)
+    permission = permission.model_copy(
         update={"cleanup_attempt_id": "cleanup-next", "correction": 1}
     )
     bridge.cleanup_started(permission, merge)
-    permission = approve(source, client, permission)
+    if legacy:
+        permission = approve(source, client, permission)
     complete = partial.model_copy(
         update={
             "local_verified_absent": True,
@@ -149,7 +178,8 @@ def test_bridge_uses_persisted_sync_exact_evidence_cleanup_lifecycle_and_explici
     )
     authority.value = permission
     result = bridge.cleanup_finished(permission, complete)
-    assert result.status == "Done" and result.phase is None and result.manifest_refresh_required
+    assert result.status == "Done" and result.phase is None
+    assert result.manifest_refresh_required == legacy
     assert source.value.projection.integration.cleanup_attempt_id == "cleanup-next"
     assert source.value.projection.integration.merge_sha == merge.merge_sha
     count = records.writes

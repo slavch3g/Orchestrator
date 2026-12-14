@@ -27,7 +27,21 @@ from orchestrator.application.supervisor import plan_evening
 from orchestrator.application.worktree_handoffs import PacketContext, WorktreeHandoffs
 from orchestrator.domain.authorization import AuthorizationDenied
 from orchestrator.domain.batch import BatchRejected, BatchRun
-from orchestrator.domain.handoffs import DEVHandoff, HandoffContext, HandoffRejected, WorktreeRecord
+from orchestrator.domain.control import ControlSnapshot
+from orchestrator.domain.handoffs import (
+    DEVHandoff,
+    DEVRecord,
+    HandoffContext,
+    HandoffRejected,
+    WorktreeRecord,
+)
+from orchestrator.domain.intake import (
+    REQUIREMENTS_V1,
+    IntakeManifest,
+    IntakeTask,
+    IssueContentRule,
+    LinearIssue,
+)
 from orchestrator.domain.integration_completion import (
     CleanupProof,
     IntegrationPlan,
@@ -35,7 +49,12 @@ from orchestrator.domain.integration_completion import (
     MergeProof,
 )
 from orchestrator.domain.jobs import CheckpointSpec, IdempotencyConflict, JobRecord, LeaseRejected
-from orchestrator.domain.lifecycle import CIEvidence, LifecycleRejected, PreparationIntent
+from orchestrator.domain.lifecycle import (
+    CIEvidence,
+    Lifecycle,
+    LifecycleRejected,
+    PreparationIntent,
+)
 from orchestrator.domain.policy import PacketAttempt, ReviewTarget
 from orchestrator.domain.runner import ExecutionRequest
 from orchestrator.domain.scheduler import BoundaryEvidence, SchedulerUnavailable
@@ -68,19 +87,56 @@ from tests.unit.test_worktree_handoffs import evidence, git, validation
 
 
 class Env:
-    def __init__(self, engine: Engine, monkeypatch: pytest.MonkeyPatch, *, base_sha: str) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        base_sha: str,
+        two_tasks: bool = False,
+        issue_content_rule: IssueContentRule | None = REQUIREMENTS_V1,
+    ) -> None:
         self.engine = engine
         self.auth = PostgresAuthorizationStore(engine)
         now = self.auth.current_time()
         monkeypatch.setattr(test_control_plane, "NOW", now)
         monkeypatch.setattr(test_supervisor_planning, "NOW", now)
-        self.c, source, self.proposal = prepared_control(base_sha=base_sha)
-        self.source = source
-        service = self.service = ControlService(
-            PostgresControlStore(engine), self.c.auth, self.c.safety, self.auth.current_time, source
+        self.c, source, self.proposal = prepared_control(
+            base_sha=base_sha, two_tasks=two_tasks, issue_content_rule=issue_content_rule
         )
-        service.execute(self.c.owner, command("plan", self.proposal))
-        service.execute(self.c.owner, command("authorize", self.proposal, 1))
+        self.source = source
+        control_store = PostgresControlStore(engine)
+        service = self.service = ControlService(
+            control_store, self.c.auth, self.c.safety, self.auth.current_time, source
+        )
+        plan = command("plan", self.proposal)
+        approve = command("authorize", self.proposal, 1)
+        if issue_content_rule is None:
+            # Reconstitute a historical approval through its audit event
+            # representation. New proposals use the current control service.
+            control_store.transact(
+                plan,
+                self.c.owner,
+                now,
+                lambda _: ControlSnapshot(manifest=self.proposal, version=1, state="planned"),
+            )
+            control_store.transact(
+                approve,
+                self.c.owner,
+                now,
+                lambda _: ControlSnapshot(
+                    manifest=self.proposal,
+                    version=2,
+                    state="authorized",
+                    approved_by=self.c.owner.subject,
+                    approved_at=now,
+                    approved_manifest=self.proposal.reference(),
+                    approval_id=approve.request_id,
+                ),
+            )
+        else:
+            service.execute(self.c.owner, plan)
+            service.execute(self.c.owner, approve)
         self.manifest = service.approved_manifest(self.c.owner, self.proposal.batch_id)
         self.auth.approve_manifest(self.manifest)
         self.store = PostgresBatchStore(engine)
@@ -255,9 +311,20 @@ class Env:
 
 @contextmanager
 def authorized_env(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, *, base_sha: str = "b" * 40
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    base_sha: str = "b" * 40,
+    two_tasks: bool = False,
+    issue_content_rule: IssueContentRule | None = REQUIREMENTS_V1,
 ) -> Iterator[Env]:
-    value = Env(engine, monkeypatch, base_sha=base_sha)
+    value = Env(
+        engine,
+        monkeypatch,
+        base_sha=base_sha,
+        two_tasks=two_tasks,
+        issue_content_rule=issue_content_rule,
+    )
     try:
         yield value
     finally:
@@ -309,6 +376,15 @@ def reservation_state(engine: Engine) -> dict[str, list[str]]:
 def git_coordinator(env: Env, repository: Path) -> BatchCoordinator:
     intake, lifecycle = Mock(), Mock()
     intake._current.return_value.tasks = env.proposal.tasks
+    intake._current.return_value.issue_content_rule = env.proposal.issue_content_rule
+
+    def observed_issue(_manifest: IntakeManifest, task: IntakeTask) -> LinearIssue:
+        issue = env.c.safety.issues[task.identity.id]
+        if task.identity.identifier in env.store.get(env.id).completed:
+            return issue.model_copy(update={"state": "Done", "state_type": "completed"})
+        return issue
+
+    intake.read_approved_issue.side_effect = observed_issue
     lifecycle.handoffs.authoritative_now.side_effect = env.auth.current_time
     return BatchCoordinator(
         PostgresBatchStore(env.engine),
@@ -425,7 +501,7 @@ def test_complete_holds_exact_git_ref_through_commit_and_sync(
 
     monkeypatch.setattr(store, "_save", save_with_competing_writer)
     sync = cast(Mock, coordinator.sync)
-    sync.reconcile.side_effect = lambda *_: try_move("sync")
+    sync.reconcile_completion.side_effect = lambda *_, **__: try_move("sync")
     before = reservation_state(env.engine)
     completed = coordinator.complete(env.id, record.plan.operation_id)
     assert blocked == ["commit", "sync"]
@@ -436,12 +512,12 @@ def test_complete_holds_exact_git_ref_through_commit_and_sync(
     after = reservation_state(env.engine)
     assert len(after[batch_events.fullname]) == len(before[batch_events.fullname]) + 2
     assert set(before[batch_events.fullname]) < set(after[batch_events.fullname])
-    sync.reconcile.assert_called_once()
-    sync.verify_synchronized.assert_called_once()
+    sync.reconcile_completion.assert_called_once()
+    sync.verify_completed_requirements.assert_called_once()
     with pytest.raises(BatchRejected):
         coordinator.complete(env.id, record.plan.operation_id)
     assert reservation_state(env.engine) == after
-    sync.reconcile.assert_called_once()
+    sync.reconcile_completion.assert_called_once()
 
 
 def test_completion_sync_retry_rechecks_target_after_restart(
@@ -452,7 +528,7 @@ def test_completion_sync_retry_rechecks_target_after_restart(
     assert record.merge is not None
     merge = record.merge.merge_sha
     ref = f"refs/heads/{env.run.branch}"
-    cast(Mock, coordinator.sync).reconcile.side_effect = InterruptedError
+    cast(Mock, coordinator.sync).reconcile_completion.side_effect = InterruptedError
     with pytest.raises(InterruptedError):
         coordinator.complete(env.id, record.plan.operation_id)
     pending = env.store.get(env.id)
@@ -473,8 +549,8 @@ def test_completion_sync_retry_rechecks_target_after_restart(
     assert completed.sync_pending is None and completed.completed == pending.completed
     assert completed.version == pending.version + 1
     assert restarted.synchronize(env.id) == completed
-    sync.reconcile.assert_called_once()
-    sync.verify_synchronized.assert_called_once()
+    sync.reconcile_completion.assert_called_once()
+    sync.verify_completed_requirements.assert_called_once()
 
 
 def test_enqueue_retry_reuses_schedule_after_restart_and_rejects_conflict(
@@ -970,6 +1046,18 @@ def prepared_git(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> tuple[Env, BatchCoordinator, PacketContext, OwnedRunner]:
     env, coordinator = selected_git
+    context, runner = prepare_git(env, coordinator, tmp_path, tmp_path_factory)
+    return env, coordinator, context, runner
+
+
+def prepare_git(
+    env: Env,
+    coordinator: BatchCoordinator,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    *,
+    prepare_attempt: bool = True,
+) -> tuple[PacketContext, OwnedRunner]:
     context = env.packet_context()
     private_root = tmp_path_factory.mktemp("batch-dispatch-control").resolve()
     records = FileWorktreeRecords(private_root / "records")
@@ -994,8 +1082,9 @@ def prepared_git(
         frozenset({"quality"}),
     )
     coordinator.lifecycle = lifecycle
-    coordinator.prepare(env.id, uuid4(), context)
-    return env, coordinator, context, runner
+    if prepare_attempt:
+        coordinator.prepare(env.id, uuid4(), context)
+    return context, runner
 
 
 def test_dispatch_holds_target_through_reservation_and_registration_then_releases(
@@ -1481,6 +1570,16 @@ def test_autonomous_dev_then_independent_rev_register_under_their_own_locks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env, coordinator, dev, runner = prepared_git
+    start_batch_review(env, coordinator, dev, runner, monkeypatch)
+
+
+def start_batch_review(
+    env: Env,
+    coordinator: BatchCoordinator,
+    dev: PacketContext,
+    runner: OwnedRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Lifecycle, DEVRecord, PacketContext]:
     lifecycle = coordinator.lifecycle
     monitor = install_synthetic_startup(lifecycle.scheduler, runner, monkeypatch)
     dev_id = dev.attempt.attempt_id
@@ -1551,6 +1650,7 @@ def test_autonomous_dev_then_independent_rev_register_under_their_own_locks(
     with pytest.raises((BatchRejected, LifecycleRejected)):
         asyncio.run(coordinator.dispatch(env.id, rev_id, BoundaryEvidence()))
     assert monitor.await_count == 2
+    return state, record, rev
 
 
 @pytest.mark.parametrize("termination", ["cancelled", "timeout"])

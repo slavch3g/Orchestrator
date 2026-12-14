@@ -12,6 +12,7 @@ from orchestrator.application.control import (
     ControlSafety,
     ControlService,
     ReplayDenied,
+    WorkerRequirements,
 )
 from orchestrator.application.model_routing import RoutingConfigurationSource
 from orchestrator.control.auth import BearerAuthenticator
@@ -73,6 +74,7 @@ def create_private_control_app(
     auth: BearerAuthenticator,
     safety: "ControlSafety",
     routing_configuration: RoutingConfigurationSource | None = None,
+    worker_requirements: WorkerRequirements | None = None,
 ) -> FastAPI:
     """Explicit server-only assembly; no migrations or worker/provider activation."""
     from collections.abc import AsyncIterator
@@ -90,6 +92,7 @@ def create_private_control_app(
         safety,
         PostgresRoutingAuthority(engine).current_time,
         routing_configuration,
+        worker_requirements,
     )
     app = create_hosted_app(service, auth)
 

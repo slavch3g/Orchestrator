@@ -53,3 +53,7 @@ class BatchRun(AuthorizationContract):
 
 class BatchRejected(ValueError):
     """Defer, preserve durable intent/checkpoint and never bypass existing gates."""
+
+
+class BatchNotFound(BatchRejected):
+    """No batch run exists for the approved reference."""

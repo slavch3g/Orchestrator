@@ -122,14 +122,7 @@ class SyncGitHubWorkflow:
                     raise GitHubRejected("fresh final cleanup evidence required before Done")
                 # No projection write from cached completion. Explicit recovery or
                 # cleanup_finished supplies final scoped verification for writes.
-                self._sync.verify_synchronized(grant.identity, grant.manifest)
-                return SyncResult(
-                    changed=False,
-                    status="Done",
-                    phase=None,
-                    observed_content_sha256=current.grant.approved_content_sha256,
-                    manifest_refresh_required=False,
-                )
+                return self._sync.verify_synchronized_result(grant.identity, grant.manifest)
             self._validate_final(grant, final, "recover" if recovery else "cleanup")
         if proposed != old:
             if self._current(grant) != current or not self._writer.compare_and_record(

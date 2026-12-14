@@ -267,3 +267,20 @@ def test_llm63_exact_child_parent_routes(head: str, base: str, allowed: bool) ->
 )
 def test_llm88_exact_child_route(head: str, base: str, allowed: bool) -> None:
     assert (validate_route(head, base).returncode == 0) == allowed
+
+
+@pytest.mark.parametrize(
+    ("head", "base", "allowed"),
+    [
+        ("llm-89-verified-execution-logs", "llm-66-batch-lifecycle", True),
+        ("llm-89-verified-execution-logs-extra", "llm-66-batch-lifecycle", False),
+        ("refs/heads/llm-89-verified-execution-logs", "llm-66-batch-lifecycle", False),
+        ("llm-89-verified-execution-logs", "llm-30-supervisor", False),
+        ("llm-89-verified-execution-logs", "develop", False),
+        ("llm-89-verified-execution-logs", "main", False),
+        ("llm-89-verified-execution-logs", "batch/example", False),
+        ("llm-89-verified-execution-logs", "llm-66-batch-lifecycle-extra", False),
+    ],
+)
+def test_llm89_exact_child_route(head: str, base: str, allowed: bool) -> None:
+    assert (validate_route(head, base).returncode == 0) == allowed

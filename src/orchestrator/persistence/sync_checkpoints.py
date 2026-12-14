@@ -33,6 +33,7 @@ def prepare_checkpoint(
     old: SyncCheckpoint | None,
     *,
     recovery: bool = False,
+    expected_issue_version: str | None = None,
 ) -> SyncCheckpoint:
     projection = canonical_projection(projection)
     if old is not None:
@@ -51,6 +52,7 @@ def prepare_checkpoint(
         if old
         else None,
         initial_description_sha256=old.initial_description_sha256 if old else initial_digest,
+        expected_issue_version=expected_issue_version,
         confirmed=False,
     )
 
@@ -81,6 +83,7 @@ class PostgresSyncCheckpointStore:
         expected: SyncCheckpoint | None,
         *,
         recovery: bool = False,
+        expected_issue_version: str | None = None,
     ) -> SyncCheckpoint:
         with self._engine.begin() as connection:
             state = connection.scalar(
@@ -94,7 +97,12 @@ class PostgresSyncCheckpointStore:
             if old != expected:
                 raise SyncConflict("concurrent checkpoint change")
             result = prepare_checkpoint(
-                identity, projection, initial_digest, old, recovery=recovery
+                identity,
+                projection,
+                initial_digest,
+                old,
+                recovery=recovery,
+                expected_issue_version=expected_issue_version,
             )
             if old is None:
                 inserted = connection.execute(
