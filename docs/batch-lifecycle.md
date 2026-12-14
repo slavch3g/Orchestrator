@@ -124,8 +124,9 @@ commit requires rereading the durable state and actual ref before retrying.
 
 Approved revisions cannot silently reinterpret an existing run. A changed revision
 defers that run without resetting budget/history; explicit control reconciliation
-is required. Final batch review/report/integration belongs to LLM-70, and actual
-activation/funding/pilot execution remain separately blocked.
+is required. LLM-70 owns final PR delivery and recovery. LLM-94 owns final
+integration and reporting. Actual activation, funding and pilot execution
+remain separately authorized.
 
 Migration0066_supervisor_batches follows0065_parent_integration, adding the batch
 projection, append-only transition journal and append-only attempt reservations.
@@ -244,3 +245,57 @@ deferred without modifying any Git history or releasing a reservation.
 Revocation between branch intent and creation keeps the scoped branch and the
 original pending preparation. This work preserves existing partial READY and
 final integration behavior.
+
+## Final batch PR request
+
+LLM-95 adds a pre-PR operation to the existing batch journal. In this schema
+the approved batch ID identifies exactly one run. The same journal row owns
+the request and confirmation. The creation receipt supplies the first PR number
+and route revision.
+
+`PostgresBatchStore.reserve_final_pr(batch_id, expected_version)` takes the
+execution-slot lock, the batch's control advisory lock, the current approval
+locks and the batch row lock in that order. It reads the pinned policy and plan
+under current authority. The final gate requires the exact approved order even
+when independent work was eligible earlier. The whole receipt chain must
+advance from the anchor with matching operation identities and verified cleanup
+and CI. Each completion must be synchronized. Outstanding jobs, preparations,
+unresolved claims and failed tasks block reservation. The intermediate
+selection and recovery rules continue to apply while the run is in progress.
+
+The internal `BatchPRRecords` port supplies current, authenticated local records
+inside the same transaction. The port must serialize changes to those records
+through reservation commit. Evidence binds the current approval, policy, ordered
+task and receipt digests, exact batch head and develop base, full diff, owned ref
+and its generation when available. It includes a whole-diff regression and
+review scoped to that evidence, authenticated principals and sessions, artifact
+identities and hashes, validity windows and a scoped permission to open. Control
+must authenticate the contributor identities and the execution that produced
+each result. The store checks independence against every contributor and rejects
+expired, mismatched and pre-completion results. A missing, revoked or superseded
+record must yield no evidence. LLM-95 supplies the local read interface.
+LLM-70 supplies proof validation and conditional transport.
+
+The version-checked write commits the immutable request and its exact journal
+event together. It binds the fixed repository, full refs, ownership reference,
+stable operation ID and journal version in a canonical SHA-256 digest.
+Only the caller that receives acknowledgment of the first write gets a
+process-local `BatchPRSendDecision`. Calling `take()` consumes it. PostgreSQL
+locks have been released by that point. A stale call, replay, restart or
+uncertain acknowledgment is inspection-only. Use `lookup_final_pr(batch_id)`
+to read the committed request and confirmation. After uncertainty, use lookup
+exclusively, including when it returns empty.
+
+LLM-70 can call `confirm_final_pr(batch_id, proof_id)` after its trusted verifier
+has bound authenticated creation proof and the numbered PR to the operation,
+request digest and actual route revision, and rechecked current eligibility.
+The port supplies the verified record. The journal stores it separately from
+the request digest. An identical proof is idempotent and a contradiction fails.
+Delivery, remote recovery and merging require their separate authorized
+boundaries.
+
+Migration `0095_batch_pr_request` follows `0068_verified_quota_retry`. It keeps
+existing approvals, projections and events byte-for-byte, and guards new
+writes with ordered history, exact matching events, immutable PR requests
+and one-way confirmation. The downgrade is safe while the journal contains no
+final PR history and refuses while that evidence exists.

@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import Field, model_validator
 
 from orchestrator.domain.authorization import AuthorizationContract
+from orchestrator.domain.batch_pr import BatchPRConfirmation, BatchPRRequest
 from orchestrator.domain.intake import ManifestReference
 from orchestrator.domain.jobs import CheckpointSpec, LeaseIdentity
 from orchestrator.domain.lifecycle import CIEvidence
@@ -83,6 +84,11 @@ class BatchRun(AuthorizationContract):
         default=None, exclude_if=lambda value: value is None
     )
 
+    final_pr_request: BatchPRRequest | None = Field(default=None, exclude_if=lambda v: v is None)
+    final_pr_confirmation: BatchPRConfirmation | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
     @model_validator(mode="after")
     def consistent(self) -> "BatchRun":
         if self.branch != f"batch/{self.reference.batch_id}":
@@ -108,6 +114,25 @@ class BatchRun(AuthorizationContract):
             raise ValueError("unbound claim requires a retained deferred selection")
         if self.state in {"PREPARING", "READY", "FINAL_CHECKS"} and self.active_issue is not None:
             raise ValueError("unexpected active issue")
+        if self.final_pr_request is not None:
+            request = self.final_pr_request
+            confirmation = self.final_pr_confirmation
+            binding = request.evidence.scope.binding
+            pin = binding.policy
+            if (
+                self.state != "FINAL_CHECKS"
+                or self.sync_pending is not None
+                or self.failures
+                or (pin.batch_id, pin.manifest_revision, pin.manifest_hash)
+                != (self.reference.batch_id, self.reference.revision, self.reference.sha256)
+                or (binding.anchor_sha, binding.head_sha) != (self.anchor_sha, self.head_sha)
+                or (binding.task_ids, binding.operations) != (self.completed, self.operations)
+                or self.version != request.journal_version + (confirmation is not None)
+                or (confirmation is not None and not confirmation.matches(request))
+            ):
+                raise ValueError("final PR evidence must bind the exact settled batch")
+        elif self.final_pr_confirmation is not None:
+            raise ValueError("final PR confirmation requires an existing request")
         return self
 
 
