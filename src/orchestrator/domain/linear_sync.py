@@ -60,7 +60,7 @@ class AttemptRecord(IntakeContract):
     attempt_id: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,120}$")
     revision: int = Field(gt=0)
     role: Literal["DEV", "REV", "SUP"]
-    operation: Literal["attempt", "cleanup"] = "attempt"
+    operation: Literal["attempt", "preparation", "cleanup"] = "attempt"
     correction: int = Field(ge=0, le=3)
     provider: str | None = Field(default=None, max_length=100)
     model: str | None = Field(default=None, max_length=100)

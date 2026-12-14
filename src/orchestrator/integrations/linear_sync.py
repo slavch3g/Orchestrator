@@ -15,6 +15,7 @@ from orchestrator.application.linear_sync import (
     requirements_description,
     validate_history,
 )
+from orchestrator.domain.batch import BatchFailure
 from orchestrator.domain.intake import (
     ORCHESTRATOR_PROJECT,
     ORCHESTRATOR_REPOSITORY,
@@ -29,6 +30,7 @@ from orchestrator.domain.intake import (
 from orchestrator.domain.integration_completion import MergeProof
 from orchestrator.domain.linear_sync import (
     GENERAL_TEAM,
+    AgentPhase,
     AuthorizedIssueProjection,
     IssueProjection,
     LinearSyncPatch,
@@ -150,7 +152,23 @@ class LinearSyncAdapter:
         expected_issue: LinearIssue,
     ) -> SyncResult:
         return self._reconcile(
-            task.identity, manifest, recovery=False, completion=(task, rule, merge, expected_issue)
+            task.identity, manifest, recovery=False, settlement=(task, rule, merge, expected_issue)
+        )
+
+    def reconcile_failure(
+        self,
+        task: IntakeTask,
+        manifest: ManifestReference,
+        failure: BatchFailure,
+        *,
+        rule: IssueContentRule | None,
+        expected_issue: LinearIssue,
+    ) -> SyncResult:
+        return self._reconcile(
+            task.identity,
+            manifest,
+            recovery=False,
+            settlement=(task, rule, failure, expected_issue),
         )
 
     def recover(self, identity: IssueIdentity, manifest: ManifestReference) -> SyncResult:
@@ -163,15 +181,20 @@ class LinearSyncAdapter:
         manifest: ManifestReference,
         *,
         recovery: bool,
-        completion: tuple[IntakeTask, IssueContentRule | None, MergeProof, LinearIssue]
+        settlement: tuple[
+            IntakeTask, IssueContentRule | None, MergeProof | BatchFailure, LinearIssue
+        ]
         | None = None,
     ) -> SyncResult:
         current = self._current(identity, manifest)
         expected_issue: LinearIssue | None = None
-        if completion is not None:
-            task, rule, merge, expected_issue = completion
+        if settlement is not None:
+            task, rule, proof, expected_issue = settlement
             self._require_approval(current.grant, task, rule)
-            self._verify_completion(current.projection, merge)
+            if isinstance(proof, BatchFailure):
+                self._verify_failure(current.projection, task, proof)
+            else:
+                self._verify_completion(current.projection, proof)
         if recovery and not current.grant.allow_recovery:
             raise SyncConflict("explicit current metadata recovery authority required")
         projection = canonical_projection(current.projection)
@@ -208,7 +231,7 @@ class LinearSyncAdapter:
                     raise SyncConflict("execution log changed while write outcome was uncertain")
         catalog = self._client.phase_catalog()
         if (
-            completion is not None
+            settlement is not None
             and checkpoint is not None
             and checkpoint.confirmed
             and checkpoint.projection == projection
@@ -226,7 +249,7 @@ class LinearSyncAdapter:
             issue.description,
         ) != (status, label_ids, description)
         if (
-            completion is not None
+            settlement is not None
             and not requirements_v1
             and changed
             and acceptance_content_digest(issue.title, issue.description)
@@ -303,7 +326,7 @@ class LinearSyncAdapter:
                 raise SyncConflict("phase catalog changed at write; reconcile before retry")
             if requirements_v1 and observed.version == issue.version:
                 raise SyncConflict("sync version did not advance at write")
-            if (requirements_v1 or completion is not None) and self._current(
+            if (requirements_v1 or settlement is not None) and self._current(
                 identity, manifest
             ) != current:
                 raise SyncConflict("sync authority changed after write; reconcile before retry")
@@ -362,6 +385,48 @@ class LinearSyncAdapter:
         current, requirements = self._verified_task_readback(task, manifest, expected_issue, rule)
         self._verify_completion(current.projection, merge)
         return requirements
+
+    def verify_failed_requirements(
+        self,
+        task: IntakeTask,
+        manifest: ManifestReference,
+        *,
+        failure: BatchFailure,
+        rule: IssueContentRule | None,
+        expected_issue: LinearIssue,
+    ) -> str:
+        current, requirements = self._verified_task_readback(task, manifest, expected_issue, rule)
+        self._verify_failure(current.projection, task, failure)
+        return requirements
+
+    @staticmethod
+    def _verify_failure(
+        projection: IssueProjection, task: IntakeTask, failure: BatchFailure
+    ) -> None:
+        projection = canonical_projection(projection)
+        if (
+            task.identity.identifier != failure.issue_id
+            or desired_state(projection) != ("In Progress", AgentPhase.IDLE)
+            or projection.integration is not None
+            or not failure.attempts
+        ):
+            raise SyncConflict("exact stopped failure projection required")
+        attempts = {item.attempt_id: item for item in projection.attempts}
+        for expected in failure.attempts:
+            attempt = attempts.get(str(expected.attempt_id))
+            if (
+                attempt is None
+                or attempt.operation != ("attempt" if expected.registered else "preparation")
+                or (attempt.role, attempt.correction, attempt.base_sha)
+                != (expected.role, expected.correction, expected.base_sha)
+                or attempt.outcome != expected.log_outcome
+                or attempt.merge_sha is not None
+                or (
+                    attempt.candidate_sha is not None
+                    and attempt.candidate_sha != expected.candidate_sha
+                )
+            ):
+                raise SyncConflict("exact stopped failure attempt history required")
 
     @staticmethod
     def _verify_completion(projection: IssueProjection, merge: MergeProof) -> None:

@@ -16,13 +16,125 @@ from orchestrator.domain.authorization import (
 from orchestrator.domain.batch import BatchRejected, BatchRun
 from orchestrator.domain.control import ControlEvent
 from orchestrator.domain.integration_completion import IntegrationRecord
+from orchestrator.domain.jobs import AttemptRecord, has_exact_terminal_stop
+from orchestrator.domain.lifecycle import Lifecycle, PreparationIntent, next_attempt_role
+from orchestrator.domain.scheduler import SchedulerEvent, is_quota_pause
 from orchestrator.domain.supervisor import SupervisorPlan
-from orchestrator.persistence.authorization_tables import batches, manifests
+from orchestrator.persistence.authorization_tables import authorized_attempts, batches, manifests
 from orchestrator.persistence.batch_tables import batch_attempts, batch_runs
 from orchestrator.persistence.completion_tables import integrations
 from orchestrator.persistence.control_events import control_events
+from orchestrator.persistence.lifecycle_tables import lifecycles, preparation_intents
+from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
+from orchestrator.persistence.scheduler_tables import scheduler_events
 from orchestrator.persistence.transactions import database_now
 from orchestrator.policies import load_policy
+
+
+def selected_attempt_role(
+    connection: Connection, manifest: ApprovedManifest, issue_id: str, *, prequeue: bool = False
+) -> str | None:
+    batch_id = manifest.batch_id
+    raw = connection.scalar(
+        select(lifecycles.c.payload).where(
+            lifecycles.c.batch_id == batch_id, lifecycles.c.issue_id == issue_id
+        )
+    )
+    state = Lifecycle.model_validate(raw) if raw is not None else None
+    role = next_attempt_role(state.phase if state is not None else None)
+    if role is None:
+        return None
+    rows = (
+        connection.execute(
+            select(
+                *attempts.c,
+                jobs.c.manifest_hash,
+                jobs.c.issue_id,
+                jobs.c.role.label("job_role"),
+                authorized_attempts.c.role.label("authorized_role"),
+                preparation_intents.c.payload,
+                preparation_intents.c.phase,
+            )
+            .join(authorized_attempts, authorized_attempts.c.attempt_id == attempts.c.attempt_id)
+            .join(jobs, jobs.c.job_id == attempts.c.job_id)
+            .outerjoin(
+                preparation_intents, preparation_intents.c.attempt_id == attempts.c.attempt_id
+            )
+            .where(
+                authorized_attempts.c.batch_id == batch_id,
+                authorized_attempts.c.revision == manifest.revision,
+                authorized_attempts.c.issue_id == issue_id,
+            )
+            .order_by(attempts.c.fencing_token)
+        )
+        .mappings()
+        .all()
+    )
+    registered = state.used_attempts if state is not None else ()
+    for row in rows:
+        attempt = AttemptRecord.model_validate({col.name: row[col] for col in attempts.c})
+        if (
+            row["manifest_hash"] != manifest.digest
+            or row["issue_id"] != issue_id
+            or row["job_role"] != attempt.role
+            or row["authorized_role"] != attempt.role
+        ):
+            return None
+        if (
+            prequeue
+            and row["payload"] is None
+            and attempt.state == "leased"
+            and attempt.execution_ref is None
+            and database_now(connection) < min(attempt.deadline, attempt.lease_expires_at)
+            and connection.scalar(select(execution_slot.c.active_attempt_id)) == attempt.attempt_id
+        ):
+            continue  # Queue placement never grants permission to claim after this lease stops.
+        if (
+            row["payload"] is None
+            or row["phase"] != "resolved"
+            or not has_exact_terminal_stop(attempt)
+        ):
+            return None
+        intent = PreparationIntent.model_validate(row["payload"])
+        pin = intent.packet.attempt.policy_pin
+        if (
+            intent.lease_identity != attempt.identity
+            or intent.packet.attempt.role != attempt.role
+            or intent.packet.task_data.issue_id != issue_id
+            or (pin.batch_id, pin.manifest_revision, pin.manifest_hash)
+            != (batch_id, manifest.revision, manifest.digest)
+            or (state is not None and intent.lifecycle_id != state.lifecycle_id)
+        ):
+            return None
+        if attempt.attempt_id not in registered and not _stopped_quota_pause(
+            connection, attempt, intent
+        ):
+            return None
+    return role
+
+
+def _stopped_quota_pause(
+    connection: Connection, attempt: AttemptRecord, intent: PreparationIntent
+) -> bool:
+    if attempt.execution_ref is not None or attempt.state != "interrupted":
+        return False
+    payload = connection.scalar(
+        select(scheduler_events.c.payload).where(
+            scheduler_events.c.attempt_id == attempt.attempt_id,
+            scheduler_events.c.operation == "dispatch",
+        )
+    )
+    if payload is None:
+        return False
+    event = SchedulerEvent.model_validate(payload)
+    return (
+        event.identity == attempt.identity
+        and event.job_id == attempt.job_id
+        and event.role == attempt.role
+        and event.issue_id == intent.packet.task_data.issue_id
+        and event.request_hash == intent.request_hash
+        and is_quota_pause(event)
+    )
 
 
 def approved_plan(connection: Connection, manifest: ApprovedManifest) -> SupervisorPlan:
@@ -133,7 +245,7 @@ def validate_chain(connection: Connection, manifest: ApprovedManifest, run: Batc
     head = run.anchor_sha
     previous = head
     allowed = {t.input.snapshot.issue_id for t in approved_plan(connection, manifest).ordered_tasks}
-    if not set(run.completed) <= allowed:
+    if not (set(run.completed) | {f.issue_id for f in run.failures}) <= allowed:
         raise AuthorizationDenied("unapproved completed issue")
     for index, (identifier, operation) in enumerate(
         zip(run.completed, run.operations, strict=True)

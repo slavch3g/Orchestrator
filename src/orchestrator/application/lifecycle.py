@@ -14,18 +14,21 @@ from orchestrator.domain.handoffs import (
     SessionRecord,
     WorktreeRecord,
 )
-from orchestrator.domain.jobs import CheckpointSpec, LeaseIdentity, QueueUnavailable
+from orchestrator.domain.jobs import CheckpointSpec, LeaseIdentity, LeaseRejected, QueueUnavailable
 from orchestrator.domain.lifecycle import (
     CIEvidence,
     Lifecycle,
     LifecycleRejected,
     PreparationIntent,
+    ReceiptStopConflict,
     correction,
 )
-from orchestrator.domain.policy import content_hash
+from orchestrator.domain.policy import TaskPacket, content_hash
 from orchestrator.domain.runner import ExecutionRequest
-from orchestrator.domain.scheduler import BoundaryEvidence
+from orchestrator.domain.scheduler import BoundaryEvidence, is_quota_pause
 from orchestrator.integrations.git_batch import GitBatchStartup
+
+_STARTUP_INTERRUPTION = "registered_startup_interruption_pending_exact_stop"
 
 
 class LifecycleStore(Protocol):
@@ -39,6 +42,8 @@ class LifecycleStore(Protocol):
     def resolve_preparation(self, attempt_id: UUID) -> None: ...
     def find(self, batch_id: UUID, issue_id: str) -> Lifecycle | None: ...
     def get(self, lifecycle_id: UUID) -> Lifecycle: ...
+    def correction_limit(self, state: Lifecycle) -> int: ...
+    def attempt_available(self, packet: TaskPacket, role: str) -> bool | None: ...
     def save(
         self,
         value: Lifecycle,
@@ -74,6 +79,9 @@ class CorrectionLifecycle:
         self.scheduler.review_binding = self._review_binding
         self.scheduler.dispatch_guard = self._dispatch_guard
         self.scheduler.register_batch_startup = self._register_started
+
+    def _correction(self, state: Lifecycle, reason: str) -> Lifecycle:
+        return correction(state, reason, approved_limit=self.store.correction_limit(state))
 
     def _load(self, lifecycle_id: UUID, version: int) -> Lifecycle:
         value = self.store.get(lifecycle_id)
@@ -401,40 +409,117 @@ class CorrectionLifecycle:
         self, attempt_id: UUID, verification_id: UUID, verifier: StopVerifier | None = None
     ) -> PreparationIntent:
         intent = self.store.get_preparation(attempt_id)
-        if intent.phase == "resolved":
-            return intent  # History only, no execution permission.
-        self._quarantine(intent)
         attempt = self.scheduler.queue.get_attempt(attempt_id)
         if attempt is None or attempt.identity != intent.lease_identity:
             raise LifecycleRejected("preparation_attempt_identity_changed")
-        self.scheduler.recover(
-            intent.lease_identity,
-            attempt.verification_id or verification_id,
-            attempt.reported_outcome or "interrupted",
-            verifier=verifier,
-            retry=False,
-        )
+        if verifier is not None and attempt.verification_id not in {None, verification_id}:
+            raise LifecycleRejected("preparation_stop_verification_changed")
+        if intent.phase == "resolved":
+            return intent  # History only, no execution permission.
+        # Fence registration before reading the projection. A registration
+        # that won the lock is visible below and a later one cannot commit.
+        # A submitted receipt already put its preparation in reconciliation.
+        self.store.quarantine_preparation(attempt_id)
         old = self.store.find(
             intent.packet.attempt.policy_pin.batch_id, intent.packet.task_data.issue_id
         )
-        if old is not None and old.phase != "FAILED":
+        if old is not None:
+            if old.session.lease_identity == intent.lease_identity:
+                self._require_registered_intent(old, intent)
+                if old.has_positive_receipt:
+                    self.reconcile(
+                        old.lifecycle_id, old.version, uuid4(), verification_id, verifier
+                    )
+                    return self.store.get_preparation(attempt_id)
+                if attempt.reported_outcome not in {None, "interrupted"}:
+                    raise LifecycleRejected("use_current_lifecycle_reconciliation")
+            old = self._mark_startup_interruption(old, intent)
+        stopped = self.scheduler.recover(
+            intent.lease_identity,
+            attempt.verification_id or verification_id,
+            "interrupted"
+            if old is not None and old.reason == _STARTUP_INTERRUPTION
+            else attempt.reported_outcome or "interrupted",
+            verifier=verifier,
+            retry=False,
+        )
+        dispatch = self.scheduler.journal.dispatch_event(attempt_id)
+        quota_pause = (
+            stopped.execution_ref is None
+            and dispatch is not None
+            and dispatch.identity == stopped.identity
+            and is_quota_pause(dispatch)
+        )
+        retryable = (
+            quota_pause
+            and self.store.attempt_available(intent.packet, intent.packet.attempt.role) is True
+        )
+        if old is not None and old.phase != "FAILED" and not retryable:
             self._save(
                 old,
-                old.model_copy(
-                    update={
-                        "phase": "FAILED",
-                        "ci": None,
-                        "rev_record_id": None,
-                        "rev_digest": None,
-                        "pending_outcome": None,
-                        "pending_verdict": None,
-                        "reason": "preparation_recovered_without_execution_permission",
-                    }
+                self._failed_startup(
+                    old,
+                    "quota_pause_attempt_allowance_exhausted"
+                    if quota_pause
+                    else "preparation_recovered_without_execution_permission",
                 ),
                 uuid4(),
             )
         self.store.resolve_preparation(attempt_id)
         return self.store.get_preparation(attempt_id)
+
+    def _mark_startup_interruption(self, old: Lifecycle, intent: PreparationIntent) -> Lifecycle:
+        if old.lifecycle_id != intent.lifecycle_id:
+            raise LifecycleRejected("preparation_lifecycle_identity_changed")
+        if old.session.lease_identity != intent.lease_identity:
+            if old.version != intent.lifecycle_version and not (
+                old.phase == "FAILED" and old.version == intent.lifecycle_version + 1
+            ):
+                raise LifecycleRejected("preparation_lifecycle_version_changed")
+            return old
+        if old.phase == "RECONCILING" and old.reason == _STARTUP_INTERRUPTION:
+            return old
+        if old.phase not in {"DEV", "REV"}:
+            raise LifecycleRejected("use_current_lifecycle_reconciliation")
+        # Compare-and-swap before touching the lease. A concurrent receipt takes
+        # priority if it committed first, and cannot commit after this transition.
+        return self._save(
+            old,
+            old.model_copy(
+                update={
+                    "phase": "RECONCILING",
+                    "pending_outcome": "interrupted",
+                    "pending_verdict": None,
+                    "ci": None,
+                    "reason": _STARTUP_INTERRUPTION,
+                }
+            ),
+            uuid4(),
+        )
+
+    @staticmethod
+    def _require_registered_intent(old: Lifecycle, intent: PreparationIntent) -> None:
+        if (
+            old.lifecycle_id != intent.lifecycle_id
+            or old.session.packet != intent.packet
+            or old.session.worktree != intent.worktree
+            or old.session.request_hash != intent.request_hash
+        ):
+            raise LifecycleRejected("registered_preparation_does_not_match_session")
+
+    @staticmethod
+    def _failed_startup(old: Lifecycle, reason: str) -> Lifecycle:
+        return old.model_copy(
+            update={
+                "phase": "FAILED",
+                "ci": None,
+                "rev_record_id": None,
+                "rev_digest": None,
+                "pending_outcome": None,
+                "pending_verdict": None,
+                "reason": reason,
+            }
+        )
 
     def invalidate(self, lifecycle_id: UUID, version: int, event_id: UUID) -> Lifecycle:
         old = self._load(lifecycle_id, version)
@@ -442,6 +527,17 @@ class CorrectionLifecycle:
             return self.interrupt(lifecycle_id, version, event_id)
         if old.phase == "FAILED":
             return old
+        if old.has_positive_receipt:
+            stopped = self.scheduler.queue.get_attempt(old.session.lease_identity.attempt_id)
+            if (
+                stopped is not None
+                and stopped.identity == old.session.lease_identity
+                and stopped.verification_id is not None
+                and stopped.state != "succeeded"
+            ):
+                if stopped.state != "interrupted" or stopped.reported_outcome is not None:
+                    raise ReceiptStopConflict("positive_receipt_conflicts_with_verified_stop")
+                return self._settle_interrupted_success(old, stopped.verification_id, event_id)
         return self._save(
             old,
             old.model_copy(
@@ -593,7 +689,7 @@ class CorrectionLifecycle:
                     }
                 )
             else:
-                value = correction(old, "deterministic_CI_failed")
+                value = self._correction(old, "deterministic_CI_failed")
         elif any(v != "success" for v in evidence.checks.values()):
             if old.phase == "CI":
                 return old
@@ -607,9 +703,17 @@ class CorrectionLifecycle:
                 }
             )
         elif old.phase == "CI":
-            value = old.model_copy(
-                update={"phase": "READY_REV", "ci": evidence, "reason": "exact_CI_passed"}
-            )
+            review_available = self.store.attempt_available(old.session.packet, "REV")
+            if review_available is None:
+                raise LifecycleRejected("authority_pin_base_or_expiry")
+            if review_available:
+                value = old.model_copy(
+                    update={"phase": "READY_REV", "ci": evidence, "reason": "exact_CI_passed"}
+                )
+            else:
+                value = old.model_copy(
+                    update={"phase": "FAILED", "reason": "independent_review_allowance_exhausted"}
+                )
         else:
             return old  # Observation only, never renewed permission.
         return self._save(old, value, event_id)
@@ -775,23 +879,79 @@ class CorrectionLifecycle:
         old = self._load(lifecycle_id, version)
         if old.phase != "RECONCILING" or old.pending_outcome is None:
             raise LifecycleRejected("pending_exact_attempt_required")
+        if old.pending_outcome == "succeeded" and not old.has_positive_receipt:
+            raise LifecycleRejected("matching_positive_receipt_required")
         identity = old.session.lease_identity
         attempt = self.scheduler.queue.get_attempt(identity.attempt_id)
         if attempt is None or attempt.identity != identity:
             raise LifecycleRejected("attempt_identity_changed")
         if attempt.state in {"leased", "running"}:
-            self.scheduler.leases.report_outcome(identity, old.pending_outcome)
+            try:
+                attempt = self.scheduler.leases.report_outcome(identity, old.pending_outcome)
+            except LeaseRejected:
+                current = self.scheduler.queue.get_attempt(identity.attempt_id)
+                if (
+                    current is None
+                    or current.identity != identity
+                    or (
+                        current.state in {"leased", "running"}
+                        and self.handoffs.authoritative_now()
+                        < min(current.deadline, current.lease_expires_at)
+                    )
+                ):
+                    raise
+                attempt = current
+        outcome = old.pending_outcome
+        interrupted_success = (
+            old.has_positive_receipt
+            and attempt.reported_outcome is None
+            and (
+                attempt.state in {"reconciling", "interrupted"}
+                or (
+                    attempt.state in {"leased", "running"}
+                    and self.handoffs.authoritative_now()
+                    >= min(attempt.deadline, attempt.lease_expires_at)
+                )
+            )
+        )
+        if interrupted_success:
+            outcome = "interrupted"
+        if (
+            outcome == "interrupted"
+            and verifier is not None
+            and attempt.verification_id not in {None, verification_id}
+        ):
+            raise LifecycleRejected("attempt_stop_verification_changed")
+        if (
+            old.has_positive_receipt
+            and attempt.verification_id is not None
+            and (
+                attempt.state != outcome
+                or (outcome == "succeeded" and attempt.reported_outcome != "succeeded")
+            )
+        ):
+            raise ReceiptStopConflict("positive_receipt_conflicts_with_verified_stop")
         # Existing lease transaction is the sole release authority. No record,
         # payload status or restart can replace its exact trusted stop verifier.
-        self.scheduler.recover(
+        stopped = self.scheduler.recover(
             identity,
             attempt.verification_id or verification_id,
-            old.pending_outcome,
+            outcome,
             verifier=verifier,
             retry=False,
         )
-        if old.pending_outcome != "succeeded":
-            value = correction(old, "attempt_failed_or_interrupted")
+        if interrupted_success:
+            assert stopped.verification_id is not None
+            return self._settle_interrupted_success(old, stopped.verification_id, event_id)
+        if old.reason == _STARTUP_INTERRUPTION:
+            value = self._failed_startup(old, "preparation_recovered_without_execution_permission")
+        elif old.pending_outcome != "succeeded":
+            value = self._correction(old, "attempt_failed_or_interrupted")
+        elif (
+            self.store.attempt_available(old.session.packet, old.session.packet.attempt.role)
+            is None
+        ):
+            value = self._failed_startup(old, "authority_unavailable_after_exact_receipt_stop")
         elif old.session.packet.attempt.role == "DEV":
             value = old.model_copy(
                 update={
@@ -810,7 +970,7 @@ class CorrectionLifecycle:
                 or not self._target_matches(old, evidence)
                 or any(v != "success" for v in evidence.checks.values())
             ):
-                value = correction(old, "REV_or_CI_rejected")
+                value = self._correction(old, "REV_or_CI_rejected")
             else:
                 if old.rev_record_id is None:
                     raise LifecycleRejected("trusted_REV_receipt_missing")
@@ -829,3 +989,13 @@ class CorrectionLifecycle:
                     }
                 )
         return self._save(old, value, event_id)
+
+    def _settle_interrupted_success(
+        self, old: Lifecycle, verification_id: UUID, event_id: UUID
+    ) -> Lifecycle:
+        failed = self._failed_startup(old, "positive_receipt_interrupted_after_reporting_loss")
+        return self._save(
+            old,
+            failed.model_copy(update={"interrupted_success_verification_id": verification_id}),
+            event_id,
+        )

@@ -83,7 +83,9 @@ control, never an agent argument. Each observation must re-read the current remo
 head/base and authenticated run/check identities for the configured required check
 set and trusted workflow policy. Schema-valid caller data is not authentication.
 Missing/wrong checks, future/stale observations or unknown results deny; pending CI
-does not advance; failed CI consumes one shared correction. CI is checked before
+does not advance; failed CI consumes one shared correction. A green check leaves
+the candidate preserved in FAILED if the approved allowance cannot admit the
+required independent REV. CI is checked before
 REV preparation, registration, verdict acceptance and final validation. Head/base
 changes or withdrawn CI invalidate stored CI/review evidence; active REV enters
 reconciliation and retains its reservation. Validated state can be invalidated by
@@ -119,10 +121,31 @@ explicitly authorized bounded attempt, never a renewed original allowance.
 `recover_preparation` handles prepared, dispatching and rejected-registration crashes.
 It never starts/resumes a provider and never reconstructs local request/clock state.
 Only exact-attempt trusted stop reconciliation resolves the preparation. An aborted
-unregistered preparation is terminal for that issue/version; it is not silently
-retried, and its original shared correction counter never resets. Registered state
-is reduced to FAILED on this conservative recovery path. Normal registered failure
-recovery still uses the existing bounded correction workflow.
+unregistered preparation is terminal for that issue/version unless the trusted audit
+records a quota-only denial and the approved envelope still has allowance for the
+role. A retry uses fresh quota evidence and the original shared correction counter.
+Registered state is reduced to FAILED on the conservative recovery path. Normal
+registered failure recovery still uses the existing bounded correction workflow.
+
+Preparation quarantine fences registration before recovery reads the
+lifecycle. When registration committed, a versioned lifecycle transition
+records the exact session's pending interruption before the lease stop is
+settled. A matching receipt awaiting reconciliation rejects stale startup
+recovery before it can change the pending outcome. A frozen lease can settle
+the recorded failure, timeout, cancellation or failed REV using the accepted
+receipt and exact stop. Success still requires the existing lease report and
+receipt validation. Loss of current authority still allows exact stop and
+terminal failure recording, preserving the accepted receipt without advancing
+to CI or independent review.
+
+If a positive receipt is durable but the matching live success report is
+absent after freeze or expiry, the existing stop verifier can settle an
+interruption. The terminal lifecycle records the exact verification ID and
+retains the original candidate and immutable receipt event. A restart can use
+the same committed interruption without issuing another stop or turning the
+receipt into success. Conflicting reports retain the lease until exact stop
+verification. A verified conflicting terminal stop remains available for
+explicit batch deferral.
 
 Permission reduction is separate from success authorization: FAILED invalidation
 and terminal recording can proceed after expiry, revocation or supersession. They

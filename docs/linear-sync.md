@@ -92,6 +92,15 @@ cannot be overwritten or erased. Partial elapsed measurements may grow into a
 complete measurement; unknown or partial totals never become inferred zero.
 Crashes/timeouts need explicit authoritative updates, not invented completion.
 
+Failed-task settlement checks every reserved stopped attempt in the approved
+batch before writing the log or acknowledging it after readback. The matching
+rows must have the recorded role, round, base and outcome. A preparation
+that did not register a lifecycle session uses the `preparation` operation.
+An authenticated REV changes-required verdict remains `changes_required`
+when the stopped lease is recorded as `failed`. Relevant rows cannot claim
+a merge. A supplied candidate SHA must match that attempt's accepted DEV
+receipt or pinned REV target. Unrelated authoritative history is preserved.
+
 Immutable estimate revision 1 is the original baseline. Revisions append with
 date, assumptions, per-role initial/correction estimates and planned
 model/reasoning; edits or removal of any prior revision deny. Unknown original

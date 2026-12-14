@@ -7,11 +7,19 @@ from sqlalchemy import Connection, Engine, insert, select, update
 from orchestrator.application.authorization import dispatch_base, evaluate_authorization
 from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.batch import BatchRejected
-from orchestrator.domain.jobs import AttemptRecord, IdempotencyConflict, JobRecord
+from orchestrator.domain.jobs import (
+    AttemptRecord,
+    IdempotencyConflict,
+    JobRecord,
+    has_exact_terminal_stop,
+)
 from orchestrator.domain.lifecycle import Lifecycle, LifecycleRejected, PreparationIntent
+from orchestrator.domain.policy import TaskPacket
+from orchestrator.domain.scheduler import SchedulerEvent, is_quota_pause
 from orchestrator.integrations.git_batch import GitBatchStartup
+from orchestrator.persistence.authorization import role_attempt_available, task_attempt_counts
 from orchestrator.persistence.authorization_tables import authorized_attempts, batches, manifests
-from orchestrator.persistence.batch_authority import run_base
+from orchestrator.persistence.batch_authority import current_manifest, run_base
 from orchestrator.persistence.lifecycle_tables import (
     lifecycle_events,
     lifecycles,
@@ -19,12 +27,70 @@ from orchestrator.persistence.lifecycle_tables import (
     preparation_intents,
 )
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
+from orchestrator.persistence.scheduler_tables import scheduler_events
 from orchestrator.persistence.transactions import database_now, queue_transaction
 
 
 class PostgresLifecycleStore:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
+
+    def correction_limit(self, state: Lifecycle) -> int:
+        with queue_transaction(self.engine) as c:
+            return self._correction_limit(c, state)
+
+    def attempt_available(self, packet: TaskPacket, role: str) -> bool | None:
+        with queue_transaction(self.engine) as c:
+            return self._attempt_available(c, packet, role)
+
+    @staticmethod
+    def _attempt_available(c: Connection, packet: TaskPacket, role: str) -> bool | None:
+        pin = packet.attempt.policy_pin
+        manifest = current_manifest(c, pin.batch_id)
+        if manifest is None or (manifest.revision, manifest.digest) != (
+            pin.manifest_revision,
+            pin.manifest_hash,
+        ):
+            return None
+        return role_attempt_available(c, manifest, packet.task_data.issue_id, role)
+
+    @staticmethod
+    def _correction_limit(c: Connection, state: Lifecycle) -> int:
+        packet = state.session.packet
+        pin = packet.attempt.policy_pin
+        row = c.execute(
+            select(manifests.c.payload, manifests.c.revoked_at, batches.c.current_revision)
+            .join(batches, batches.c.batch_id == manifests.c.batch_id)
+            .where(
+                manifests.c.batch_id == pin.batch_id,
+                manifests.c.revision == pin.manifest_revision,
+                manifests.c.manifest_hash == pin.manifest_hash,
+            )
+        ).one_or_none()
+        if row is None:
+            raise LifecycleRejected("correction_approval_missing")
+        payload, revoked_at, revision = row
+        manifest = ApprovedManifest.model_validate(payload)
+        if manifest.digest != pin.manifest_hash:
+            raise LifecycleRejected("correction_approval_changed")
+        if (
+            revoked_at is not None
+            or revision != pin.manifest_revision
+            or not (manifest.not_before <= database_now(c) < manifest.expires_at)
+        ):
+            return 0
+        issue_id = packet.task_data.issue_id
+        used = task_attempt_counts(c, manifest, issue_id)
+        allowances = {
+            task.role: task.max_attempts for task in manifest.tasks if task.issue_id == issue_id
+        }
+        dev_limit = allowances.get("DEV", 0)
+        if any(used.get(role, 0) >= limit for role, limit in allowances.items()) or (
+            manifest.pilot_attempt_limit is not None
+            and sum(used.values()) >= manifest.pilot_attempt_limit
+        ):
+            return 0
+        return min(3, dev_limit - 1, (manifest.pilot_attempt_limit or 4) - 1)
 
     def get(self, lifecycle_id: UUID) -> Lifecycle:
         with queue_transaction(self.engine) as c:
@@ -197,6 +263,33 @@ class PostgresLifecycleStore:
         )
 
     @staticmethod
+    def _require_retryable_preparation(
+        c: Connection, previous: PreparationIntent, intent: PreparationIntent
+    ) -> None:
+        if (
+            previous.phase != "resolved"
+            or previous.lifecycle_id != intent.lifecycle_id
+            or previous.packet.attempt.policy_pin != intent.packet.attempt.policy_pin
+            or previous.packet.task_data != intent.packet.task_data
+            or previous.packet.base_sha != intent.packet.base_sha
+            or previous.packet.attempt.role != intent.packet.attempt.role
+        ):
+            raise LifecycleRejected("previous_preparation_not_retryable")
+        stopped = PostgresLifecycleStore._binding(c, previous, active=False)
+        PostgresLifecycleStore._stopped(stopped)
+        raw = c.scalar(
+            select(scheduler_events.c.payload).where(
+                scheduler_events.c.attempt_id == stopped.attempt_id,
+                scheduler_events.c.operation == "dispatch",
+            )
+        )
+        if raw is None or stopped.execution_ref is not None:
+            raise LifecycleRejected("previous_startup_outcome_not_a_quota_pause")
+        observation = SchedulerEvent.model_validate(raw)
+        if observation.identity != stopped.identity or not is_quota_pause(observation):
+            raise LifecycleRejected("previous_startup_outcome_not_a_quota_pause")
+
+    @staticmethod
     def _eligible(c: Connection, intent: PreparationIntent) -> None:
         pin = intent.packet.attempt.policy_pin
         data = c.scalar(
@@ -212,19 +305,20 @@ class PostgresLifecycleStore:
             old and old.lifecycle_id != intent.lifecycle_id
         ):
             raise LifecycleRejected("preparation_version_changed")
-        if old is None:
-            previous = c.scalar(
-                select(preparation_intents.c.attempt_id).where(
-                    preparation_intents.c.batch_id == pin.batch_id,
-                    preparation_intents.c.issue_id == intent.packet.task_data.issue_id,
-                    preparation_intents.c.attempt_id != intent.lease_identity.attempt_id,
-                )
+        prior = c.scalars(
+            select(preparation_intents.c.attempt_id).where(
+                preparation_intents.c.batch_id == pin.batch_id,
+                preparation_intents.c.issue_id == intent.packet.task_data.issue_id,
+                preparation_intents.c.lifecycle_version == intent.lifecycle_version,
+                preparation_intents.c.attempt_id != intent.lease_identity.attempt_id,
             )
-            if (
-                previous
-                or intent.packet.attempt.role != "DEV"
-                or intent.packet.attempt.correction_round != 0
-            ):
+        ).all()
+        for attempt_id in prior:
+            PostgresLifecycleStore._require_retryable_preparation(
+                c, PostgresLifecycleStore._preparation(c, attempt_id), intent
+            )
+        if old is None:
+            if intent.packet.attempt.role != "DEV" or intent.packet.attempt.correction_round != 0:
                 raise LifecycleRejected("initial_preparation_not_eligible")
         else:
             if (
@@ -345,18 +439,8 @@ class PostgresLifecycleStore:
 
     @staticmethod
     def _stopped(attempt: AttemptRecord, outcome: str | None = None) -> None:
-        proof = attempt.stop_verification
-        if (
-            attempt.state not in {"succeeded", "failed", "timed_out", "interrupted", "cancelled"}
-            or attempt.verification_id is None
-            or proof is None
-            or proof.identity != attempt.identity
-            or proof.verification_id != attempt.verification_id
-            or proof.execution_ref != attempt.execution_ref
-            or proof.process_stopped is not True
-            or proof.worktree_reconciled is not True
-            or attempt.reconciled_retry is not False
-            or (outcome is not None and attempt.state != outcome)
+        if not has_exact_terminal_stop(attempt) or (
+            outcome is not None and attempt.state != outcome
         ):
             raise LifecycleRejected("exact_attempt_stop_not_reconciled")
 
@@ -401,6 +485,11 @@ class PostgresLifecycleStore:
                 raise LifecycleRejected("lifecycle_version_conflict")
             active = value.phase in {"DEV", "REV", "RECONCILING"}
             reducing = value.phase == "FAILED" and old is not None
+            interrupted_success = value.interrupted_success_verification_id
+            if interrupted_success is not None and (
+                not reducing or old is None or not old.has_positive_receipt
+            ):
+                raise LifecycleRejected("matching_positive_receipt_required")
             if (
                 reducing
                 and old is not None
@@ -450,6 +539,14 @@ class PostgresLifecycleStore:
                 }
                 if value.phase not in routes[old.phase]:
                     raise LifecycleRejected("invalid_lifecycle_transition")
+                if value.phase == "READY_REV" and not self._attempt_available(
+                    c, old.session.packet, "REV"
+                ):
+                    raise LifecycleRejected("independent_review_allowance_exhausted")
+                if value.phase == "CORRECTION" and old.corrections >= self._correction_limit(
+                    c, old
+                ):
+                    raise LifecycleRejected("approved_correction_allowance_exhausted")
                 if value.corrections not in {old.corrections, old.corrections + 1}:
                     raise LifecycleRejected("combined_correction_limit")
                 if value.corrections != old.corrections + (1 if value.phase == "CORRECTION" else 0):
@@ -465,10 +562,23 @@ class PostgresLifecycleStore:
                     # Completion after authority loss/expiry must remain blocked, but stop
                     # reconciliation itself belongs to the existing lease service.
                     active = False
-                    self._stopped(
-                        self._authority(c, old, active=False, reducing=reducing),
-                        None if reducing else old.pending_outcome,
-                    )
+                    stopped = self._authority(c, old, active=False, reducing=reducing)
+                    self._stopped(stopped, None if reducing else old.pending_outcome)
+                    if reducing and old.has_positive_receipt:
+                        if interrupted_success is None:
+                            if (
+                                stopped.state != "succeeded"
+                                or stopped.reported_outcome != "succeeded"
+                            ):
+                                raise LifecycleRejected(
+                                    "positive_receipt_stop_requires_exact_disposition"
+                                )
+                        elif (
+                            stopped.state != "interrupted"
+                            or stopped.reported_outcome is not None
+                            or stopped.verification_id != interrupted_success
+                        ):
+                            raise LifecycleRejected("positive_receipt_interruption_proof_mismatch")
                 elif value.phase in {"DEV", "REV"}:
                     self._stopped(self._authority(c, old, active=False, reducing=reducing))
                 elif old.phase in {"CI", "READY_REV", "VALIDATED"}:

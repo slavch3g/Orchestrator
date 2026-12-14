@@ -13,6 +13,14 @@ from orchestrator.domain.policy import TaskPacket
 Phase = Literal["DEV", "CI", "READY_REV", "REV", "RECONCILING", "CORRECTION", "VALIDATED", "FAILED"]
 
 
+def next_attempt_role(phase: Phase | None) -> Literal["DEV", "REV"] | None:
+    if phase in {None, "CORRECTION"}:
+        return "DEV"
+    if phase == "READY_REV":
+        return "REV"
+    return None
+
+
 class CIEvidence(AuthorizationContract):
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
@@ -38,11 +46,34 @@ class Lifecycle(AuthorizationContract):
         Literal["succeeded", "failed", "timed_out", "interrupted", "cancelled"] | None
     ) = None
     pending_verdict: Literal["PASS", "CHANGES_REQUIRED", "INCOMPLETE"] | None = None
+    interrupted_success_verification_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     used_attempts: tuple[UUID, ...]
     reason: str
 
+    @property
+    def has_positive_receipt(self) -> bool:
+        return (
+            self.phase == "RECONCILING"
+            and self.pending_outcome == "succeeded"
+            and self.candidate_sha is not None
+            and self.dev_record_id is not None
+            and self.dev_digest is not None
+            and (
+                self.session.packet.attempt.role == "DEV"
+                and self.pending_verdict is None
+                or self.session.packet.attempt.role == "REV"
+                and self.pending_verdict == "PASS"
+                and self.rev_record_id is not None
+                and self.rev_digest is not None
+            )
+        )
+
     @model_validator(mode="after")
     def consistent(self) -> "Lifecycle":
+        if self.interrupted_success_verification_id is not None and self.phase != "FAILED":
+            raise ValueError("interrupted positive receipt requires a terminal disposition")
         if (
             len(set(self.used_attempts)) != len(self.used_attempts)
             or self.session.lease_identity.attempt_id not in self.used_attempts
@@ -82,6 +113,10 @@ class LifecycleRejected(Exception):
     """Keep reservations/evidence and reconcile; never infer successful completion."""
 
 
+class ReceiptStopConflict(LifecycleRejected):
+    """A positive receipt disagrees with a terminal lease that already has a stop."""
+
+
 class PreparationIntent(AuthorizationContract):
     lifecycle_id: UUID
     lifecycle_version: int = Field(strict=True, ge=0)
@@ -96,8 +131,8 @@ class PreparationIntent(AuthorizationContract):
     phase: Literal["prepared", "dispatching", "registered", "reconciling", "resolved"] = "prepared"
 
 
-def correction(state: Lifecycle, reason: str) -> Lifecycle:
-    exhausted = state.corrections == 3
+def correction(state: Lifecycle, reason: str, *, approved_limit: int) -> Lifecycle:
+    exhausted = state.corrections >= approved_limit
     return state.model_copy(
         update={
             "phase": "FAILED" if exhausted else "CORRECTION",

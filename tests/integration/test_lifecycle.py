@@ -85,8 +85,16 @@ class CI:
 
 
 class Environment:
-    def __init__(self, root: Path, engine: Engine, *, flat: bool = False) -> None:
-        self.engine = engine
+    def __init__(
+        self,
+        root: Path,
+        engine: Engine,
+        *,
+        flat: bool = False,
+        max_attempts: int = 4,
+        pilot: bool = False,
+    ) -> None:
+        self.engine, self.max_attempts = engine, max_attempts
         self.h = Harness(
             root, nested=not flat, target="develop" if flat else "llm-13-orchestration"
         )
@@ -99,10 +107,14 @@ class Environment:
             base_sha=self.h.base,
             policy_revision=self.h.policy.manifest_reference,
             tasks=[
-                t.model_copy(update={"deadline": now + timedelta(minutes=25), "max_attempts": 4})
+                t.model_copy(
+                    update={"deadline": now + timedelta(minutes=25), "max_attempts": max_attempts}
+                )
                 for t in self.h.manifest.tasks
             ],
         )
+        if pilot:
+            self.h.manifest = self.h.manifest.model_copy(update={"pilot_attempt_limit": 2})
         self.auth.approve_manifest(self.h.manifest)
         self.q, self.leases = PostgresJobQueue(engine), PostgresLeaseStore(engine)
         self.h.service = WorktreeHandoffs(
@@ -149,7 +161,7 @@ class Environment:
                 role=role,
                 model="gpt-6.1-sol",
                 reasoning="xhigh",
-                max_attempts=4,
+                max_attempts=self.max_attempts,
                 available_at=now,
                 expires_at=now + timedelta(minutes=10),
                 time_budget_seconds=600,
@@ -363,6 +375,21 @@ def test_CI_failure_staleness_and_exact_target(
         )
 
 
+@pytest.mark.parametrize("max_attempts", [1, 2, 4])
+def test_approved_retry_exhaustion_ends_after_exact_stop(
+    queue_engine: Engine, tmp_path: Path, max_attempts: int
+) -> None:
+    e = Environment(tmp_path, queue_engine, max_attempts=max_attempts)
+    old = None
+    for number in range(max_attempts):
+        _, _, _, state = e.start(number, old)
+        pending = e.app.interrupt(e.id, state.version, uuid4())
+        e.app = e.restart()
+        old = e.settle(pending)
+        assert old.phase == ("FAILED" if number == max_attempts - 1 else "CORRECTION")
+    assert old is not None and old.corrections == max_attempts - 1
+
+
 def test_combined_correction_exhaustion_persists_across_restart(
     queue_engine: Engine, tmp_path: Path
 ) -> None:
@@ -513,6 +540,17 @@ def test_one_combined_limit_for_mixed_DEV_CI_REV_failures(
     state, dev = e.dev(3, old)
     final = e.incomplete_review(state, dev)
     assert final.phase == "FAILED" and final.corrections == 3
+
+
+def test_pilot_counts_mixed_dev_and_rev_against_one_shared_allowance(
+    queue_engine: Engine, tmp_path: Path
+) -> None:
+    e = Environment(tmp_path, queue_engine, max_attempts=2, pilot=True)
+    state, dev = e.dev()
+    rejected = e.incomplete_review(state, dev)
+    assert rejected.phase == "FAILED" and rejected.corrections == 0
+    assert len(rejected.used_attempts) == 2
+    assert e.restart().store.get(e.id) == rejected
 
 
 def test_stop_commit_crash_restarts_from_trusted_exact_attempt_proof(
@@ -830,6 +868,10 @@ def test_registered_receipt_recovery_after_revocation_records_only_failure(
     )
     failed = e.app.store.get(e.id)
     assert resolved.phase == "resolved" and failed.phase == "FAILED" and failed.corrections == 0
+    assert failed.dev_record_id == pending.dev_record_id
+    stopped = e.q.get_attempt(context.attempt.attempt_id)
+    assert stopped is not None and stopped.state == "succeeded"
+    assert stopped.verification_id == verification
 
 
 def correction_preparation(e: Environment) -> tuple[PacketContext, Lifecycle]:

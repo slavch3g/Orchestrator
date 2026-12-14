@@ -65,5 +65,16 @@ class SchedulerEvent(AuthorizationContract):
     live_dispatch_enabled: Literal[False] = False
 
 
+def is_quota_pause(event: SchedulerEvent) -> bool:
+    return (
+        event.operation == "dispatch"
+        and event.action == "blocked"
+        and event.quota is not None
+        and event.quota.action in {"pause", "stop"}
+        and bool(event.reasons)
+        and all(reason.startswith("quota_") for reason in event.reasons)
+    )
+
+
 class SchedulerUnavailable(Exception):
     """Unknown control/commit state: preserve slot and reconcile exact attempt."""

@@ -1,6 +1,7 @@
 """Deterministic evening proposal and approval preparation, without execution."""
 
 from datetime import datetime
+from typing import Literal
 
 from orchestrator.application.linear_sync import requirements_description
 from orchestrator.application.model_recommendations import recommend_models, require_pilot_eligible
@@ -34,8 +35,11 @@ def plan_evening(
     now: datetime,
     *,
     issue_content_rule: IssueContentRule | None = REQUIREMENTS_V1,
+    pilot_attempt_limit: Literal[2] | None = 2,
 ) -> ManifestDraft:
-    return _plan_evening(request, issues, configuration, policy, now, issue_content_rule)
+    return _plan_evening(
+        request, issues, configuration, policy, now, issue_content_rule, pilot_attempt_limit
+    )
 
 
 def _plan_evening(
@@ -45,6 +49,7 @@ def _plan_evening(
     policy: EngineeringPolicy,
     now: datetime,
     issue_content_rule: IssueContentRule | None,
+    pilot_attempt_limit: Literal[2] | None,
     verified_completed: frozenset[IssueIdentity] = frozenset(),
 ) -> ManifestDraft:
     request = EveningRequest.model_validate(request.model_dump())
@@ -52,6 +57,8 @@ def _plan_evening(
     policy = validate_policy(policy)
     issues = tuple(LinearIssue.model_validate(i.model_dump()) for i in issues)
     require_unique(tuple(i.identity for i in issues))
+    if pilot_attempt_limit is not None and request.max_corrections >= pilot_attempt_limit:
+        raise PlanningRejected("new pilot work allows at most one shared retry")
     if now >= request.expires_at:
         raise PlanningRejected("expired planning window")
     observed = {i.identity.identifier: i for i in issues}
@@ -156,6 +163,7 @@ def _plan_evening(
     request = request.model_copy(update={"tasks": tuple(inputs[k] for k in ordered)})
     plan = SupervisorPlan(
         request=request,
+        pilot_attempt_limit=pilot_attempt_limit,
         policy_reference=policy.manifest_reference,
         routing_configuration_hash=configuration.digest,
         ordered_tasks=tuple(
@@ -220,6 +228,7 @@ def validate_supervisor_draft(
             policy,
             now,
             draft.issue_content_rule,
+            plan.pilot_attempt_limit,
             verified_completed,
         ).reference()
     ):
@@ -273,6 +282,7 @@ def prepare_approved_manifest(snapshot: ControlSnapshot) -> ApprovedManifest:
         policy_revision=plan.policy_reference,
         routing_configuration_hash=plan.routing_configuration_hash,
         planning_hash=plan.digest,
+        pilot_attempt_limit=plan.pilot_attempt_limit,
         issue_content_rule=draft.issue_content_rule,
         issue_content_snapshot_sha256=content_hash(
             {

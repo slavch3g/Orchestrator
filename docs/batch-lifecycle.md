@@ -170,3 +170,77 @@ batch and approved requirements. It accepts completed issues only with the
 durable integration, acknowledgment and current exact Linear readback.
 Fresh planning remains strict. The control response remains metadata-only,
 and the existing worker, transport and funding gates still apply.
+
+## Monitoring and failed-task isolation
+
+Consumers can read bounded, ordered batch events after a persisted version.
+The event read does not trigger work. An exact stop event is handled through
+the lifecycle and the existing lease
+verifier. The batch records a terminal failure only after the stopped attempt
+and its current approved lifecycle agree. The batch event atomically records
+the failed task and clears its selection while retaining the pending sync,
+the verified stop, and all prior time holds. A pending stop retains the execution
+slot. A pending or inconsistent Linear readback blocks further selection.
+
+A failure settlement reads the selected task's authorized claims in fence
+order. It binds the exact job, lease, preparation and any existing reservation.
+A verified stopped preparation can settle before time is reserved. A stopped
+claim without a durable preparation defers the selection with the exact claim
+and stop IDs for explicit control reconciliation. Neither recovery creates a
+reservation or grants another attempt.
+
+Registered attempts also require the lifecycle reconciliation and trusted
+receipt when applicable. Frozen or expired leases can lack a report even
+when the lifecycle already accepted a terminal failure receipt. A registered
+startup interruption has its own durable transition. Record preparations and
+runner starts separately in evidence.
+
+A failed task stays out of the verified merge history and cannot satisfy an
+approved dependency. Once the scoped execution log is verified and acknowledged,
+the existing selection rules can admit eligible independent work. Replaying
+the stop or recovering after an ambiguous acknowledgment reads existing evidence
+and avoids a duplicate log, hold or task start. Fresh Git, CI, user requirements,
+authority, quota, funding and deadline checks still govern each new start.
+
+New restricted SUP approvals bind a shared two-attempt ceiling across DEV and
+REV, including requeued jobs. An explicitly tighter correction or role limit
+still applies. Previously approved hashes keep their original interpretation.
+New jobs must match the selected lifecycle's next eligible role. Authorization
+checks the role again before charging a new claim, including prequeued jobs.
+An exact enqueue replay and rechecks of an already authorized attempt retain
+their existing semantics.
+
+The admission checks also inspect authorized claims for the selected issue and
+approval revision under the execution and authority locks. A stopped unbound
+claim or unresolved preparation blocks new authorization before the batch
+recovery event arrives. A prequeued job carries no authorization. Normal
+registered completion or a verified quota-only preparation stop can leave an
+eligible successor under the original limits.
+
+A positive receipt that lost live reporting can be isolated after an exact
+interrupted stop. The batch binds that disposition to the same receipt event,
+lease and stop ID. A contradictory committed stop defers the selected task
+with its stop identity and retains all holds.
+A denied start retains its preparation and reservation until exact stop
+reconciliation. A verified quota-only pause can retain eligible lifecycle
+progress. A new start still requires fresh post-reset telemetry through the
+existing scheduler gate and uses the original allowance.
+
+`BatchCoordinator.recover_preparation` handles a verified startup stop and
+isolates a nonretryable task. `recover_failure` can finish settlement and sync
+after a restart. When the allowance is exhausted, a quota reset cannot reopen
+the task. `check_task_ci` also settles the task when green candidate CI leaves
+no authorized independent review attempt. The DEV receipt and unreviewed
+candidate remain available for inspection. Only a genuinely reviewed candidate
+can enter integration.
+
+Migration 0068 retains the unique active preparation guard and permits
+multiple historical preparations at a lifecycle version only after trusted
+control verifies an unstarted, resolved quota pause. Older preparation
+history stays immutable.
+
+An active selection with stale intake or a moved target can be explicitly
+deferred without modifying any Git history or releasing a reservation.
+Revocation between branch intent and creation keeps the scoped branch and the
+original pending preparation. This work preserves existing partial READY and
+final integration behavior.

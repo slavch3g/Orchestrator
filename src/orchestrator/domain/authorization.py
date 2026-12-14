@@ -54,6 +54,7 @@ class ApprovedManifest(AuthorizationContract):
     policy_revision: str = Field(min_length=1, max_length=100)
     routing_configuration_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     planning_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    pilot_attempt_limit: Literal[2] | None = Field(default=None, exclude_if=lambda v: v is None)
     issue_content_rule: IssueContentRule | None = Field(
         default=None, exclude_if=lambda v: v is None
     )

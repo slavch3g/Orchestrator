@@ -58,11 +58,16 @@ preparation_intents = Table(
     Column("lifecycle_version", Integer, nullable=False),
     Column("phase", String(16), nullable=False),
     Column("payload", JSONB, nullable=False),
-    UniqueConstraint("batch_id", "issue_id", "lifecycle_version"),
     CheckConstraint(
         "phase IN ('prepared','dispatching','registered','reconciling','resolved')", name="phase"
     ),
     schema="orchestration",
+)
+Index(
+    "ix_lifecycle_preparation_version",
+    preparation_intents.c.batch_id,
+    preparation_intents.c.issue_id,
+    preparation_intents.c.lifecycle_version,
 )
 Index(
     "uq_lifecycle_preparation_active",
