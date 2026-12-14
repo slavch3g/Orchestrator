@@ -289,7 +289,11 @@ LLM-70 supplies proof validation and conditional transport.
 
 The version-checked write commits the immutable request and its exact journal
 event together. It binds the fixed repository, full refs, ownership reference,
-stable operation ID and journal version in a canonical SHA-256 digest.
+stable operation ID and journal version in a canonical SHA-256 digest. The
+request represents unknown source generation with an explicit JSON null.
+PostgreSQL and the typed reader require the same representation and derive the
+operation ID using UUIDv5 with the batch ID as the namespace and
+`orchestrator:final-batch-pr` as the name.
 Only the caller that receives acknowledgment of the first write gets a
 process-local `BatchPRSendDecision`. Calling `take()` consumes it. PostgreSQL
 locks have been released by that point. A stale call, replay, restart or

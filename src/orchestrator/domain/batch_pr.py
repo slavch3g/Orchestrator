@@ -64,7 +64,7 @@ class BatchPRScope(AuthorizationContract):
     source_ref: str
     base_ref: Literal["refs/heads/develop"]
     source_ownership_ref: Reference
-    source_generation: Reference | None = None
+    source_generation: Reference | None
     develop_base_sha: Sha
     full_diff_sha256: Digest
     contributors: tuple[BatchPRIdentity, ...] = Field(min_length=1)

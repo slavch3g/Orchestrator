@@ -8,9 +8,76 @@ branch_labels = None
 depends_on = None
 
 
+def _install_operation_identity() -> None:
+    # Preserve uuid5(batch_id, "orchestrator:final-batch-pr") without a database extension.
+    # This fixed UUID namespace and name fit in one SHA-1 block. The digest only derives an ID.
+    op.execute("""CREATE FUNCTION orchestration.batch_pr_operation_id(batch_id uuid)
+    RETURNS uuid LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    DECLARE
+      message bytea := uuid_send(batch_id) || convert_to('orchestrator:final-batch-pr', 'UTF8');
+      block bytea := message || set_byte(decode(repeat('00', 56 - octet_length(message)), 'hex'),
+                                        0, 128)
+                             || int8send(octet_length(message)::bigint * 8);
+      word_mask constant bigint := 4294967295;
+      h0 constant bigint := x'67452301'::bigint;
+      h1 constant bigint := x'efcdab89'::bigint;
+      h2 constant bigint := x'98badcfe'::bigint;
+      h3 constant bigint := x'10325476'::bigint;
+      a bigint := h0;
+      b bigint := h1;
+      c bigint := h2;
+      d bigint := h3;
+      e bigint := x'c3d2e1f0'::bigint;
+      words bigint[] := array_fill(0::bigint, ARRAY[80], ARRAY[0]);
+      word bigint;
+      round_value bigint;
+      round_constant bigint;
+      next_a bigint;
+      prefix bytea;
+    BEGIN
+      FOR i IN 0..15 LOOP
+        words[i] := (get_byte(block, 4*i)::bigint << 24) | (get_byte(block, 4*i+1)::bigint << 16)
+                   | (get_byte(block, 4*i+2)::bigint << 8) | get_byte(block, 4*i+3)::bigint;
+      END LOOP;
+      FOR i IN 16..79 LOOP
+        word := words[i-3] # words[i-8] # words[i-14] # words[i-16];
+        words[i] := ((word << 1) | (word >> 31)) & word_mask;
+      END LOOP;
+      FOR i IN 0..79 LOOP
+        IF i < 20 THEN
+          round_value := (b & c) | ((~b) & d);
+          round_constant := x'5a827999'::bigint;
+        ELSIF i < 40 THEN
+          round_value := b # c # d;
+          round_constant := x'6ed9eba1'::bigint;
+        ELSIF i < 60 THEN
+          round_value := (b & c) | (b & d) | (c & d);
+          round_constant := x'8f1bbcdc'::bigint;
+        ELSE
+          round_value := b # c # d;
+          round_constant := x'ca62c1d6'::bigint;
+        END IF;
+        next_a := ((((a << 5) | (a >> 27)) & word_mask)
+                   + round_value + e + round_constant + words[i]) & word_mask;
+        e := d;
+        d := c;
+        c := ((b << 30) | (b >> 2)) & word_mask;
+        b := a;
+        a := next_a;
+      END LOOP;
+      -- UUIDv5 takes the first 128 bits and sets the version and RFC variant.
+      prefix := int4send(((a + h0) & word_mask)::bit(32)::integer)
+             || int4send(((b + h1) & word_mask)::bit(32)::integer)
+             || int4send(((c + h2) & word_mask)::bit(32)::integer)
+             || int4send(((d + h3) & word_mask)::bit(32)::integer);
+      prefix := set_byte(prefix, 6, (get_byte(prefix, 6) & 15) | 80);
+      prefix := set_byte(prefix, 8, (get_byte(prefix, 8) & 63) | 128);
+      RETURN encode(prefix, 'hex')::uuid;
+    END $$""")
+
+
 def _install_evidence_checks() -> None:
-    op.execute("""CREATE FUNCTION orchestration.batch_pr_fields(
-        record jsonb, required jsonb, optional text[] DEFAULT ARRAY[]::text[])
+    op.execute("""CREATE FUNCTION orchestration.batch_pr_fields(record jsonb, required jsonb)
     RETURNS boolean LANGUAGE sql STABLE AS $$
       SELECT CASE WHEN jsonb_typeof(record) = 'object' THEN
         NOT EXISTS (
@@ -26,6 +93,9 @@ def _install_evidence_checks() -> None:
               AND (record ->> key) ~ '^[1-9][0-9]*$'
             WHEN 'reference' THEN jsonb_typeof(record -> key) = 'string'
               AND length(record ->> key) BETWEEN 1 AND 200
+            WHEN 'nullable_reference' THEN (record -> key) = 'null'::jsonb
+              OR (jsonb_typeof(record -> key) = 'string'
+                  AND length(record ->> key) BETWEEN 1 AND 200)
             WHEN 'time' THEN jsonb_typeof(record -> key) = 'string'
               AND (record ->> key) ~ ('^[0-9]{4}-[0-9]{2}-[0-9]{2}T' ||
                 '([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?' ||
@@ -35,7 +105,7 @@ def _install_evidence_checks() -> None:
           END) IS NOT TRUE
         ) AND NOT EXISTS (
           SELECT 1 FROM jsonb_object_keys(record) AS actual(key)
-          WHERE NOT (required ? actual.key OR actual.key = ANY(optional))
+          WHERE NOT required ? actual.key
         ) ELSE false END
     $$""")
     # Match domain.policy.content_hash: sorted keys, compact JSON and ASCII escaping.
@@ -111,8 +181,8 @@ def _install_evidence_checks() -> None:
             "refs_expires_at":"time","regression":"object","review":"object","permit":"object"}')
         OR NOT orchestration.batch_pr_fields(scope, '{"binding":"object","repository":"reference",
             "source_ref":"reference","base_ref":"reference","source_ownership_ref":"reference",
-            "develop_base_sha":"sha","full_diff_sha256":"sha256","contributors":"array"}',
-            ARRAY['source_generation'])
+            "source_generation":"nullable_reference","develop_base_sha":"sha",
+            "full_diff_sha256":"sha256","contributors":"array"}')
         OR NOT orchestration.batch_pr_fields(binding, '{"approval_id":"uuid","policy":"object",
             "task_ids":"array","receipts":"array","anchor_sha":"sha","head_sha":"sha"}')
         OR NOT orchestration.batch_pr_fields(binding -> 'policy', '{"batch_id":"uuid",
@@ -121,9 +191,6 @@ def _install_evidence_checks() -> None:
         OR NOT orchestration.batch_pr_fields(permit,
           '{"permission_id":"uuid","scope_sha256":"sha256","credential_subject":"reference",
             "action":"string","valid_from":"time","expires_at":"time"}')
-        OR ((scope ? 'source_generation') AND scope -> 'source_generation' <> 'null'::jsonb
-            AND (jsonb_typeof(scope -> 'source_generation') <> 'string'
-                 OR length(scope ->> 'source_generation') NOT BETWEEN 1 AND 200))
       THEN RETURN false; END IF;
       IF jsonb_array_length(contributors) = 0
         OR EXISTS (
@@ -160,6 +227,7 @@ def _install_evidence_checks() -> None:
 
 
 def upgrade() -> None:
+    _install_operation_identity()
     _install_evidence_checks()
     op.execute("""CREATE FUNCTION orchestration.batch_array_prefix(previous jsonb, candidate jsonb)
     RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
@@ -283,6 +351,9 @@ def upgrade() -> None:
         SELECT 1 FROM orchestration.jobs AS job WHERE job.batch_id = NEW.batch_id
           AND job.state IN ('queued','leased','running','reconciling')
       ) THEN RAISE EXCEPTION 'batch has outstanding work'; END IF;
+      IF (request ->> 'operation_id') IS DISTINCT FROM
+        orchestration.batch_pr_operation_id(NEW.batch_id)::text
+      THEN RAISE EXCEPTION 'final PR operation ID must match its batch'; END IF;
       IF NOT orchestration.batch_pr_request_matches(request)
         OR (request ->> 'journal_version') IS DISTINCT FROM NEW.version::text
         OR (NEW.payload - 'version' - 'final_pr_request')::text
@@ -455,6 +526,7 @@ def downgrade() -> None:
       DROP FUNCTION orchestration.batch_pr_check_matches(jsonb, text, text, jsonb, timestamptz);
       DROP FUNCTION orchestration.batch_pr_digest(jsonb);
       DROP FUNCTION orchestration.batch_pr_canonical_json(jsonb);
-      DROP FUNCTION orchestration.batch_pr_fields(jsonb, jsonb, text[]);
+      DROP FUNCTION orchestration.batch_pr_fields(jsonb, jsonb);
+      DROP FUNCTION orchestration.batch_pr_operation_id(uuid);
       DROP FUNCTION orchestration.batch_array_prefix(jsonb, jsonb);
     """)

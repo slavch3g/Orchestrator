@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from alembic import command
@@ -1335,3 +1335,85 @@ def test_stale_repeatable_read_queue_writer_cannot_miss_committed_request(
     assert PostgresBatchStore(env.engine).lookup_final_pr(env.id) == (request, None)
     with env.engine.connect() as observer:
         assert observer.scalar(select(jobs.c.job_id).where(jobs.c.batch_id == env.id)) is None
+
+
+def test_database_derives_the_existing_operation_id_convention(queue_engine: Engine) -> None:
+    batches = (
+        UUID(int=0),
+        UUID(int=(1 << 128) - 1),
+        UUID("8badf00d-1234-5678-90ab-fedcba987654"),
+        UUID("00112233-4455-6677-8899-aabbccddeeff"),
+    )
+    with queue_engine.connect() as observer:
+        for batch_id in batches:
+            expected = uuid5(batch_id, "orchestrator:final-batch-pr")
+            assert (
+                observer.scalar(
+                    text("SELECT orchestration.batch_pr_operation_id(CAST(:batch_id AS uuid))"),
+                    {"batch_id": str(batch_id)},
+                )
+                == expected
+            )
+
+
+@pytest.mark.parametrize("case", ("foreign_batch_id", "other_operation_name", "omitted_generation"))
+def test_first_request_rejects_noncanonical_identity_and_generation(
+    complete_pilot: Pilot, case: str
+) -> None:
+    env = complete_pilot.env
+    row, events = journal(complete_pilot)
+    before = serialized_history(env.engine)
+    payload = deepcopy(row["payload"])
+    original = BatchPRRequest.reserve(
+        complete_pilot.evidence(generation=None), env.run.version + 1, env.auth.current_time()
+    )
+    request = payload["final_pr_request"] = original.model_dump(mode="json")
+    event_id = original.operation_id
+    if case == "omitted_generation":
+        del request["evidence"]["scope"]["source_generation"]
+        with pytest.raises(ValidationError, match="source_generation"):
+            BatchPRScope.model_validate(request["evidence"]["scope"])
+        message = "must bind the unchanged settled batch"
+    else:
+        event_id = (
+            uuid5(UUID(int=env.id.int ^ 1), "orchestrator:final-batch-pr")
+            if case == "foreign_batch_id"
+            else uuid5(env.id, "orchestrator:other-operation")
+        )
+        request["operation_id"] = str(event_id)
+        message = "final PR operation ID must match its batch"
+    rehash_sql_request(request)
+    with pytest.raises(DBAPIError, match=message):
+        with env.engine.begin() as writer:
+            advance_sql(writer, complete_pilot, row["version"], payload, event_id=event_id)
+
+    assert serialized_history(env.engine) == before
+    assert journal(complete_pilot) == (row, events)
+    assert PostgresBatchStore(env.engine).lookup_final_pr(env.id) is None
+
+
+@pytest.mark.parametrize("generation", (None, "source-incarnation-2"))
+def test_canonical_generation_and_digest_survive_sql_write_and_fresh_lookup(
+    complete_pilot: Pilot, generation: str | None
+) -> None:
+    env = complete_pilot.env
+    row, events = journal(complete_pilot)
+    evidence = complete_pilot.evidence(generation=generation)
+    original = BatchPRRequest.reserve(evidence, env.run.version + 1, env.auth.current_time())
+    assert original.operation_id == uuid5(env.id, "orchestrator:final-batch-pr")
+    payload = deepcopy(row["payload"])
+    request = payload["final_pr_request"] = original.model_dump(mode="json")
+    assert request["evidence"]["scope"]["source_generation"] == generation
+    with env.engine.begin() as writer:
+        advance_sql(writer, complete_pilot, row["version"], payload, event_id=original.operation_id)
+    fresh = PostgresBatchStore(env.engine)
+    recovered = fresh.lookup_final_pr(env.id)
+    assert recovered == (original, None)
+    assert recovered[0].evidence_digest == request["evidence_digest"]
+    assert recovered[0].evidence.scope.digest == evidence.scope.digest
+    assert fresh.reserve_final_pr(env.id, env.run.version) == BatchPRLookup(
+        env.id, "already_reserved"
+    )
+    new_row, new_events = journal(complete_pilot)
+    assert new_row["payload"] == new_events[-1]["payload"] == payload
+    assert new_events[:-1] == events
