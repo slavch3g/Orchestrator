@@ -22,7 +22,7 @@ from orchestrator.domain.lifecycle import (
     PreparationIntent,
     correction,
 )
-from orchestrator.domain.policy import content_hash
+from orchestrator.domain.policy import TaskPacket, content_hash
 from orchestrator.domain.runner import ExecutionRequest
 from orchestrator.domain.scheduler import BoundaryEvidence, is_quota_pause
 from orchestrator.integrations.git_batch import GitBatchStartup
@@ -40,6 +40,7 @@ class LifecycleStore(Protocol):
     def find(self, batch_id: UUID, issue_id: str) -> Lifecycle | None: ...
     def get(self, lifecycle_id: UUID) -> Lifecycle: ...
     def correction_limit(self, state: Lifecycle) -> int: ...
+    def attempt_available(self, packet: TaskPacket, role: str) -> bool | None: ...
     def save(
         self,
         value: Lifecycle,
@@ -405,12 +406,14 @@ class CorrectionLifecycle:
         self, attempt_id: UUID, verification_id: UUID, verifier: StopVerifier | None = None
     ) -> PreparationIntent:
         intent = self.store.get_preparation(attempt_id)
-        if intent.phase == "resolved":
-            return intent  # History only, no execution permission.
-        self._quarantine(intent)
         attempt = self.scheduler.queue.get_attempt(attempt_id)
         if attempt is None or attempt.identity != intent.lease_identity:
             raise LifecycleRejected("preparation_attempt_identity_changed")
+        if verifier is not None and attempt.verification_id not in {None, verification_id}:
+            raise LifecycleRejected("preparation_stop_verification_changed")
+        if intent.phase == "resolved":
+            return intent  # History only, no execution permission.
+        self._quarantine(intent)
         stopped = self.scheduler.recover(
             intent.lease_identity,
             attempt.verification_id or verification_id,
@@ -421,6 +424,8 @@ class CorrectionLifecycle:
         old = self.store.find(
             intent.packet.attempt.policy_pin.batch_id, intent.packet.task_data.issue_id
         )
+        if old is not None and old.lifecycle_id != intent.lifecycle_id:
+            raise LifecycleRejected("preparation_lifecycle_identity_changed")
         dispatch = self.scheduler.journal.dispatch_event(attempt_id)
         quota_pause = (
             stopped.execution_ref is None
@@ -428,7 +433,11 @@ class CorrectionLifecycle:
             and dispatch.identity == stopped.identity
             and is_quota_pause(dispatch)
         )
-        if old is not None and old.phase != "FAILED" and not quota_pause:
+        retryable = (
+            quota_pause
+            and self.store.attempt_available(intent.packet, intent.packet.attempt.role) is True
+        )
+        if old is not None and old.phase != "FAILED" and not retryable:
             self._save(
                 old,
                 old.model_copy(
@@ -439,7 +448,11 @@ class CorrectionLifecycle:
                         "rev_digest": None,
                         "pending_outcome": None,
                         "pending_verdict": None,
-                        "reason": "preparation_recovered_without_execution_permission",
+                        "reason": (
+                            "quota_pause_attempt_allowance_exhausted"
+                            if quota_pause
+                            else "preparation_recovered_without_execution_permission"
+                        ),
                     }
                 ),
                 uuid4(),
@@ -618,9 +631,17 @@ class CorrectionLifecycle:
                 }
             )
         elif old.phase == "CI":
-            value = old.model_copy(
-                update={"phase": "READY_REV", "ci": evidence, "reason": "exact_CI_passed"}
-            )
+            review_available = self.store.attempt_available(old.session.packet, "REV")
+            if review_available is None:
+                raise LifecycleRejected("authority_pin_base_or_expiry")
+            if review_available:
+                value = old.model_copy(
+                    update={"phase": "READY_REV", "ci": evidence, "reason": "exact_CI_passed"}
+                )
+            else:
+                value = old.model_copy(
+                    update={"phase": "FAILED", "reason": "independent_review_allowance_exhausted"}
+                )
         else:
             return old  # Observation only, never renewed permission.
         return self._save(old, value, event_id)
@@ -790,6 +811,12 @@ class CorrectionLifecycle:
         attempt = self.scheduler.queue.get_attempt(identity.attempt_id)
         if attempt is None or attempt.identity != identity:
             raise LifecycleRejected("attempt_identity_changed")
+        if (
+            old.pending_outcome == "interrupted"
+            and verifier is not None
+            and attempt.verification_id not in {None, verification_id}
+        ):
+            raise LifecycleRejected("attempt_stop_verification_changed")
         if attempt.state in {"leased", "running"}:
             self.scheduler.leases.report_outcome(identity, old.pending_outcome)
         # Existing lease transaction is the sole release authority. No record,

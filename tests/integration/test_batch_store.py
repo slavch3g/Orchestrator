@@ -147,7 +147,12 @@ class Env:
         self.run = self.store.select(self.id, self.run.version, tuple(eligible), self.run.head_sha)
 
     def packet_context(
-        self, seconds: float = 600, *, review: ReviewTarget | None = None, round_number: int = 0
+        self,
+        seconds: float = 600,
+        *,
+        review: ReviewTarget | None = None,
+        round_number: int = 0,
+        coordinator: BatchCoordinator | None = None,
     ) -> PacketContext:
         identifier = self.run.active_issue
         assert identifier is not None
@@ -156,21 +161,24 @@ class Env:
             t for t in self.manifest.tasks if t.issue_id == identifier and t.role == role
         )
         queue = PostgresJobQueue(self.engine)
-        queue.enqueue(
-            spec(
-                issue_id=identifier,
-                batch_id=self.id,
-                manifest_revision=self.manifest.revision,
-                manifest_hash=self.manifest.digest,
-                policy_revision=self.manifest.policy_revision,
-                base_sha=self.run.head_sha,
-                scope_hash=permission.scope_hash,
-                role=role,
-                model="gpt-6.1-sol",
-                max_attempts=permission.max_attempts,
-                time_budget_seconds=seconds,
+        if coordinator is None:
+            queue.enqueue(
+                spec(
+                    issue_id=identifier,
+                    batch_id=self.id,
+                    manifest_revision=self.manifest.revision,
+                    manifest_hash=self.manifest.digest,
+                    policy_revision=self.manifest.policy_revision,
+                    base_sha=self.run.head_sha,
+                    scope_hash=permission.scope_hash,
+                    role=role,
+                    model="gpt-6.1-sol",
+                    max_attempts=permission.max_attempts,
+                    time_budget_seconds=seconds,
+                )
             )
-        )
+        else:
+            coordinator.enqueue(self.id, role, uuid4(), seconds)
         claim = queue.claim("test-no-provider", uuid4())
         assert claim is not None
         self.auth.check_attempt(claim.attempt.identity)
@@ -1063,8 +1071,9 @@ def prepare_git(
     tmp_path_factory: pytest.TempPathFactory,
     *,
     prepare_attempt: bool = True,
+    enqueue_through_coordinator: bool = False,
 ) -> tuple[PacketContext, OwnedRunner]:
-    context = env.packet_context()
+    context = env.packet_context(coordinator=coordinator if enqueue_through_coordinator else None)
     private_root = tmp_path_factory.mktemp("batch-dispatch-control").resolve()
     records = FileWorktreeRecords(private_root / "records")
     worktrees = GitWorktrees(

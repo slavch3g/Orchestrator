@@ -9,11 +9,12 @@ from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.jobs import AttemptRecord, IdempotencyConflict, JobRecord
 from orchestrator.domain.lifecycle import Lifecycle, LifecycleRejected, PreparationIntent
+from orchestrator.domain.policy import TaskPacket
 from orchestrator.domain.scheduler import SchedulerEvent, is_quota_pause
 from orchestrator.integrations.git_batch import GitBatchStartup
-from orchestrator.persistence.authorization import task_attempt_counts
+from orchestrator.persistence.authorization import role_attempt_available, task_attempt_counts
 from orchestrator.persistence.authorization_tables import authorized_attempts, batches, manifests
-from orchestrator.persistence.batch_authority import run_base
+from orchestrator.persistence.batch_authority import current_manifest, run_base
 from orchestrator.persistence.lifecycle_tables import (
     lifecycle_events,
     lifecycles,
@@ -32,6 +33,21 @@ class PostgresLifecycleStore:
     def correction_limit(self, state: Lifecycle) -> int:
         with queue_transaction(self.engine) as c:
             return self._correction_limit(c, state)
+
+    def attempt_available(self, packet: TaskPacket, role: str) -> bool | None:
+        with queue_transaction(self.engine) as c:
+            return self._attempt_available(c, packet, role)
+
+    @staticmethod
+    def _attempt_available(c: Connection, packet: TaskPacket, role: str) -> bool | None:
+        pin = packet.attempt.policy_pin
+        manifest = current_manifest(c, pin.batch_id)
+        if manifest is None or (manifest.revision, manifest.digest) != (
+            pin.manifest_revision,
+            pin.manifest_hash,
+        ):
+            return None
+        return role_attempt_available(c, manifest, packet.task_data.issue_id, role)
 
     @staticmethod
     def _correction_limit(c: Connection, state: Lifecycle) -> int:
@@ -523,6 +539,10 @@ class PostgresLifecycleStore:
                 }
                 if value.phase not in routes[old.phase]:
                     raise LifecycleRejected("invalid_lifecycle_transition")
+                if value.phase == "READY_REV" and not self._attempt_available(
+                    c, old.session.packet, "REV"
+                ):
+                    raise LifecycleRejected("independent_review_allowance_exhausted")
                 if value.phase == "CORRECTION" and old.corrections >= self._correction_limit(
                     c, old
                 ):

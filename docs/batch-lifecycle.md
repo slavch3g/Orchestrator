@@ -182,6 +182,13 @@ the failed task and clears its selection while retaining the pending sync,
 the verified stop, and all prior time holds. A pending stop retains the execution
 slot. A pending or inconsistent Linear readback blocks further selection.
 
+A failure settlement binds every reservation for the selected issue to its
+immutable preparation, terminal lease and exact stop proof. For a registered
+attempt it also binds the lifecycle reconciliation and any trusted REV verdict.
+A verified interruption can have no runner report. A denied preparation is
+recorded under its own attempt identity, round and stop, even if the first
+lifecycle never registered.
+
 A failed task stays out of the verified merge history and cannot satisfy an
 approved dependency. Once the scoped execution log is verified and acknowledged,
 the existing selection rules can admit eligible independent work. Replaying
@@ -196,6 +203,14 @@ A denied start retains its preparation and reservation until exact stop
 reconciliation. A verified quota-only pause can retain eligible lifecycle
 progress. A new start still requires fresh post-reset telemetry through the
 existing scheduler gate and uses the original allowance.
+
+`BatchCoordinator.recover_preparation` handles a verified startup stop and
+isolates a nonretryable task. `recover_failure` can finish settlement and sync
+after a restart. When the allowance is exhausted, a quota reset cannot reopen
+the task. `check_task_ci` also settles the task when green candidate CI leaves
+no authorized independent review attempt. The DEV receipt and unreviewed
+candidate remain available for inspection. Only a genuinely reviewed candidate
+can enter integration.
 
 Migration 0068 retains the unique active preparation guard and permits
 multiple historical preparations at a lifecycle version only after trusted

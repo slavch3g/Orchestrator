@@ -14,14 +14,17 @@ from orchestrator.domain.batch import (
     BatchRejected,
     BatchRun,
     BatchTargetGuard,
+    StoppedBatchAttempt,
 )
 from orchestrator.domain.intake import ManifestReference
 from orchestrator.domain.integration_completion import IntegrationRecord
 from orchestrator.domain.jobs import CheckpointSpec, JobRecord, JobSpec, QueueUnavailable
 from orchestrator.domain.lifecycle import CIEvidence, Lifecycle, PreparationIntent
+from orchestrator.domain.policy import TaskSnapshot
+from orchestrator.domain.scheduler import SchedulerEvent, is_quota_pause
 from orchestrator.domain.supervisor import SupervisorPlan
 from orchestrator.integrations.git_batch import GitBatchStartup
-from orchestrator.persistence.authorization import task_attempt_counts
+from orchestrator.persistence.authorization import role_attempt_available
 from orchestrator.persistence.batch_authority import (
     approved_plan,
     current_manifest,
@@ -32,8 +35,13 @@ from orchestrator.persistence.batch_tables import batch_attempts, batch_events, 
 from orchestrator.persistence.completion_tables import integrations
 from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.lifecycle import PostgresLifecycleStore
-from orchestrator.persistence.lifecycle_tables import lifecycles
-from orchestrator.persistence.queue_tables import execution_slot, jobs
+from orchestrator.persistence.lifecycle_tables import (
+    lifecycle_events,
+    lifecycles,
+    preparation_intents,
+)
+from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
+from orchestrator.persistence.scheduler_tables import scheduler_events
 from orchestrator.persistence.transactions import database_now, queue_transaction
 from orchestrator.policies import load_policy
 
@@ -239,47 +247,43 @@ class PostgresBatchStore:
             raw = c.scalar(
                 select(lifecycles.c.payload)
                 .where(
-                    lifecycles.c.lifecycle_id == lifecycle_id,
                     lifecycles.c.batch_id == batch_id,
                     lifecycles.c.issue_id == run.active_issue,
                 )
                 .with_for_update()
             )
-            if raw is None:
+            state = Lifecycle.model_validate(raw) if raw is not None else None
+            if state is not None and state.lifecycle_id != lifecycle_id:
                 raise BatchRejected("current selected lifecycle required")
-            state = Lifecycle.model_validate(raw)
-            packet = state.session.packet
-            if (
-                state.phase != "FAILED"
-                or packet.base_sha != run.head_sha
-                or packet.task_data not in tuple(t.input.snapshot for t in plan.ordered_tasks)
-            ):
-                raise BatchRejected("terminal approved lifecycle required")
-            attempt = PostgresLifecycleStore._authority(c, state, active=False)
-            PostgresLifecycleStore._stopped(attempt)
-            if (
-                c.scalar(
-                    select(batch_attempts.c.attempt_id).where(
-                        batch_attempts.c.attempt_id == attempt.attempt_id,
-                        batch_attempts.c.batch_id == batch_id,
-                    )
-                )
-                is None
-            ):
-                raise BatchRejected("exact stopped batch reservation required")
-            assert attempt.verification_id is not None
-            if attempt.reported_outcome is None or attempt.reported_outcome != attempt.state:
-                raise BatchRejected("reconciled outcome does not match stopped attempt")
+            assert run.active_issue is not None
+            task = next(
+                t.input.snapshot
+                for t in plan.ordered_tasks
+                if t.input.snapshot.issue_id == run.active_issue
+            )
+            evidence, last_intent = self._stop_history(c, m, run, task, lifecycle_id, state)
+            terminal = evidence[-1]
+            reason: str | None
+            if terminal.registered:
+                if (
+                    state is None
+                    or state.phase != "FAILED"
+                    or state.session.lease_identity.attempt_id != terminal.attempt_id
+                ):
+                    raise BatchRejected("terminal approved lifecycle required")
+                reason = state.reason
+            else:
+                reason = self._unregistered_failure_reason(c, m, last_intent)
+                if reason is None:
+                    return run  # A verified quota pause may still be retried.
+                if state is not None and state.phase != "FAILED":
+                    raise BatchRejected("earlier lifecycle must be closed before isolating task")
             failure = BatchFailure(
-                issue_id=packet.task_data.issue_id,
+                **terminal.model_dump(),
+                issue_id=run.active_issue,
                 lifecycle_id=lifecycle_id,
-                attempt_id=attempt.attempt_id,
-                verification_id=attempt.verification_id,
-                correction=packet.attempt.correction_round,
-                role=packet.attempt.role,
-                base_sha=packet.base_sha,
-                outcome=attempt.reported_outcome,
-                reason=state.reason,
+                attempts=evidence,
+                reason=reason,
             )
             return self._save(
                 c,
@@ -295,6 +299,153 @@ class PostgresBatchStore:
                 ),
                 uuid4(),
             )
+
+    def _stop_history(
+        self,
+        c: Connection,
+        m: ApprovedManifest,
+        run: BatchRun,
+        task: TaskSnapshot,
+        lifecycle_id: UUID,
+        state: Lifecycle | None,
+    ) -> tuple[tuple[StoppedBatchAttempt, ...], PreparationIntent]:
+        pin = pin_batch(m, load_policy(), run_base(c, m, task.issue_id))
+        histories = c.execute(
+            select(batch_attempts.c.attempt_id, batch_attempts.c.payload, batch_attempts.c.seconds)
+            .join(
+                preparation_intents,
+                preparation_intents.c.attempt_id == batch_attempts.c.attempt_id,
+            )
+            .join(attempts, attempts.c.attempt_id == batch_attempts.c.attempt_id)
+            .where(
+                batch_attempts.c.batch_id == m.batch_id,
+                preparation_intents.c.batch_id == m.batch_id,
+                preparation_intents.c.issue_id == task.issue_id,
+            )
+            .order_by(
+                attempts.c.fencing_token,
+            )
+        ).all()
+        reconciliations: dict[UUID, Lifecycle] = {}
+        for payload in c.scalars(
+            select(lifecycle_events.c.payload).where(
+                lifecycle_events.c.lifecycle_id == lifecycle_id,
+                lifecycle_events.c.payload["phase"].astext == "RECONCILING",
+            )
+        ):
+            event = Lifecycle.model_validate(payload)
+            attempt_id = event.session.lease_identity.attempt_id
+            if attempt_id in reconciliations:
+                raise BatchRejected("conflicting lifecycle reconciliations for one attempt")
+            reconciliations[attempt_id] = event
+        registered = set(state.used_attempts) if state else set()
+        evidence: list[StoppedBatchAttempt] = []
+        last_intent: PreparationIntent | None = None
+        for attempt_id, payload, seconds in histories:
+            intent = PostgresLifecycleStore._preparation(c, attempt_id)
+            packet = intent.packet
+            if (
+                intent.lifecycle_id != lifecycle_id
+                or intent.phase != "resolved"
+                or intent.model_copy(update={"phase": "prepared"})
+                != PreparationIntent.model_validate(payload)
+                or packet.attempt.policy_pin != pin
+                or packet.task_data != task
+                or packet.base_sha != run.head_sha
+                or seconds != packet.attempt.time_budget_seconds
+            ):
+                raise BatchRejected("exact resolved batch preparation and reservation required")
+            evidence.append(
+                self._stopped_attempt(
+                    c, intent, attempt_id in registered, reconciliations.get(attempt_id)
+                )
+            )
+            last_intent = intent
+        if last_intent is None or {e.attempt_id for e in evidence if e.registered} != registered:
+            raise BatchRejected("complete stopped batch reservation history required")
+        return tuple(evidence), last_intent
+
+    @staticmethod
+    def _stopped_attempt(
+        c: Connection, intent: PreparationIntent, registered: bool, event: Lifecycle | None
+    ) -> StoppedBatchAttempt:
+        attempt = PostgresLifecycleStore._binding(c, intent, active=False)
+        PostgresLifecycleStore._stopped(attempt)
+        proof = attempt.stop_verification
+        if proof is None or proof.state_version + 1 != attempt.state_version:
+            raise BatchRejected("stop verification does not match the terminal lease version")
+        if attempt.reported_outcome != attempt.state and (
+            attempt.reported_outcome is not None or attempt.state != "interrupted"
+        ):
+            raise BatchRejected("reconciled outcome does not match stopped attempt")
+        verdict = None
+        if registered:
+            if (
+                event is None
+                or event.session.lease_identity != intent.lease_identity
+                or event.session.packet != intent.packet
+                or event.session.worktree != intent.worktree
+                or event.session.request_hash != intent.request_hash
+                or event.pending_outcome != attempt.state
+            ):
+                raise BatchRejected("registered stop does not match lifecycle evidence")
+            verdict = event.pending_verdict
+            if attempt.state == "succeeded" and (
+                (attempt.role == "REV" and verdict != "PASS")
+                or (
+                    attempt.role == "DEV"
+                    and (event.dev_record_id is None or event.dev_digest is None)
+                )
+            ):
+                raise BatchRejected("trusted successful receipt required for stopped attempt")
+            if verdict is not None and (
+                attempt.role != "REV"
+                or event.rev_record_id is None
+                or event.rev_digest is None
+                or attempt.state != ("succeeded" if verdict == "PASS" else "failed")
+            ):
+                raise BatchRejected("review verdict does not match stopped attempt")
+        elif event is not None:
+            raise BatchRejected("unregistered preparation conflicts with lifecycle history")
+        return StoppedBatchAttempt.model_validate(
+            {
+                "attempt_id": attempt.attempt_id,
+                "verification_id": attempt.verification_id,
+                "correction": intent.packet.attempt.correction_round,
+                "role": attempt.role,
+                "base_sha": intent.packet.base_sha,
+                "outcome": attempt.state,
+                "registered": registered,
+                "verdict": verdict,
+            }
+        )
+
+    @staticmethod
+    def _unregistered_failure_reason(
+        c: Connection, manifest: ApprovedManifest, intent: PreparationIntent
+    ) -> str | None:
+        raw = c.scalar(
+            select(scheduler_events.c.payload).where(
+                scheduler_events.c.attempt_id == intent.lease_identity.attempt_id,
+                scheduler_events.c.operation == "dispatch",
+            )
+        )
+        if raw is not None:
+            dispatch = SchedulerEvent.model_validate(raw)
+            if (
+                dispatch.identity != intent.lease_identity
+                or dispatch.request_hash != intent.request_hash
+            ):
+                raise BatchRejected("denied startup evidence does not match preparation")
+            if is_quota_pause(dispatch):
+                if role_attempt_available(
+                    c, manifest, intent.packet.task_data.issue_id, dispatch.role
+                ):
+                    return None
+                return "quota_pause_attempt_allowance_exhausted"
+            if dispatch.action == "blocked" and dispatch.reasons:
+                return "preparation_startup_denied: " + ", ".join(dispatch.reasons)
+        return "preparation_recovered_without_execution_permission"
 
     def acknowledge_sync(self, batch_id: UUID, version: int, issue_id: str) -> BatchRun:
         with queue_transaction(self.engine) as c:
@@ -349,11 +500,7 @@ class PostgresBatchStore:
                 )
                 if saved is not None and Lifecycle.model_validate(saved).phase == "FAILED":
                     raise BatchRejected("terminal task cannot enqueue more work")
-                used = task_attempt_counts(c, m, run.active_issue)
-                if used.get(role, 0) >= permission.max_attempts or (
-                    m.pilot_attempt_limit is not None
-                    and sum(used.values()) >= m.pilot_attempt_limit
-                ):
+                if not role_attempt_available(c, m, run.active_issue, role):
                     raise BatchRejected("approved attempt allowance exhausted")
             envelope = permission.models[0]
             spec = JobSpec(

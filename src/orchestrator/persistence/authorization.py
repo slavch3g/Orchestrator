@@ -46,6 +46,20 @@ def task_attempt_counts(
     return {role: count for role, count in rows}
 
 
+def role_attempt_available(
+    connection: Connection, manifest: ApprovedManifest, issue_id: str, role: str
+) -> bool:
+    permission = next(
+        (task for task in manifest.tasks if task.issue_id == issue_id and task.role == role), None
+    )
+    if permission is None or database_now(connection) >= permission.deadline:
+        return False
+    used = task_attempt_counts(connection, manifest, issue_id)
+    return used.get(role, 0) < permission.max_attempts and (
+        manifest.pilot_attempt_limit is None or sum(used.values()) < manifest.pilot_attempt_limit
+    )
+
+
 class PostgresAuthorizationStore:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine

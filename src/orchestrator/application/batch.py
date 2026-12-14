@@ -394,8 +394,48 @@ class BatchCoordinator:
                 lifecycle_id, state.version, event_id, verification_id, verifier
             )
         if state.phase == "FAILED":
+            stopped = self.lifecycle.scheduler.queue.get_attempt(
+                state.session.lease_identity.attempt_id
+            )
+            if (
+                verifier is not None
+                and stopped is not None
+                and stopped.state == "interrupted"
+                and stopped.verification_id != verification_id
+            ):
+                raise BatchRejected("interrupted attempt stop verification changed")
             return self.recover_failure(batch_id, lifecycle_id)
         return self.store.get(batch_id)
+
+    def recover_preparation(
+        self,
+        batch_id: UUID,
+        attempt_id: UUID,
+        verification_id: UUID,
+        *,
+        verifier: StopVerifier | None = None,
+    ) -> BatchRun:
+        intent = self.lifecycle.store.get_preparation(attempt_id)
+        if intent.packet.attempt.policy_pin.batch_id != batch_id:
+            raise BatchRejected("preparation recovery does not bind this batch")
+        self.lifecycle.recover_preparation(attempt_id, verification_id, verifier)
+        return self.recover_failure(batch_id, intent.lifecycle_id)
+
+    def check_task_ci(self, batch_id: UUID, lifecycle_id: UUID, event_id: UUID) -> BatchRun:
+        _, _, run = self.store.context(batch_id)
+        state = self.lifecycle.store.get(lifecycle_id)
+        if state.phase == "FAILED" and any(f.lifecycle_id == lifecycle_id for f in run.failures):
+            return self.recover_failure(batch_id, lifecycle_id)
+        packet = state.session.packet
+        if (packet.attempt.policy_pin.batch_id, packet.task_data.issue_id, packet.base_sha) != (
+            batch_id,
+            run.active_issue,
+            self._head(run),
+        ):
+            raise BatchRejected("CI event does not bind current selected task")
+        if state.phase != "FAILED":
+            state = self.lifecycle.check_ci(lifecycle_id, state.version, event_id)
+        return self.recover_failure(batch_id, lifecycle_id) if state.phase == "FAILED" else run
 
     def recover_failure(self, batch_id: UUID, lifecycle_id: UUID) -> BatchRun:
         _, _, run = self.store.context(batch_id)

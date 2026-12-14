@@ -15,16 +15,38 @@ from orchestrator.domain.lifecycle import CIEvidence
 type BatchTargetGuard = Callable[[str, str], AbstractContextManager[None]]
 
 
-class BatchFailure(AuthorizationContract):
-    issue_id: str = Field(pattern=r"^LLM-[1-9][0-9]*$")
-    lifecycle_id: UUID
+class StoppedBatchAttempt(AuthorizationContract):
     attempt_id: UUID
     verification_id: UUID
     role: Literal["DEV", "REV"]
     correction: int = Field(ge=0, le=3)
     base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     outcome: Literal["succeeded", "failed", "timed_out", "interrupted", "cancelled"]
+    registered: bool = True
+    verdict: Literal["PASS", "CHANGES_REQUIRED", "INCOMPLETE"] | None = None
+
+    @property
+    def log_outcome(self) -> str:
+        if self.verdict == "CHANGES_REQUIRED":
+            return "changes_required"
+        return "passed" if self.outcome == "succeeded" else self.outcome
+
+
+class BatchFailure(StoppedBatchAttempt):
+    issue_id: str = Field(pattern=r"^LLM-[1-9][0-9]*$")
+    lifecycle_id: UUID
     reason: str = Field(min_length=1, max_length=1000)
+    attempts: tuple[StoppedBatchAttempt, ...] = ()
+
+    @model_validator(mode="after")
+    def exact_terminal_attempt(self) -> "BatchFailure":
+        if self.attempts and (
+            self.attempts[-1].model_dump()
+            != self.model_dump(exclude={"issue_id", "lifecycle_id", "reason", "attempts"})
+            or len({item.attempt_id for item in self.attempts}) != len(self.attempts)
+        ):
+            raise ValueError("unique stop history must end at the recorded terminal attempt")
+        return self
 
 
 class BatchRun(AuthorizationContract):
