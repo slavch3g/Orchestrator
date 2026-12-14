@@ -20,6 +20,7 @@ from orchestrator.domain.lifecycle import (
     Lifecycle,
     LifecycleRejected,
     PreparationIntent,
+    ReceiptStopConflict,
     correction,
 )
 from orchestrator.domain.policy import TaskPacket, content_hash
@@ -425,12 +426,7 @@ class CorrectionLifecycle:
         if old is not None:
             if old.session.lease_identity == intent.lease_identity:
                 self._require_registered_intent(old, intent)
-                if (
-                    old.phase == "RECONCILING"
-                    and old.pending_outcome == "succeeded"
-                    and self.store.attempt_available(intent.packet, intent.packet.attempt.role)
-                    is None
-                ):
+                if old.has_positive_receipt:
                     self.reconcile(
                         old.lifecycle_id, old.version, uuid4(), verification_id, verifier
                     )
@@ -531,6 +527,17 @@ class CorrectionLifecycle:
             return self.interrupt(lifecycle_id, version, event_id)
         if old.phase == "FAILED":
             return old
+        if old.has_positive_receipt:
+            stopped = self.scheduler.queue.get_attempt(old.session.lease_identity.attempt_id)
+            if (
+                stopped is not None
+                and stopped.identity == old.session.lease_identity
+                and stopped.verification_id is not None
+                and stopped.state != "succeeded"
+            ):
+                if stopped.state != "interrupted" or stopped.reported_outcome is not None:
+                    raise ReceiptStopConflict("positive_receipt_conflicts_with_verified_stop")
+                return self._settle_interrupted_success(old, stopped.verification_id, event_id)
         return self._save(
             old,
             old.model_copy(
@@ -872,24 +879,19 @@ class CorrectionLifecycle:
         old = self._load(lifecycle_id, version)
         if old.phase != "RECONCILING" or old.pending_outcome is None:
             raise LifecycleRejected("pending_exact_attempt_required")
+        if old.pending_outcome == "succeeded" and not old.has_positive_receipt:
+            raise LifecycleRejected("matching_positive_receipt_required")
         identity = old.session.lease_identity
         attempt = self.scheduler.queue.get_attempt(identity.attempt_id)
         if attempt is None or attempt.identity != identity:
             raise LifecycleRejected("attempt_identity_changed")
-        if (
-            old.pending_outcome == "interrupted"
-            and verifier is not None
-            and attempt.verification_id not in {None, verification_id}
-        ):
-            raise LifecycleRejected("attempt_stop_verification_changed")
         if attempt.state in {"leased", "running"}:
             try:
-                self.scheduler.leases.report_outcome(identity, old.pending_outcome)
+                attempt = self.scheduler.leases.report_outcome(identity, old.pending_outcome)
             except LeaseRejected:
                 current = self.scheduler.queue.get_attempt(identity.attempt_id)
                 if (
-                    old.pending_outcome == "succeeded"
-                    or current is None
+                    current is None
                     or current.identity != identity
                     or (
                         current.state in {"leased", "running"}
@@ -899,15 +901,48 @@ class CorrectionLifecycle:
                 ):
                     raise
                 attempt = current
+        outcome = old.pending_outcome
+        interrupted_success = (
+            old.has_positive_receipt
+            and attempt.reported_outcome is None
+            and (
+                attempt.state in {"reconciling", "interrupted"}
+                or (
+                    attempt.state in {"leased", "running"}
+                    and self.handoffs.authoritative_now()
+                    >= min(attempt.deadline, attempt.lease_expires_at)
+                )
+            )
+        )
+        if interrupted_success:
+            outcome = "interrupted"
+        if (
+            outcome == "interrupted"
+            and verifier is not None
+            and attempt.verification_id not in {None, verification_id}
+        ):
+            raise LifecycleRejected("attempt_stop_verification_changed")
+        if (
+            old.has_positive_receipt
+            and attempt.verification_id is not None
+            and (
+                attempt.state != outcome
+                or (outcome == "succeeded" and attempt.reported_outcome != "succeeded")
+            )
+        ):
+            raise ReceiptStopConflict("positive_receipt_conflicts_with_verified_stop")
         # Existing lease transaction is the sole release authority. No record,
         # payload status or restart can replace its exact trusted stop verifier.
-        self.scheduler.recover(
+        stopped = self.scheduler.recover(
             identity,
             attempt.verification_id or verification_id,
-            old.pending_outcome,
+            outcome,
             verifier=verifier,
             retry=False,
         )
+        if interrupted_success:
+            assert stopped.verification_id is not None
+            return self._settle_interrupted_success(old, stopped.verification_id, event_id)
         if old.reason == _STARTUP_INTERRUPTION:
             value = self._failed_startup(old, "preparation_recovered_without_execution_permission")
         elif old.pending_outcome != "succeeded":
@@ -954,3 +989,13 @@ class CorrectionLifecycle:
                     }
                 )
         return self._save(old, value, event_id)
+
+    def _settle_interrupted_success(
+        self, old: Lifecycle, verification_id: UUID, event_id: UUID
+    ) -> Lifecycle:
+        failed = self._failed_startup(old, "positive_receipt_interrupted_after_reporting_loss")
+        return self._save(
+            old,
+            failed.model_copy(update={"interrupted_success_verification_id": verification_id}),
+            event_id,
+        )

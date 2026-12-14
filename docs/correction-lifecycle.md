@@ -138,6 +138,15 @@ receipt validation. Loss of current authority still allows exact stop and
 terminal failure recording, preserving the accepted receipt without advancing
 to CI or independent review.
 
+If a positive receipt is durable but the matching live success report is
+absent after freeze or expiry, the existing stop verifier can settle an
+interruption. The terminal lifecycle records the exact verification ID and
+retains the original candidate and immutable receipt event. A restart can use
+the same committed interruption without issuing another stop or turning the
+receipt into success. Conflicting reports retain the lease until exact stop
+verification. A verified conflicting terminal stop remains available for
+explicit batch deferral.
+
 Permission reduction is separate from success authorization: FAILED invalidation
 and terminal recording can proceed after expiry, revocation or supersession. They
 must preserve exact session, candidate, policy, provenance, attempt history and

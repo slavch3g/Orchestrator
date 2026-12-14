@@ -7,7 +7,12 @@ from sqlalchemy import Connection, Engine, insert, select, update
 from orchestrator.application.authorization import dispatch_base, evaluate_authorization
 from orchestrator.domain.authorization import ApprovedManifest
 from orchestrator.domain.batch import BatchRejected
-from orchestrator.domain.jobs import AttemptRecord, IdempotencyConflict, JobRecord
+from orchestrator.domain.jobs import (
+    AttemptRecord,
+    IdempotencyConflict,
+    JobRecord,
+    has_exact_terminal_stop,
+)
 from orchestrator.domain.lifecycle import Lifecycle, LifecycleRejected, PreparationIntent
 from orchestrator.domain.policy import TaskPacket
 from orchestrator.domain.scheduler import SchedulerEvent, is_quota_pause
@@ -434,18 +439,8 @@ class PostgresLifecycleStore:
 
     @staticmethod
     def _stopped(attempt: AttemptRecord, outcome: str | None = None) -> None:
-        proof = attempt.stop_verification
-        if (
-            attempt.state not in {"succeeded", "failed", "timed_out", "interrupted", "cancelled"}
-            or attempt.verification_id is None
-            or proof is None
-            or proof.identity != attempt.identity
-            or proof.verification_id != attempt.verification_id
-            or proof.execution_ref != attempt.execution_ref
-            or proof.process_stopped is not True
-            or proof.worktree_reconciled is not True
-            or attempt.reconciled_retry is not False
-            or (outcome is not None and attempt.state != outcome)
+        if not has_exact_terminal_stop(attempt) or (
+            outcome is not None and attempt.state != outcome
         ):
             raise LifecycleRejected("exact_attempt_stop_not_reconciled")
 
@@ -490,6 +485,11 @@ class PostgresLifecycleStore:
                 raise LifecycleRejected("lifecycle_version_conflict")
             active = value.phase in {"DEV", "REV", "RECONCILING"}
             reducing = value.phase == "FAILED" and old is not None
+            interrupted_success = value.interrupted_success_verification_id
+            if interrupted_success is not None and (
+                not reducing or old is None or not old.has_positive_receipt
+            ):
+                raise LifecycleRejected("matching_positive_receipt_required")
             if (
                 reducing
                 and old is not None
@@ -562,10 +562,23 @@ class PostgresLifecycleStore:
                     # Completion after authority loss/expiry must remain blocked, but stop
                     # reconciliation itself belongs to the existing lease service.
                     active = False
-                    self._stopped(
-                        self._authority(c, old, active=False, reducing=reducing),
-                        None if reducing else old.pending_outcome,
-                    )
+                    stopped = self._authority(c, old, active=False, reducing=reducing)
+                    self._stopped(stopped, None if reducing else old.pending_outcome)
+                    if reducing and old.has_positive_receipt:
+                        if interrupted_success is None:
+                            if (
+                                stopped.state != "succeeded"
+                                or stopped.reported_outcome != "succeeded"
+                            ):
+                                raise LifecycleRejected(
+                                    "positive_receipt_stop_requires_exact_disposition"
+                                )
+                        elif (
+                            stopped.state != "interrupted"
+                            or stopped.reported_outcome is not None
+                            or stopped.verification_id != interrupted_success
+                        ):
+                            raise LifecycleRejected("positive_receipt_interruption_proof_mismatch")
                 elif value.phase in {"DEV", "REV"}:
                     self._stopped(self._authority(c, old, active=False, reducing=reducing))
                 elif old.phase in {"CI", "READY_REV", "VALIDATED"}:

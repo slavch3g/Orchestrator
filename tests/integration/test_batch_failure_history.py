@@ -33,6 +33,7 @@ from orchestrator.domain.policy import ReviewTarget
 from orchestrator.integrations.batch import BatchIntakeAuthority
 from orchestrator.integrations.linear_intake import LinearIntakeAdapter
 from orchestrator.integrations.linear_sync import LinearSyncAdapter
+from orchestrator.persistence.authorization_tables import authorized_attempts
 from orchestrator.persistence.batch import PostgresBatchStore
 from orchestrator.persistence.batch_tables import batch_attempts
 from orchestrator.persistence.job_queue import PostgresJobQueue
@@ -123,13 +124,16 @@ class RecoveryCase:
             verifier=Verifier(self.env.engine, verification),
         )
 
-    def retry(self) -> tuple[PacketContext, int]:
+    def retry(self, *, seconds: float = 600) -> tuple[PacketContext, int]:
         state = self.start(self.initial)
         failure_receipt(self.env, self.coordinator.lifecycle, self.runner, self.initial, state)
         self.settle()
         state = self.coordinator.lifecycle.store.get(self.lifecycle_id)
         assert state.phase == "CORRECTION" and state.corrections == 1
-        return self.env.packet_context(coordinator=self.coordinator, round_number=1), state.version
+        return (
+            self.env.packet_context(coordinator=self.coordinator, round_number=1, seconds=seconds),
+            state.version,
+        )
 
     def publish(self, *rows: AttemptRecord) -> AuthorizedIssueProjection:
         task = self.env.proposal.tasks[0]
@@ -164,7 +168,7 @@ class RecoveryCase:
         context = self.env.packet_context(coordinator=self.coordinator)
         self.start(context, lifecycle_id=uuid4())
 
-    def successful_dev(self, context: PacketContext, state: Lifecycle) -> str:
+    def accept_dev_success(self, context: PacketContext, state: Lifecycle) -> str:
         lifecycle = self.coordinator.lifecycle
         attempt = context.attempt.attempt_id
         path = Path(lifecycle.store.get_preparation(attempt).worktree.path)
@@ -194,8 +198,12 @@ class RecoveryCase:
         )
         receipt = asyncio.run(lifecycle.handoffs.accept_dev(handle, report))
         lifecycle.submit_dev(state.lifecycle_id, state.version, uuid4(), receipt.record_id)
+        return sha
+
+    def successful_dev(self, context: PacketContext, state: Lifecycle) -> str:
+        sha = self.accept_dev_success(context, state)
         self.settle()
-        assert lifecycle.store.get(state.lifecycle_id).phase == "CI"
+        assert self.coordinator.lifecycle.store.get(state.lifecycle_id).phase == "CI"
         assert isinstance(self.coordinator.ci, Mock)
         self.coordinator.ci.observe.return_value = CIEvidence(
             head_sha=sha,
@@ -741,3 +749,212 @@ def test_preparation_fenced_before_recovery_reads_registration(
     assert observed and failure.attempt_id == attempt_id and not failure.registered
     assert run.reserved_seconds == 0 and not case.remote.writes
     case.assert_counts((0, 0, 0))
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_stopped_initial_claim_blocks_fresh_enqueue_and_prequeued_authorization(
+    recovery_case: RecoveryCase, prepared: bool
+) -> None:
+    case = recovery_case
+    env, coordinator, initial = case.env, case.coordinator, case.initial
+    key = uuid4()
+    queued = coordinator.enqueue(env.id, "DEV", key, 600)
+    if prepared:
+        coordinator.prepare(env.id, case.lifecycle_id, initial)
+    case.restart()
+    coordinator = case.coordinator
+    stop = uuid4()
+    verifier = Verifier(env.engine, stop)
+    if prepared:
+        coordinator.lifecycle.recover_preparation(initial.attempt.attempt_id, stop, verifier)
+    else:
+        coordinator.lifecycle.scheduler.recover(
+            initial.claim.attempt.identity, stop, "interrupted", verifier=verifier
+        )
+    case.restart()
+    coordinator = case.coordinator
+    assert coordinator.enqueue(env.id, "DEV", key, 600) == queued
+    with pytest.raises(BatchRejected, match="ineligible"):
+        coordinator.enqueue(env.id, "DEV", uuid4(), 600)
+    claim = PostgresJobQueue(env.engine).claim("test-no-provider", uuid4())
+    assert claim is not None and claim.job.job_id == queued.job_id
+    with pytest.raises(AuthorizationDenied, match="role_not_eligible"):
+        env.auth.check_attempt(claim.attempt.identity)
+    proof = uuid4()
+    coordinator.lifecycle.scheduler.recover(
+        claim.attempt.identity, proof, "interrupted", verifier=Verifier(env.engine, proof)
+    )
+    with env.engine.connect() as connection:
+        assert list(connection.scalars(select(authorized_attempts.c.attempt_id))) == [
+            initial.attempt.attempt_id
+        ]
+    assert coordinator.store.get(env.id).reserved_seconds == 0
+    case.assert_counts((0, 0, 0))
+    if prepared:
+        case.publish(row(initial, "interrupted", unregistered=True))
+        case.recover()
+        assert len(case.remote.writes) == 1
+        case.start_independent()
+        case.assert_counts((0, 0, 1))
+    else:
+        case.recover()
+        run = coordinator.store.get(env.id)
+        assert run.state == "DEFERRED" and run.unbound_claim is not None
+        assert run.unbound_claim.verification_id == stop and not case.remote.writes
+
+
+def accept_positive_review(case: RecoveryCase) -> tuple[PacketContext, str]:
+    initial = case.initial
+    sha = case.successful_dev(initial, case.start(initial))
+    case.coordinator.check_task_ci(case.env.id, case.lifecycle_id, uuid4())
+    lifecycle = case.coordinator.lifecycle
+    ready = lifecycle.store.get(case.lifecycle_id)
+    assert ready.dev_record_id is not None
+    review = case.env.packet_context(
+        coordinator=case.coordinator,
+        review=ReviewTarget(
+            implementation_attempt_id=initial.attempt.attempt_id,
+            implementation_session_id=initial.attempt.session_id,
+            head_sha=sha,
+            base_sha=initial.packet.base_sha,
+        ),
+    )
+    state = case.start(review, ready.version)
+    report = REVHandoff(
+        context=HandoffContext.from_packet(review.packet),
+        reviewed_head_sha=sha,
+        reviewed_base_sha=review.packet.base_sha,
+        dev_record_id=ready.dev_record_id,
+        verdict="PASS",
+        findings=(),
+        validations=(validation(),),
+        evidence=(evidence(),),
+        blockers=(),
+        limitations=(),
+    )
+    attempt = review.attempt.attempt_id
+    handle = case.runner.handles[attempt]
+    case.runner.output(handle, report)
+    now = case.env.auth.current_time()
+    case.runner.results[attempt] = case.runner.results[attempt].model_copy(
+        update={"started_at": now, "ended_at": now}
+    )
+    receipt = asyncio.run(lifecycle.handoffs.accept_rev(handle, report))
+    lifecycle.submit_rev(state.lifecycle_id, state.version, uuid4(), receipt.record_id)
+    return review, sha
+
+
+@pytest.mark.parametrize(
+    ("stage", "cut"),
+    [
+        ("first", "startup"),
+        ("retry", "verified_stop"),
+        ("retry", "expiry"),
+        ("review", "restart"),
+    ],
+)
+def test_unreportable_positive_receipt_settles_without_success_or_retry(
+    recovery_case: RecoveryCase, stage: str, cut: str
+) -> None:
+    case = recovery_case
+    env = case.env
+    initial = case.initial
+    earlier: tuple[AttemptRecord, ...] = ()
+    if stage == "review":
+        context, sha = accept_positive_review(case)
+        earlier = (row(initial, "passed"),)
+    else:
+        if stage == "retry":
+            context, version = case.retry(seconds=8 if cut == "expiry" else 600)
+            earlier = (row(initial),)
+        else:
+            context, version = initial, 0
+        sha = case.accept_dev_success(context, case.start(context, version))
+    identity = context.claim.attempt.identity
+    life = case.coordinator.lifecycle
+    pending = life.store.get(case.lifecycle_id)
+    assert pending.has_positive_receipt
+    if cut == "expiry":
+        time.sleep(
+            max(0, (context.attempt.deadline - env.auth.current_time()).total_seconds()) + 0.05
+        )
+    else:
+        life.scheduler.leases.require_reconciliation(identity, "worker_restart")
+    stop = uuid4()
+    case.restart()
+    coordinator = case.coordinator
+    case.publish(*earlier)
+    if cut == "verified_stop":
+        coordinator.lifecycle.scheduler.recover(
+            identity, stop, "interrupted", verifier=Verifier(env.engine, stop)
+        )
+        case.restart()
+        with pytest.raises(SyncConflict, match="attempt history"):
+            case.recover()
+    else:
+        with pytest.raises(LeaseRejected, match="stop_verification"):
+            coordinator.reconcile_attempt(
+                env.id,
+                case.lifecycle_id,
+                uuid4(),
+                stop,
+                verifier=Verifier(env.engine, stop, worktree_reconciled=False),
+            )
+        with env.engine.connect() as connection:
+            assert (
+                connection.scalar(select(execution_slot.c.active_attempt_id)) == identity.attempt_id
+            )
+        with pytest.raises(SyncConflict, match="attempt history"):
+            if cut == "startup":
+                coordinator.recover_preparation(
+                    env.id, identity.attempt_id, stop, verifier=Verifier(env.engine, stop)
+                )
+            else:
+                coordinator.reconcile_attempt(
+                    env.id, case.lifecycle_id, uuid4(), stop, verifier=Verifier(env.engine, stop)
+                )
+    run = case.coordinator.store.get(env.id)
+    assert run.sync_pending == context.task.issue_id and not run.operations
+    failed = case.coordinator.lifecycle.store.get(case.lifecycle_id)
+    assert failed.phase == "FAILED" and failed.candidate_sha == sha
+    assert failed.dev_record_id == pending.dev_record_id
+    assert failed.interrupted_success_verification_id == stop
+    stopped = case.coordinator.lifecycle.scheduler.queue.get_attempt(identity.attempt_id)
+    assert stopped is not None and stopped.state == "interrupted"
+    assert stopped.verification_id == stop and stopped.reported_outcome is None
+    assert run.reserved_seconds == (600 if earlier else 0) + context.attempt.time_budget_seconds
+    assert not case.remote.writes
+    case.assert_counts((len(earlier) + 1, 0, 0))
+    case.publish(*earlier, row(context, "interrupted").model_copy(update={"candidate_sha": sha}))
+    case.remote.failure = "lost_ack"
+    with pytest.raises(ConnectionError):
+        case.recover()
+    case.restart()
+    case.remote.failure = ""
+    case.recover()
+    case.recover()
+    assert len(case.remote.writes) == 1
+    case.start_independent()
+    case.assert_counts((len(earlier) + 1, 0, 1))
+
+
+def test_positive_receipt_with_conflicting_verified_stop_defers(
+    recovery_case: RecoveryCase,
+) -> None:
+    case = recovery_case
+    initial, env = case.initial, case.env
+    state = case.start(initial)
+    case.accept_dev_success(initial, state)
+    life = case.coordinator.lifecycle
+    pending = life.store.get(case.lifecycle_id)
+    identity = initial.claim.attempt.identity
+    life.scheduler.leases.report_outcome(identity, "failed")
+    stop = uuid4()
+    life.scheduler.recover(identity, stop, "failed", verifier=Verifier(env.engine, stop))
+    case.restart()
+    run = case.coordinator.reconcile_attempt(env.id, case.lifecycle_id, uuid4(), stop)
+    assert run.state == "DEFERRED" and run.active_issue == initial.task.issue_id
+    assert str(stop) in run.reason and run.reserved_seconds == 600
+    assert case.coordinator.lifecycle.store.get(case.lifecycle_id) == pending
+    assert not run.failures and not case.remote.writes
+    case.assert_counts((1, 0, 0))

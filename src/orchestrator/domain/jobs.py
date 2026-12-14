@@ -136,6 +136,22 @@ class StopVerification(Contract):
     worktree_reconciled: Literal[True]
 
 
+def has_exact_terminal_stop(attempt: AttemptRecord) -> bool:
+    proof = attempt.stop_verification
+    return (
+        attempt.state in {"succeeded", "failed", "timed_out", "interrupted", "cancelled"}
+        and attempt.verification_id is not None
+        and proof is not None
+        and proof.identity == attempt.identity
+        and proof.verification_id == attempt.verification_id
+        and proof.execution_ref == attempt.execution_ref
+        and proof.state_version + 1 == attempt.state_version
+        and proof.process_stopped is True
+        and proof.worktree_reconciled is True
+        and attempt.reconciled_retry is False
+    )
+
+
 class JobClaim(Contract):
     job: JobRecord
     attempt: AttemptRecord

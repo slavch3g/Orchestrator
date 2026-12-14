@@ -209,6 +209,18 @@ New jobs must match the selected lifecycle's next eligible role. Authorization
 checks the role again before charging a new claim, including prequeued jobs.
 An exact enqueue replay and rechecks of an already authorized attempt retain
 their existing semantics.
+
+The admission checks also inspect authorized claims for the selected issue and
+approval revision under the execution and authority locks. A stopped unbound
+claim or unresolved preparation blocks new authorization before the batch
+recovery event arrives. A prequeued job carries no authorization. Normal
+registered completion or a verified quota-only preparation stop can leave an
+eligible successor under the original limits.
+
+A positive receipt that lost live reporting can be isolated after an exact
+interrupted stop. The batch binds that disposition to the same receipt event,
+lease and stop ID. A contradictory committed stop defers the selected task
+with its stop identity and retains all holds.
 A denied start retains its preparation and reservation until exact stop
 reconciliation. A verified quota-only pause can retain eligible lifecycle
 progress. A new start still requires fresh post-reset telemetry through the

@@ -2,7 +2,7 @@
 
 from contextlib import AbstractContextManager
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from orchestrator.application.github import REQUIRED_JOBS
 from orchestrator.application.leases import StopVerifier
@@ -26,7 +26,7 @@ from orchestrator.domain.intake import (
 )
 from orchestrator.domain.integration_completion import IntegrationRecord, MergeProof
 from orchestrator.domain.jobs import CheckpointSpec, JobRecord, QueueUnavailable
-from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent
+from orchestrator.domain.lifecycle import CIEvidence, PreparationIntent, ReceiptStopConflict
 from orchestrator.domain.scheduler import BoundaryEvidence
 from orchestrator.domain.supervisor import SupervisorPlan
 from orchestrator.integrations.git_batch import GitBatchStartup
@@ -390,9 +390,12 @@ class BatchCoordinator:
         if state.session.packet.attempt.policy_pin.batch_id != batch_id:
             raise BatchRejected("stop event does not bind this batch")
         if state.phase == "RECONCILING":
-            state = self.lifecycle.reconcile(
-                lifecycle_id, state.version, event_id, verification_id, verifier
-            )
+            try:
+                state = self.lifecycle.reconcile(
+                    lifecycle_id, state.version, event_id, verification_id, verifier
+                )
+            except ReceiptStopConflict:
+                return self.recover_failure(batch_id, lifecycle_id)
         if state.phase == "FAILED":
             stopped = self.lifecycle.scheduler.queue.get_attempt(
                 state.session.lease_identity.attempt_id
@@ -418,7 +421,17 @@ class BatchCoordinator:
         intent = self.lifecycle.store.get_preparation(attempt_id)
         if intent.packet.attempt.policy_pin.batch_id != batch_id:
             raise BatchRejected("preparation recovery does not bind this batch")
-        self.lifecycle.recover_preparation(attempt_id, verification_id, verifier)
+        try:
+            self.lifecycle.recover_preparation(attempt_id, verification_id, verifier)
+        except ReceiptStopConflict:
+            return self.recover_failure(batch_id, intent.lifecycle_id)
+        state = self.lifecycle.store.find(batch_id, intent.packet.task_data.issue_id)
+        if (
+            state is not None
+            and state.session.lease_identity == intent.lease_identity
+            and state.phase in {"CI", "READY_REV", "CORRECTION", "VALIDATED"}
+        ):
+            return self.store.get(batch_id)
         return self.recover_failure(batch_id, intent.lifecycle_id)
 
     def check_task_ci(self, batch_id: UUID, lifecycle_id: UUID, event_id: UUID) -> BatchRun:
@@ -443,6 +456,26 @@ class BatchCoordinator:
         prior = next((f for f in run.failures if f.lifecycle_id == lifecycle_id), None)
         if prior is not None:
             return self.synchronize(batch_id) if run.sync_pending == prior.issue_id else run
+        if run.state == "ACTIVE" and run.active_issue is not None:
+            state = self.lifecycle.store.find(batch_id, run.active_issue)
+            if (
+                state is not None
+                and state.lifecycle_id == lifecycle_id
+                and state.has_positive_receipt
+            ):
+                stopped = self.lifecycle.scheduler.queue.get_attempt(
+                    state.session.lease_identity.attempt_id
+                )
+                if (
+                    stopped is not None
+                    and stopped.identity == state.session.lease_identity
+                    and stopped.state == "interrupted"
+                    and stopped.reported_outcome is None
+                    and stopped.verification_id is not None
+                ):
+                    self.lifecycle.reconcile(
+                        lifecycle_id, state.version, uuid4(), stopped.verification_id
+                    )
         with self.branches.guard_head(run.branch, run.head_sha):
             result = self.store.record_failure(batch_id, run.version, lifecycle_id)
         return self.synchronize(batch_id) if result.sync_pending else result

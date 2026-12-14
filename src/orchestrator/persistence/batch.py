@@ -25,6 +25,7 @@ from orchestrator.domain.jobs import (
     JobRecord,
     JobSpec,
     QueueUnavailable,
+    has_exact_terminal_stop,
 )
 from orchestrator.domain.lifecycle import CIEvidence, Lifecycle, PreparationIntent
 from orchestrator.domain.policy import TaskSnapshot
@@ -266,6 +267,27 @@ class PostgresBatchStore:
             state = Lifecycle.model_validate(raw) if raw is not None else None
             if state is not None and state.lifecycle_id != lifecycle_id:
                 raise BatchRejected("current selected lifecycle required")
+            if state is not None and state.has_positive_receipt:
+                stopped = PostgresLifecycleStore._authority(c, state, active=False)
+                if has_exact_terminal_stop(stopped) and (
+                    (stopped.state, stopped.reported_outcome)
+                    not in {("succeeded", "succeeded"), ("interrupted", None)}
+                ):
+                    return self._save(
+                        c,
+                        run,
+                        run.model_copy(
+                            update={
+                                "version": version + 1,
+                                "state": "DEFERRED",
+                                "reason": (
+                                    "positive_receipt_conflicts_with_verified_stop "
+                                    f"{stopped.attempt_id}/{stopped.verification_id}"
+                                ),
+                            }
+                        ),
+                        uuid4(),
+                    )
             assert run.active_issue is not None
             task = next(
                 t.input.snapshot
@@ -409,7 +431,14 @@ class PostgresBatchStore:
                 )
             evidence.append(
                 self._stopped_attempt(
-                    c, intent, attempt_id in registered, reconciliations.get(attempt_id), seconds
+                    c,
+                    intent,
+                    attempt_id in registered,
+                    reconciliations.get(attempt_id),
+                    seconds,
+                    state.interrupted_success_verification_id
+                    if state is not None and state.session.lease_identity.attempt_id == attempt_id
+                    else None,
                 )
             )
             last_intent = intent
@@ -445,7 +474,7 @@ class PostgresBatchStore:
             or attempt.role != role
         ):
             raise BatchRejected("unbound claim job and lease do not match selected authority")
-        PostgresBatchStore._verified_stop(attempt)
+        PostgresLifecycleStore._stopped(attempt)
         assert attempt.verification_id is not None
         return UnboundBatchClaim(
             identity=attempt.identity,
@@ -455,22 +484,16 @@ class PostgresBatchStore:
         )
 
     @staticmethod
-    def _verified_stop(attempt: AttemptRecord) -> None:
-        PostgresLifecycleStore._stopped(attempt)
-        proof = attempt.stop_verification
-        if proof is None or proof.state_version + 1 != attempt.state_version:
-            raise BatchRejected("stop verification does not match the terminal lease version")
-
-    @staticmethod
     def _stopped_attempt(
         c: Connection,
         intent: PreparationIntent,
         registered: bool,
         event: Lifecycle | None,
         seconds: float | None,
+        interrupted_success_verification_id: UUID | None,
     ) -> StoppedBatchAttempt:
         attempt = PostgresLifecycleStore._binding(c, intent, active=False)
-        PostgresBatchStore._verified_stop(attempt)
+        PostgresLifecycleStore._stopped(attempt)
         if attempt.reported_outcome not in {None, attempt.state}:
             raise BatchRejected("reconciled outcome does not match stopped attempt")
         target = intent.packet.attempt.review_target
@@ -483,11 +506,21 @@ class PostgresBatchStore:
                 or event.session.packet != intent.packet
                 or event.session.worktree != intent.worktree
                 or event.session.request_hash != intent.request_hash
-                or event.pending_outcome != attempt.state
                 or attempt.execution_ref != f"codex/{attempt.attempt_id}"
             ):
                 raise BatchRejected("registered stop does not match lifecycle evidence")
-            verdict = event.pending_verdict
+            if interrupted_success_verification_id is not None:
+                if (
+                    not event.has_positive_receipt
+                    or attempt.state != "interrupted"
+                    or attempt.reported_outcome is not None
+                    or attempt.verification_id != interrupted_success_verification_id
+                ):
+                    raise BatchRejected("interrupted positive receipt does not match exact stop")
+            elif event.pending_outcome != attempt.state:
+                raise BatchRejected("registered stop does not match lifecycle evidence")
+            else:
+                verdict = event.pending_verdict
             if attempt.role == "DEV" and event.dev_record_id is not None and event.dev_digest:
                 candidate_sha = event.candidate_sha
             if (
@@ -589,6 +622,7 @@ class PostgresBatchStore:
         target_guard: BatchTargetGuard,
     ) -> JobRecord:
         with ExitStack() as guard, queue_transaction(self.engine) as c:
+            c.execute(select(execution_slot).where(execution_slot.c.slot_id == 1).with_for_update())
             self._lock_control(c, batch_id)
             m, _ = self._authority(c, batch_id)
             run = self._get(c, batch_id)
@@ -609,7 +643,7 @@ class PostgresBatchStore:
                 raise BatchRejected("current task authorization required")
             key = f"{batch_id}/{run.active_issue}/{role}/{operation_id}"
             if c.scalar(select(jobs.c.job_id).where(jobs.c.idempotency_key == key)) is None:
-                if role != selected_attempt_role(c, batch_id, run.active_issue):
+                if role != selected_attempt_role(c, m, run.active_issue, prequeue=True):
                     raise BatchRejected("role is ineligible for the selected lifecycle")
                 if not role_attempt_available(c, m, run.active_issue, role):
                     raise BatchRejected("approved attempt allowance exhausted")

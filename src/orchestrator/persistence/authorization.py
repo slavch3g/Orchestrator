@@ -274,7 +274,7 @@ class PostgresAuthorizationStore:
                 )
                 if existing is None:
                     if manifest.planning_hash is not None and job.role != selected_attempt_role(
-                        c, job.batch_id, job.issue_id
+                        c, manifest, job.issue_id
                     ):
                         raise AuthorizationDenied("role_not_eligible_for_selected_lifecycle")
                     used = task_attempt_counts(c, manifest, job.issue_id)
