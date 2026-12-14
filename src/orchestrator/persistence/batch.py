@@ -907,6 +907,21 @@ class PostgresBatchStore:
                 if not manifest.not_before <= now < manifest.expires_at:
                     raise BatchRejected("batch approval expired before reservation")
                 evidence = require_current_evidence(raw, binding, finalized_at, now)
+                valid_from = max(
+                    manifest.not_before,
+                    manifest.approved_at,
+                    evidence.refs_observed_at,
+                    evidence.regression.observed_at,
+                    evidence.review.observed_at,
+                    evidence.permit.valid_from,
+                )
+                expires_at = min(
+                    manifest.expires_at,
+                    evidence.refs_expires_at,
+                    evidence.regression.expires_at,
+                    evidence.review.expires_at,
+                    evidence.permit.expires_at,
+                )
                 request = BatchPRRequest.reserve(evidence, run.version + 1, now)
                 self._save(
                     c,
@@ -916,9 +931,11 @@ class PostgresBatchStore:
                     ),
                     request.operation_id,
                 )
+                if not valid_from <= database_now(c) < expires_at:
+                    raise BatchRejected("batch PR authority or evidence expired while writing")
         except QueueUnavailable:
             return BatchPRLookup(batch_id, "commit_unknown")
-        return BatchPRSendDecision(request)
+        return BatchPRSendDecision._after_commit(request)
 
     def lookup_final_pr(
         self, batch_id: UUID
@@ -964,4 +981,7 @@ class PostgresBatchStore:
                 run.model_copy(update={"version": run.version + 1, "final_pr_confirmation": proof}),
                 proof.proof_id,
             )
+            valid_from = max(manifest.not_before, manifest.approved_at, proof.observed_at)
+            if not valid_from <= database_now(c) < manifest.expires_at:
+                raise BatchRejected("batch PR confirmation authority expired while writing")
             return proof

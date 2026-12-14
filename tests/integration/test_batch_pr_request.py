@@ -2,12 +2,13 @@
 
 import hashlib
 import subprocess
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from typing import Any
@@ -50,7 +51,7 @@ from orchestrator.domain.batch_pr import (
 )
 from orchestrator.domain.intake import REQUIREMENTS_V1, IssueContentRule, LinearIssue
 from orchestrator.domain.integration_completion import IntegrationRecord
-from orchestrator.domain.jobs import QueueUnavailable
+from orchestrator.domain.jobs import JobSpec, QueueUnavailable
 from orchestrator.domain.model_routing import RoutingConfiguration
 from orchestrator.domain.policy import content_hash
 from orchestrator.domain.supervisor import EveningRequest
@@ -63,7 +64,8 @@ from orchestrator.persistence.completion_tables import integrations
 from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.leases import PostgresLeaseStore
 from orchestrator.persistence.lifecycle import PostgresLifecycleStore
-from orchestrator.persistence.transactions import queue_transaction
+from orchestrator.persistence.queue_tables import jobs
+from orchestrator.persistence.transactions import database_now, queue_transaction
 from orchestrator.policies import load_policy
 from tests.integration.test_batch_store import Env, authorized_env, reservation_state
 from tests.integration.test_job_queue import spec
@@ -932,3 +934,404 @@ def test_populated_upgrade_preserves_legacy_bytes_and_final_history_blocks_downg
             command.downgrade(config, legacy_head)
         assert serialized_history(queue_engine) == confirmed
         command.check(config)
+
+
+def await_batch_write_wait(c: Connection, table: str) -> None:
+    deadline = time.monotonic() + 1.8
+    while time.monotonic() < deadline:
+        if c.scalar(
+            text("""
+            SELECT EXISTS (
+              SELECT 1 FROM pg_locks
+              WHERE pid <> pg_backend_pid() AND NOT granted
+                AND relation = CAST(:relation AS regclass) AND mode = 'RowExclusiveLock'
+            )
+            """),
+            {"relation": f"orchestration.{table}"},
+        ):
+            return
+        time.sleep(0.01)
+    pytest.fail(f"the writer never reached the blocked {table} write")
+
+
+@pytest.mark.parametrize("table", ("supervisor_batches", "supervisor_batch_events"))
+@pytest.mark.parametrize("window", ("refs", "review", "regression", "permit", "current"))
+def test_reservation_rechecks_each_window_after_real_table_wait(
+    complete_pilot: Pilot, table: str, window: str
+) -> None:
+    env = complete_pilot.env
+    before = journal(complete_pilot)
+    cutoffs: list[datetime] = []
+
+    class ShortWindow(TrustedTestRecords):
+        def current_evidence(self, c: Connection, batch_id: UUID) -> BatchPREvidence:
+            evidence = super().current_evidence(c, batch_id)
+            assert evidence is not None
+            cutoff = database_now(c) + timedelta(milliseconds=450)
+            cutoffs.append(cutoff)
+            if window == "refs":
+                return evidence.model_copy(update={"refs_expires_at": cutoff})
+            if window == "current":
+                return evidence
+            check = getattr(evidence, window)
+            return evidence.model_copy(
+                update={window: check.model_copy(update={"expires_at": cutoff})}
+            )
+
+    store = PostgresBatchStore(
+        env.engine, pr_records=ShortWindow(env.id, complete_pilot.evidence())
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with env.engine.begin() as blocker:
+            blocker.execute(text(f"LOCK TABLE orchestration.{table} IN SHARE MODE"))
+            future = pool.submit(store.reserve_final_pr, env.id, env.run.version)
+            await_batch_write_wait(blocker, table)
+            assert len(cutoffs) == 1
+            if window != "current":
+                wait = (cutoffs[0] - database_now(blocker)).total_seconds()
+                time.sleep(max(wait, 0) + 0.02)
+        if window == "current":
+            decision = future.result(timeout=5)
+            assert isinstance(decision, BatchPRSendDecision) and decision.take() is not None
+            assert len(journal(complete_pilot)[1]) == len(before[1]) + 1
+        else:
+            with pytest.raises(BatchRejected, match="expired while writing"):
+                future.result(timeout=5)
+            assert journal(complete_pilot) == before
+            assert store.lookup_final_pr(env.id) is None
+
+
+@pytest.mark.parametrize("table", ("supervisor_batches", "supervisor_batch_events"))
+def test_confirmation_rechecks_approval_after_real_table_wait(
+    complete_pilot: Pilot, monkeypatch: pytest.MonkeyPatch, table: str
+) -> None:
+    env = complete_pilot.env
+    store, records, request = reserve(complete_pilot)
+    proof = verified_proof(complete_pilot, request)
+    records.proofs[proof.proof_id] = proof
+    before = journal(complete_pilot)
+    # Advance only the application clock's origin to exercise the stored approval deadline.
+    # Both samples still advance with PostgreSQL time during the actual lock wait.
+    deadline = env.auth.current_time() + timedelta(milliseconds=850)
+    offset = env.manifest.expires_at - deadline
+    seen: list[datetime] = []
+
+    def adjusted_db_clock(c: Connection) -> datetime:
+        current = database_now(c) + offset
+        seen.append(current)
+        return current
+
+    monkeypatch.setattr(batch_module, "database_now", adjusted_db_clock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with env.engine.begin() as blocker:
+            blocker.execute(text(f"LOCK TABLE orchestration.{table} IN SHARE MODE"))
+            future = pool.submit(store.confirm_final_pr, env.id, proof.proof_id)
+            await_batch_write_wait(blocker, table)
+            assert len(seen) == 1 and seen[0] < env.manifest.expires_at
+            wait = (deadline - database_now(blocker)).total_seconds()
+            time.sleep(max(wait, 0) + 0.02)
+        with pytest.raises(BatchRejected, match="confirmation authority expired while writing"):
+            future.result(timeout=5)
+    assert seen[-1] >= env.manifest.expires_at
+    assert journal(complete_pilot) == before
+    assert store.lookup_final_pr(env.id) == (request, None)
+
+
+def same_batch_job(pilot: Pilot, batch_id: UUID | None = None) -> JobSpec:
+    env = pilot.env
+    return spec(
+        issue_id="LLM-101",
+        batch_id=batch_id or env.id,
+        manifest_revision=env.manifest.revision,
+        manifest_hash=env.manifest.digest,
+        policy_revision=env.manifest.policy_revision,
+        scope_hash=env.manifest.tasks[0].scope_hash,
+        base_sha=env.run.head_sha,
+        role="DEV",
+    )
+
+
+def test_queue_commit_first_forces_reservation_to_observe_outstanding_work(
+    complete_pilot: Pilot,
+) -> None:
+    env = complete_pilot.env
+    before = journal(complete_pilot)
+    records = TrustedTestRecords(env.id, complete_pilot.evidence())
+    store = PostgresBatchStore(env.engine, pr_records=records)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with env.engine.begin() as writer:
+            row = PostgresJobQueue.enqueue_in_transaction(writer, same_batch_job(complete_pilot))
+            future = pool.submit(store.reserve_final_pr, env.id, env.run.version)
+            deadline = time.monotonic() + 1.8
+            while time.monotonic() < deadline:
+                if writer.scalar(
+                    text("""
+                    SELECT EXISTS (
+                      SELECT 1 FROM pg_locks
+                      WHERE locktype = 'advisory' AND mode = 'ExclusiveLock'
+                        AND NOT granted AND pid <> pg_backend_pid()
+                    )
+                """)
+                ):
+                    break
+                time.sleep(0.01)
+            else:
+                pytest.fail("the reservation did not wait for the queue transaction")
+        with pytest.raises(BatchRejected, match="outstanding job"):
+            future.result(timeout=5)
+    assert PostgresJobQueue(env.engine).get_job(row.job_id) == row
+    assert journal(complete_pilot) == before and not records.evidence_reads
+
+
+def test_committed_reservation_blocks_direct_work_and_preserves_safe_queue_replay(
+    complete_pilot: Pilot,
+) -> None:
+    env = complete_pilot.env
+    queue = PostgresJobQueue(env.engine)
+    request = same_batch_job(complete_pilot)
+    original = queue.enqueue(request)
+    with env.engine.begin() as c:
+        c.execute(update(jobs).where(jobs.c.job_id == original.job_id).values(state="cancelled"))
+    _, _, reserved = reserve(complete_pilot)
+    before = journal(complete_pilot)
+    with pytest.raises(DBAPIError, match="precludes outstanding work"):
+        queue.enqueue(same_batch_job(complete_pilot))
+    with pytest.raises(DBAPIError, match="precludes outstanding work"):
+        with env.engine.begin() as c:
+            c.execute(update(jobs).where(jobs.c.job_id == original.job_id).values(state="queued"))
+    replay = queue.enqueue(request)
+    assert replay.job_id == original.job_id and replay.state == "cancelled"
+    unrelated = queue.enqueue(same_batch_job(complete_pilot, batch_id=uuid4()))
+    claim = queue.claim("fixture", uuid4())
+    assert claim is not None and claim.job.job_id == unrelated.job_id
+    assert journal(complete_pilot) == before
+    assert PostgresBatchStore(env.engine).lookup_final_pr(env.id) == (reserved, None)
+
+
+@pytest.mark.parametrize("table", ("supervisor_batches", "supervisor_batch_events"))
+def test_reservation_first_blocks_queue_during_both_projection_writes(
+    complete_pilot: Pilot, table: str
+) -> None:
+    env = complete_pilot.env
+    store = PostgresBatchStore(
+        env.engine, pr_records=TrustedTestRecords(env.id, complete_pilot.evidence())
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with env.engine.begin() as blocker:
+            blocker.execute(text(f"LOCK TABLE orchestration.{table} IN SHARE MODE"))
+            future = pool.submit(store.reserve_final_pr, env.id, env.run.version)
+            await_batch_write_wait(blocker, table)
+            with pytest.raises(DBAPIError, match="lock timeout"):
+                with env.engine.begin() as writer:
+                    writer.execute(text("SET LOCAL lock_timeout = '300ms'"))
+                    PostgresJobQueue.enqueue_in_transaction(writer, same_batch_job(complete_pilot))
+        decision = future.result(timeout=5)
+    assert isinstance(decision, BatchPRSendDecision) and decision.take() is not None
+    with env.engine.connect() as c:
+        assert c.scalar(select(jobs.c.job_id).where(jobs.c.batch_id == env.id)) is None
+
+
+def test_synchronization_acknowledgment_requires_its_event(
+    queue_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pilot_batch(queue_engine, monkeypatch, tmp_path, count=1) as pilot:
+        pilot.complete("LLM-101", sync=False)
+        row, events = journal(pilot)
+        payload = deepcopy(row["payload"])
+        payload["sync_pending"] = None
+        with pytest.raises(DBAPIError, match="requires its exact journal event"):
+            with queue_engine.begin() as c:
+                advance_sql(c, pilot, row["version"], payload, event_id=None)
+        assert journal(pilot) == (row, events)
+
+
+@pytest.mark.parametrize("count", (1, 2))
+def test_legacy_missing_acknowledgment_cannot_reserve_after_upgrade(
+    queue_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, count: int
+) -> None:
+    config = Config("alembic.ini")
+    command.downgrade(config, "0068_verified_quota_retry")
+    try:
+        with pilot_batch(queue_engine, monkeypatch, tmp_path, count=count) as pilot:
+            env = pilot.env
+            pilot.complete("LLM-101", sync=False)
+            row, _ = journal(pilot)
+            payload = row["payload"]
+            payload["sync_pending"] = None
+            with queue_engine.begin() as c:
+                advance_sql(c, pilot, row["version"], payload, event_id=None)
+            env.run = env.store.get(env.id)
+            if count == 2:
+                pilot.complete("LLM-103")
+            before = serialized_history(queue_engine)
+            command.upgrade(config, "head")
+            assert serialized_history(queue_engine) == before
+            records = TrustedTestRecords(env.id, pilot.evidence())
+            assert_rejected(pilot, records, "batch (synchronization journal|journal lacks)")
+            assert not records.evidence_reads
+    finally:
+        command.upgrade(config, "head")
+
+
+def rehash_sql_request(request: dict[str, Any]) -> None:
+    evidence = request["evidence"]
+    scope_hash = content_hash(evidence["scope"])
+    for name in ("regression", "review", "permit"):
+        evidence[name]["scope_sha256"] = scope_hash
+    request["evidence_digest"] = content_hash(
+        {key: value for key, value in request.items() if key != "evidence_digest"}
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "false_receipt_digest",
+        "foreign_approval",
+        "wrong_policy_hash",
+        "failed_review",
+        "incomplete_identity",
+        "dependent_reviewer",
+        "naive_reservation_time",
+        "decimal_version",
+        "scope_digest_mismatch",
+        "event_type_drift",
+        "canonical_unicode",
+    ),
+)
+def test_database_checks_nested_evidence_and_canonical_snapshot(
+    complete_pilot: Pilot, case: str
+) -> None:
+    env = complete_pilot.env
+    row, events = journal(complete_pilot)
+    payload = deepcopy(row["payload"])
+    original = BatchPRRequest.reserve(
+        complete_pilot.evidence(), env.run.version + 1, env.auth.current_time()
+    )
+    request = payload["final_pr_request"] = original.model_dump(mode="json")
+    evidence = request["evidence"]
+    scope = evidence["scope"]
+    binding = scope["binding"]
+    match case:
+        case "false_receipt_digest":
+            binding["receipts"][0]["receipt_sha256"] = "f" * 64
+        case "foreign_approval":
+            binding["approval_id"] = str(uuid4())
+        case "wrong_policy_hash":
+            binding["policy"]["policy_hash"] = "f" * 64
+        case "failed_review":
+            evidence["review"]["verdict"] = "FAIL"
+        case "incomplete_identity":
+            del evidence["review"]["identity"]["session_id"]
+        case "dependent_reviewer":
+            evidence["review"]["identity"]["principal_id"] = scope["contributors"][0][
+                "principal_id"
+            ]
+        case "naive_reservation_time":
+            request["reserved_at"] = original.reserved_at.replace(tzinfo=None).isoformat()
+        case "decimal_version":
+            request["journal_version"] = float(request["journal_version"])
+        case "canonical_unicode":
+            scope["source_ownership_ref"] = 'Контрол/Café 🚀 "ref"\n\x7f'
+    rehash_sql_request(request)
+    if case == "scope_digest_mismatch":
+        evidence["review"]["scope_sha256"] = "0" * 64
+        request["evidence_digest"] = content_hash(
+            {key: value for key, value in request.items() if key != "evidence_digest"}
+        )
+    if case == "canonical_unicode":
+        with env.engine.begin() as writer:
+            advance_sql(
+                writer, complete_pilot, env.run.version, payload, event_id=original.operation_id
+            )
+        stored = PostgresBatchStore(env.engine).lookup_final_pr(env.id)
+        assert stored == (BatchPRRequest.model_validate(request), None)
+        assert len(journal(complete_pilot)[1]) == len(events) + 1
+        return
+    with pytest.raises(DBAPIError, match="final PR reservation must|batch event must match"):
+        with env.engine.begin() as writer:
+            with_event = original.operation_id if case != "event_type_drift" else None
+            advance_sql(writer, complete_pilot, env.run.version, payload, event_id=with_event)
+            if case == "event_type_drift":
+                altered = deepcopy(payload)
+                altered["final_pr_request"]["journal_version"] = float(original.journal_version)
+                writer.execute(
+                    insert(batch_events).values(
+                        event_id=original.operation_id,
+                        batch_id=env.id,
+                        version=original.journal_version,
+                        payload=altered,
+                    )
+                )
+    assert journal(complete_pilot) == (row, events)
+    assert PostgresBatchStore(env.engine).lookup_final_pr(env.id) is None
+
+
+@pytest.mark.parametrize("case", ("numeric_hash", "naive_time", "future_time", "decimal_request"))
+def test_postgres_rejects_malformed_confirmation_with_its_correct_event_id(
+    complete_pilot: Pilot, case: str
+) -> None:
+    env = complete_pilot.env
+    _, _, request = reserve(complete_pilot)
+    row, events = journal(complete_pilot)
+    payload = deepcopy(row["payload"])
+    proof = verified_proof(complete_pilot, request)
+    confirmation = payload["final_pr_confirmation"] = proof.model_dump(mode="json")
+    if case == "numeric_hash":
+        confirmation["proof_sha256"] = int(confirmation["proof_sha256"])
+    elif case == "naive_time":
+        confirmation["observed_at"] = proof.observed_at.replace(tzinfo=None).isoformat()
+    elif case == "future_time":
+        confirmation["observed_at"] = (proof.observed_at + timedelta(days=1)).isoformat()
+    else:
+        payload["final_pr_request"]["journal_version"] = float(request.journal_version)
+    with pytest.raises(DBAPIError, match="immutable and confirmation is one-way"):
+        with env.engine.begin() as writer:
+            advance_sql(writer, complete_pilot, row["version"], payload, event_id=proof.proof_id)
+    assert journal(complete_pilot) == (row, events)
+    assert PostgresBatchStore(env.engine).lookup_final_pr(env.id) == (request, None)
+
+
+def test_decision_is_consumed_once_across_threads_and_lookup_cannot_issue_it(
+    complete_pilot: Pilot,
+) -> None:
+    env = complete_pilot.env
+    records = TrustedTestRecords(env.id, complete_pilot.evidence())
+    store = PostgresBatchStore(env.engine, pr_records=records)
+    decision = store.reserve_final_pr(env.id, env.run.version)
+    assert isinstance(decision, BatchPRSendDecision)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: decision.take(), range(16)))
+    issued = [request for request in results if request is not None]
+    assert len(issued) == 1
+    request = issued[0]
+    lookup = PostgresBatchStore(env.engine).lookup_final_pr(env.id)
+    assert lookup == (request, None)
+    with pytest.raises(TypeError, match="acknowledged first reservation"):
+        BatchPRSendDecision(lookup[0])
+    proof = verified_proof(complete_pilot, request)
+    records.proofs[proof.proof_id] = proof
+    assert store.confirm_final_pr(env.id, proof.proof_id) == proof
+    assert store.confirm_final_pr(env.id, proof.proof_id) == proof
+    confirmed = PostgresBatchStore(env.engine).lookup_final_pr(env.id)
+    assert confirmed == (request, proof)
+    with pytest.raises(TypeError, match="acknowledged first reservation"):
+        BatchPRSendDecision(confirmed[0])
+
+
+def test_stale_repeatable_read_queue_writer_cannot_miss_committed_request(
+    complete_pilot: Pilot,
+) -> None:
+    env = complete_pilot.env
+    with env.engine.connect().execution_options(isolation_level="REPEATABLE READ") as writer:
+        with pytest.raises(DBAPIError) as rejected, writer.begin():
+            assert (
+                writer.scalar(select(batch_runs.c.version).where(batch_runs.c.batch_id == env.id))
+                == env.run.version
+            )
+            _, _, request = reserve(complete_pilot)
+            PostgresJobQueue.enqueue_in_transaction(writer, same_batch_job(complete_pilot))
+        assert getattr(rejected.value.orig, "sqlstate", None) == "40001"
+    assert PostgresBatchStore(env.engine).lookup_final_pr(env.id) == (request, None)
+    with env.engine.connect() as observer:
+        assert observer.scalar(select(jobs.c.job_id).where(jobs.c.batch_id == env.id)) is None

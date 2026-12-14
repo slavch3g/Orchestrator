@@ -1,5 +1,6 @@
 """Immutable whole-batch PR evidence and internal delivery decisions."""
 
+from _thread import LockType
 from dataclasses import dataclass
 from datetime import datetime
 from os import getpid
@@ -174,10 +175,20 @@ class BatchPRLookup:
 class BatchPRSendDecision:
     """Process-local, single consumption. A durable request cannot recreate it."""
 
-    def __init__(self, request: BatchPRRequest) -> None:
-        self._request: BatchPRRequest | None = request
-        self._pid = getpid()
-        self._lock = Lock()
+    _request: BatchPRRequest | None
+    _pid: int
+    _lock: LockType
+
+    def __init__(self, _request: BatchPRRequest) -> None:
+        raise TypeError("only an acknowledged first reservation issues a send decision")
+
+    @classmethod
+    def _after_commit(cls, request: BatchPRRequest) -> "BatchPRSendDecision":
+        decision = object.__new__(cls)
+        decision._request = request
+        decision._pid = getpid()
+        decision._lock = Lock()
+        return decision
 
     def __copy__(self) -> "BatchPRSendDecision":
         return self

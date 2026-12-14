@@ -5,7 +5,7 @@ from typing import Protocol
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, Text, select
 
 from orchestrator.application.policy_packets import pin_batch
 from orchestrator.domain.authorization import ApprovedManifest
@@ -17,12 +17,13 @@ from orchestrator.domain.batch_pr import (
     BatchPRReceipt,
     BatchPRRequest,
 )
+from orchestrator.domain.integration_completion import IntegrationRecord
 from orchestrator.domain.jobs import AttemptRecord, has_exact_terminal_stop
 from orchestrator.domain.policy import content_hash
 from orchestrator.domain.supervisor import SupervisorPlan
 from orchestrator.persistence.authorization_tables import authorized_attempts
 from orchestrator.persistence.batch_authority import verified_chain
-from orchestrator.persistence.batch_tables import batch_attempts
+from orchestrator.persistence.batch_tables import batch_attempts, batch_events, batch_runs
 from orchestrator.persistence.lifecycle_tables import lifecycles, preparation_intents
 from orchestrator.persistence.queue_tables import attempts, jobs
 from orchestrator.policies import load_policy
@@ -68,6 +69,7 @@ def verified_final_binding(
     ):
         raise BatchRejected("complete synchronized batch required in approved task order")
     records = verified_chain(c, manifest, run, plan)
+    _require_sync_history(c, run, records)
     _require_settled_execution(c, manifest, expected, active_attempt_id)
     heads = {run.anchor_sha}
     last_fact = run.head_ci.observed_at
@@ -95,6 +97,72 @@ def verified_final_binding(
         ),
         last_fact,
     )
+
+
+def _require_sync_history(
+    c: Connection, run: BatchRun, records: tuple[IntegrationRecord, ...]
+) -> None:
+    batch_id = run.reference.batch_id
+    rows = c.execute(
+        select(batch_events.c.version, batch_events.c.payload, batch_events.c.payload.cast(Text))
+        .where(batch_events.c.batch_id == batch_id)
+        .order_by(batch_events.c.version)
+    )
+    prior: BatchRun | None = None
+    last_encoding = None
+    acknowledged: list[str] = []
+    for expected, (version, payload, encoding) in enumerate(rows, start=1):
+        try:
+            event = BatchRun.model_validate(payload)
+        except ValidationError:
+            raise BatchRejected("invalid batch journal snapshot") from None
+        count = len(event.completed)
+        if (
+            version != expected
+            or event.version != version
+            or event.reference != run.reference
+            or event.branch != run.branch
+            or event.anchor_sha != run.anchor_sha
+            or event.total_seconds != run.total_seconds
+            or event.failures
+            or event.completed != run.completed[:count]
+            or event.operations != run.operations[:count]
+        ):
+            raise BatchRejected("batch synchronization journal has a gap or mismatched entry")
+        if prior is None:
+            if event.state != "PREPARING" or count or event.sync_pending is not None:
+                raise BatchRejected("batch synchronization journal has no exact start")
+        elif prior.completed != event.completed:
+            if (
+                count != len(prior.completed) + 1
+                or prior.state != "ACTIVE"
+                or prior.sync_pending is not None
+                or event.active_issue is not None
+                or event.state != ("FINAL_CHECKS" if count == len(run.completed) else "READY")
+                or event.sync_pending != run.completed[count - 1]
+                or prior.active_issue != event.sync_pending
+            ):
+                raise BatchRejected("batch journal has no synchronization intent for completion")
+            merge = records[count - 1].merge
+            assert merge is not None
+            if (prior.head_sha, event.head_sha) != (merge.merge_parent, merge.merge_sha):
+                raise BatchRejected("batch journal completion differs from its integration receipt")
+        elif prior.sync_pending is not None and event.sync_pending is None:
+            if event != prior.model_copy(update={"version": version, "sync_pending": None}):
+                raise BatchRejected("batch journal synchronization acknowledgment changed scope")
+            acknowledged.append(prior.sync_pending)
+        elif event.sync_pending != prior.sync_pending or event.head_sha != prior.head_sha:
+            raise BatchRejected("batch journal has inconsistent synchronization state")
+        prior, last_encoding = event, encoding
+    if (
+        prior != run
+        or tuple(acknowledged) != run.completed
+        or last_encoding
+        != c.scalar(
+            select(batch_runs.c.payload.cast(Text)).where(batch_runs.c.batch_id == batch_id)
+        )
+    ):
+        raise BatchRejected("batch journal lacks the exact synchronized projection")
 
 
 def _require_settled_execution(

@@ -8,7 +8,159 @@ branch_labels = None
 depends_on = None
 
 
+def _install_evidence_checks() -> None:
+    op.execute("""CREATE FUNCTION orchestration.batch_pr_fields(
+        record jsonb, required jsonb, optional text[] DEFAULT ARRAY[]::text[])
+    RETURNS boolean LANGUAGE sql STABLE AS $$
+      SELECT CASE WHEN jsonb_typeof(record) = 'object' THEN
+        NOT EXISTS (
+          SELECT 1 FROM jsonb_each_text(required) AS f(key, kind)
+          WHERE (CASE kind
+            WHEN 'uuid' THEN jsonb_typeof(record -> key) = 'string'
+              AND (record ->> key) ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+            WHEN 'sha256' THEN jsonb_typeof(record -> key) = 'string'
+              AND (record ->> key) ~ '^[0-9a-f]{64}$'
+            WHEN 'sha' THEN jsonb_typeof(record -> key) = 'string'
+              AND (record ->> key) ~ '^[0-9a-f]{40}$'
+            WHEN 'positive_int' THEN jsonb_typeof(record -> key) = 'number'
+              AND (record ->> key) ~ '^[1-9][0-9]*$'
+            WHEN 'reference' THEN jsonb_typeof(record -> key) = 'string'
+              AND length(record ->> key) BETWEEN 1 AND 200
+            WHEN 'time' THEN jsonb_typeof(record -> key) = 'string'
+              AND (record ->> key) ~ ('^[0-9]{4}-[0-9]{2}-[0-9]{2}T' ||
+                '([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?' ||
+                '(Z|[+-][0-9]{2}:[0-9]{2})$')
+              AND pg_input_is_valid(record ->> key, 'timestamp with time zone')
+            ELSE jsonb_typeof(record -> key) = kind
+          END) IS NOT TRUE
+        ) AND NOT EXISTS (
+          SELECT 1 FROM jsonb_object_keys(record) AS actual(key)
+          WHERE NOT (required ? actual.key OR actual.key = ANY(optional))
+        ) ELSE false END
+    $$""")
+    # Match domain.policy.content_hash: sorted keys, compact JSON and ASCII escaping.
+    # JSONB's normal text encoding already escapes quotes and ASCII control characters.
+    op.execute("""CREATE FUNCTION orchestration.batch_pr_canonical_json(value jsonb)
+    RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$
+      SELECT CASE jsonb_typeof(value)
+        WHEN 'object' THEN (
+          SELECT '{' || COALESCE(string_agg(
+            orchestration.batch_pr_canonical_json(to_jsonb(key)) || ':' ||
+            orchestration.batch_pr_canonical_json(item), ',' ORDER BY key COLLATE "C"), '') || '}'
+          FROM jsonb_each(value) AS entry(key, item)
+        )
+        WHEN 'array' THEN (
+          SELECT '[' || COALESCE(string_agg(
+            orchestration.batch_pr_canonical_json(item), ',' ORDER BY position), '') || ']'
+          FROM jsonb_array_elements(value) WITH ORDINALITY AS entry(item, position)
+        )
+        WHEN 'string' THEN (
+          SELECT string_agg(CASE
+            WHEN codepoint < 127 THEN ch
+            WHEN codepoint < 65536 THEN chr(92) || 'u' || lpad(to_hex(codepoint), 4, '0')
+            ELSE chr(92) || 'u' || to_hex(55296 + (codepoint - 65536) / 1024) ||
+                 chr(92) || 'u' || to_hex(56320 + (codepoint - 65536) % 1024)
+          END, '' ORDER BY position)
+          FROM regexp_split_to_table(value::text, '') WITH ORDINALITY AS chars(ch, position)
+          CROSS JOIN LATERAL (SELECT ascii(ch) AS codepoint) AS code
+        )
+        ELSE value::text
+      END
+    $$""")
+    op.execute("""CREATE FUNCTION orchestration.batch_pr_digest(value jsonb)
+    RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$
+      SELECT encode(sha256(convert_to(orchestration.batch_pr_canonical_json(value), 'UTF8')), 'hex')
+    $$""")
+    op.execute("""CREATE FUNCTION orchestration.batch_pr_check_matches(
+        evidence jsonb, expected_kind text, scope_hash text, contributors jsonb,
+        reserved timestamptz)
+    RETURNS boolean LANGUAGE plpgsql STABLE AS $$ BEGIN
+      IF NOT orchestration.batch_pr_fields(evidence,
+         '{"kind":"string","evidence_id":"uuid","artifact_sha256":"sha256","scope_sha256":"sha256",
+           "identity":"object","verdict":"string","completed_at":"time","observed_at":"time",
+           "expires_at":"time"}')
+        OR NOT orchestration.batch_pr_fields(evidence -> 'identity',
+          '{"principal_id":"uuid","session_id":"uuid"}')
+      THEN RETURN false; END IF;
+      RETURN (evidence ->> 'kind') = expected_kind AND (evidence ->> 'verdict') = 'PASS'
+        AND (evidence ->> 'scope_sha256') = scope_hash
+        AND (evidence ->> 'completed_at')::timestamptz <= (evidence ->> 'observed_at')::timestamptz
+        AND (evidence ->> 'observed_at')::timestamptz <= reserved
+        AND reserved < (evidence ->> 'expires_at')::timestamptz
+        AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements(contributors) AS contributor(identity)
+          WHERE contributor.identity->'principal_id' = evidence#>'{identity,principal_id}'
+             OR contributor.identity->'session_id' = evidence#>'{identity,session_id}'
+        );
+    END $$""")
+    op.execute("""CREATE FUNCTION orchestration.batch_pr_request_matches(request jsonb)
+    RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+    DECLARE
+      evidence jsonb := request -> 'evidence';
+      scope jsonb := evidence -> 'scope';
+      binding jsonb := scope -> 'binding';
+      permit jsonb := evidence -> 'permit';
+      contributors jsonb := scope -> 'contributors';
+      reserved timestamptz;
+      scope_hash text;
+    BEGIN
+      IF NOT orchestration.batch_pr_fields(request, '{"operation_id":"uuid",
+          "journal_version":"positive_int","reserved_at":"time","evidence":"object",
+          "evidence_digest":"sha256"}')
+        OR NOT orchestration.batch_pr_fields(evidence, '{"scope":"object","refs_observed_at":"time",
+            "refs_expires_at":"time","regression":"object","review":"object","permit":"object"}')
+        OR NOT orchestration.batch_pr_fields(scope, '{"binding":"object","repository":"reference",
+            "source_ref":"reference","base_ref":"reference","source_ownership_ref":"reference",
+            "develop_base_sha":"sha","full_diff_sha256":"sha256","contributors":"array"}',
+            ARRAY['source_generation'])
+        OR NOT orchestration.batch_pr_fields(binding, '{"approval_id":"uuid","policy":"object",
+            "task_ids":"array","receipts":"array","anchor_sha":"sha","head_sha":"sha"}')
+        OR NOT orchestration.batch_pr_fields(binding -> 'policy', '{"batch_id":"uuid",
+            "manifest_revision":"positive_int","manifest_hash":"sha256","policy_revision":"reference",
+            "policy_hash":"sha256","routing_configuration_hash":"sha256"}')
+        OR NOT orchestration.batch_pr_fields(permit,
+          '{"permission_id":"uuid","scope_sha256":"sha256","credential_subject":"reference",
+            "action":"string","valid_from":"time","expires_at":"time"}')
+        OR ((scope ? 'source_generation') AND scope -> 'source_generation' <> 'null'::jsonb
+            AND (jsonb_typeof(scope -> 'source_generation') <> 'string'
+                 OR length(scope ->> 'source_generation') NOT BETWEEN 1 AND 200))
+      THEN RETURN false; END IF;
+      IF jsonb_array_length(contributors) = 0
+        OR EXISTS (
+          SELECT 1 FROM jsonb_array_elements(contributors) AS item(identity)
+          WHERE NOT orchestration.batch_pr_fields(identity,
+            '{"principal_id":"uuid","session_id":"uuid"}')
+        )
+        OR EXISTS (
+          SELECT 1 FROM jsonb_array_elements(binding -> 'receipts') AS item(receipt)
+          WHERE NOT orchestration.batch_pr_fields(receipt,
+            '{"operation_id":"uuid","receipt_sha256":"sha256"}')
+        )
+      THEN RETURN false; END IF;
+      reserved := (request ->> 'reserved_at')::timestamptz;
+      scope_hash := orchestration.batch_pr_digest(scope);
+      RETURN reserved <= clock_timestamp()
+        AND (evidence ->> 'refs_observed_at')::timestamptz <= reserved
+        AND reserved < (evidence ->> 'refs_expires_at')::timestamptz
+        AND (scope -> 'develop_base_sha') <> (binding -> 'head_sha')
+        AND (permit ->> 'action') = 'open_pr'
+        AND (permit ->> 'scope_sha256') = scope_hash
+        AND (permit ->> 'valid_from')::timestamptz <= reserved
+        AND reserved < (permit ->> 'expires_at')::timestamptz
+        AND orchestration.batch_pr_check_matches(
+          evidence -> 'regression', 'full_regression', scope_hash, contributors, reserved)
+        AND orchestration.batch_pr_check_matches(
+          evidence -> 'review', 'independent_review', scope_hash, contributors, reserved)
+        AND (evidence #>> '{regression,evidence_id}') <> (evidence #>> '{review,evidence_id}')
+        AND (permit ->> 'permission_id') NOT IN (
+          evidence #>> '{regression,evidence_id}', evidence #>> '{review,evidence_id}')
+        AND (request ->> 'evidence_digest') = orchestration.batch_pr_digest(
+          request - 'evidence_digest');
+    END $$""")
+
+
 def upgrade() -> None:
+    _install_evidence_checks()
     op.execute("""CREATE FUNCTION orchestration.batch_array_prefix(previous jsonb, candidate jsonb)
     RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
       SELECT CASE
@@ -16,11 +168,42 @@ def upgrade() -> None:
         THEN jsonb_array_length(candidate) >= jsonb_array_length(previous)
           AND NOT EXISTS (
             SELECT 1 FROM jsonb_array_elements(previous) WITH ORDINALITY AS item(value, position)
-            WHERE item.value IS DISTINCT FROM candidate -> (item.position::integer - 1)
+            WHERE item.value::text IS DISTINCT FROM
+              (candidate -> (item.position::integer - 1))::text
           )
         ELSE false
       END
     $$""")
+    # Match the existing control lock key exactly, including UUIDs with the low bitfield signed.
+    op.execute("""CREATE FUNCTION orchestration.batch_control_key(batch_id uuid)
+    RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS $$
+      SELECT (('x' || right(replace(batch_id::text, '-', ''), 16))::bit(64)::bigint
+              & 9223372036854775807::bigint)
+    $$""")
+    op.execute("""CREATE FUNCTION orchestration.interlock_batch_work()
+    RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+      reserved boolean;
+    BEGIN
+      PERFORM pg_advisory_xact_lock(orchestration.batch_control_key(NEW.batch_id));
+      -- A locking read also fences callers using an older repeatable-read snapshot.
+      SELECT run.payload ? 'final_pr_request' INTO reserved
+        FROM orchestration.supervisor_batches AS run
+        WHERE run.batch_id = NEW.batch_id FOR NO KEY UPDATE;
+      IF reserved AND NOT (
+        TG_OP = 'INSERT' AND EXISTS (
+          SELECT 1 FROM orchestration.jobs AS existing
+          WHERE existing.idempotency_key = NEW.idempotency_key AND existing.batch_id = NEW.batch_id
+        )
+      ) THEN RAISE EXCEPTION 'batch PR reservation precludes outstanding work'; END IF;
+      RETURN NEW;
+    END $$""")
+    op.execute("""
+      CREATE TRIGGER supervisor_batch_work_interlock
+        BEFORE INSERT OR UPDATE OF batch_id, state ON orchestration.jobs FOR EACH ROW
+        WHEN (NEW.state IN ('queued', 'leased', 'running', 'reconciling'))
+        EXECUTE FUNCTION orchestration.interlock_batch_work()
+    """)
     op.execute("""CREATE FUNCTION orchestration.guard_batch_pr_projection()
     RETURNS trigger LANGUAGE plpgsql AS $$
     DECLARE
@@ -31,8 +214,10 @@ def upgrade() -> None:
       binding jsonb;
       reference jsonb;
       receipt_operations jsonb;
+      latest_completion timestamptz;
     BEGIN
-      IF (NEW.payload -> 'version') IS DISTINCT FROM to_jsonb(NEW.version) THEN
+      IF (NEW.payload ->> 'version') IS DISTINCT FROM NEW.version::text
+        OR jsonb_typeof(NEW.payload -> 'version') IS DISTINCT FROM 'number' THEN
         RAISE EXCEPTION 'batch snapshot version must match journal version';
       END IF;
       IF TG_OP = 'INSERT' THEN
@@ -43,7 +228,8 @@ def upgrade() -> None:
       END IF;
 
       before_payload := OLD.payload;
-      IF NOT orchestration.batch_array_prefix(
+      IF (before_payload -> 'reference')::text IS DISTINCT FROM (NEW.payload -> 'reference')::text
+        OR NOT orchestration.batch_array_prefix(
            before_payload -> 'completed', NEW.payload -> 'completed')
         OR NOT orchestration.batch_array_prefix(
            before_payload -> 'operations', NEW.payload -> 'operations')
@@ -54,24 +240,28 @@ def upgrade() -> None:
            <> jsonb_array_length(NEW.payload -> 'operations')
       THEN RAISE EXCEPTION 'batch completion and failure histories must be ordered'; END IF;
 
+      IF (before_payload -> 'sync_pending') <> 'null'::jsonb
+        AND (NEW.payload -> 'sync_pending') IS DISTINCT FROM (before_payload -> 'sync_pending')
+        AND (
+          (NEW.payload -> 'sync_pending') IS DISTINCT FROM 'null'::jsonb
+          OR (NEW.payload - 'version' - 'sync_pending')::text
+             IS DISTINCT FROM (before_payload - 'version' - 'sync_pending')::text
+        )
+      THEN RAISE EXCEPTION 'batch acknowledgment must settle the exact pending synchronization';
+      END IF;
+
       IF before_payload ? 'final_pr_request' THEN
-        IF request IS DISTINCT FROM before_payload -> 'final_pr_request'
+        IF request::text IS DISTINCT FROM (before_payload -> 'final_pr_request')::text
           OR before_payload ? 'final_pr_confirmation'
-          OR (NEW.payload - 'version' - 'final_pr_confirmation')
-             IS DISTINCT FROM (before_payload - 'version')
-          OR jsonb_typeof(confirmation) IS DISTINCT FROM 'object'
+          OR (NEW.payload - 'version' - 'final_pr_confirmation')::text
+             IS DISTINCT FROM (before_payload - 'version')::text
+          OR NOT orchestration.batch_pr_fields(confirmation, '{"proof_id":"uuid",
+                 "proof_sha256":"sha256","operation_id":"uuid","request_digest":"sha256",
+                 "pr_number":"positive_int","route_revision":"reference","observed_at":"time"}')
           OR (confirmation -> 'operation_id') IS DISTINCT FROM (request -> 'operation_id')
           OR (confirmation -> 'request_digest') IS DISTINCT FROM (request -> 'evidence_digest')
-          OR COALESCE(confirmation ->> 'proof_sha256', '') !~ '^[0-9a-f]{64}$'
-          OR jsonb_typeof(confirmation -> 'proof_id') IS DISTINCT FROM 'string'
-          OR jsonb_typeof(confirmation -> 'pr_number') IS DISTINCT FROM 'number'
-          OR COALESCE(confirmation ->> 'pr_number', '') !~ '^[1-9][0-9]*$'
-          OR jsonb_typeof(confirmation -> 'route_revision') IS DISTINCT FROM 'string'
-          OR length(confirmation ->> 'route_revision') NOT BETWEEN 1 AND 200
-          OR jsonb_typeof(confirmation -> 'observed_at') IS DISTINCT FROM 'string'
-          OR NOT isfinite((confirmation ->> 'observed_at')::timestamptz)
-          OR (confirmation ->> 'observed_at')::timestamptz
-             < (request ->> 'reserved_at')::timestamptz
+          OR (confirmation ->> 'observed_at')::timestamptz NOT BETWEEN
+             (request ->> 'reserved_at')::timestamptz AND clock_timestamp()
         THEN RAISE EXCEPTION 'final PR request is immutable and confirmation is one-way'; END IF;
         RETURN NEW;
       END IF;
@@ -86,14 +276,17 @@ def upgrade() -> None:
       scope := request #> '{evidence,scope}';
       binding := scope -> 'binding';
       reference := NEW.payload -> 'reference';
-      IF jsonb_typeof(request) IS DISTINCT FROM 'object'
-        OR jsonb_typeof(request -> 'operation_id') IS DISTINCT FROM 'string'
-        OR jsonb_typeof(request -> 'reserved_at') IS DISTINCT FROM 'string'
-        OR NOT isfinite((request ->> 'reserved_at')::timestamptz)
-        OR COALESCE(request ->> 'evidence_digest', '') !~ '^[0-9a-f]{64}$'
-        OR (request -> 'journal_version') IS DISTINCT FROM to_jsonb(NEW.version)
-        OR (NEW.payload - 'version' - 'final_pr_request')
-           IS DISTINCT FROM (before_payload - 'version')
+      IF NOT pg_try_advisory_xact_lock(orchestration.batch_control_key(NEW.batch_id)) THEN
+        RAISE EXCEPTION 'batch work is settling under the control lock';
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM orchestration.jobs AS job WHERE job.batch_id = NEW.batch_id
+          AND job.state IN ('queued','leased','running','reconciling')
+      ) THEN RAISE EXCEPTION 'batch has outstanding work'; END IF;
+      IF NOT orchestration.batch_pr_request_matches(request)
+        OR (request ->> 'journal_version') IS DISTINCT FROM NEW.version::text
+        OR (NEW.payload - 'version' - 'final_pr_request')::text
+           IS DISTINCT FROM (before_payload - 'version')::text
         OR (before_payload ->> 'state') IS DISTINCT FROM 'FINAL_CHECKS'
         OR (before_payload -> 'sync_pending') IS DISTINCT FROM 'null'::jsonb
         OR (before_payload -> 'active_issue') IS DISTINCT FROM 'null'::jsonb
@@ -104,20 +297,34 @@ def upgrade() -> None:
         OR (scope ->> 'repository') IS DISTINCT FROM 'slavch3g/Orchestrator'
         OR (scope ->> 'source_ref') IS DISTINCT FROM ('refs/heads/' || NEW.branch)
         OR (scope ->> 'base_ref') IS DISTINCT FROM 'refs/heads/develop'
-        OR COALESCE(scope ->> 'develop_base_sha', '') !~ '^[0-9a-f]{40}$'
-        OR COALESCE(scope ->> 'full_diff_sha256', '') !~ '^[0-9a-f]{64}$'
-        OR jsonb_typeof(scope -> 'source_ownership_ref') IS DISTINCT FROM 'string'
-        OR length(scope ->> 'source_ownership_ref') NOT BETWEEN 1 AND 200
-        OR jsonb_typeof(request #> '{evidence,regression}') IS DISTINCT FROM 'object'
-        OR jsonb_typeof(request #> '{evidence,review}') IS DISTINCT FROM 'object'
-        OR jsonb_typeof(request #> '{evidence,permit}') IS DISTINCT FROM 'object'
         OR (binding #> '{policy,batch_id}') IS DISTINCT FROM (reference -> 'batch_id')
         OR (binding #> '{policy,manifest_revision}') IS DISTINCT FROM (reference -> 'revision')
         OR (binding #> '{policy,manifest_hash}') IS DISTINCT FROM (reference -> 'sha256')
         OR (binding -> 'task_ids') IS DISTINCT FROM (before_payload -> 'completed')
         OR (binding -> 'anchor_sha') IS DISTINCT FROM (before_payload -> 'anchor_sha')
         OR (binding -> 'head_sha') IS DISTINCT FROM (before_payload -> 'head_sha')
-        OR jsonb_typeof(binding -> 'receipts') IS DISTINCT FROM 'array'
+        OR NOT EXISTS (
+          SELECT 1 FROM orchestration.approved_manifests AS manifest
+          JOIN orchestration.authorization_batches AS authority USING (batch_id)
+          WHERE manifest.batch_id = NEW.batch_id AND manifest.revision = authority.current_revision
+            AND manifest.revision::text = binding #>> '{policy,manifest_revision}'
+            AND manifest.manifest_hash = binding #>> '{policy,manifest_hash}'
+            AND manifest.approval_id::text = binding ->> 'approval_id'
+            AND manifest.revoked_at IS NULL
+            AND manifest.payload ->> 'policy_revision' =
+              ((binding #>> '{policy,policy_revision}') || '@' ||
+               (binding #>> '{policy,policy_hash}'))
+            AND manifest.payload ->> 'routing_configuration_hash' =
+              binding #>> '{policy,routing_configuration_hash}'
+        )
+        OR (SELECT count(*) FROM orchestration.supervisor_batch_events AS history
+            WHERE history.batch_id = NEW.batch_id AND history.version BETWEEN 1 AND OLD.version)
+           <> OLD.version
+        OR NOT EXISTS (
+          SELECT 1 FROM orchestration.supervisor_batch_events AS history
+          WHERE history.batch_id = NEW.batch_id AND history.version = OLD.version
+            AND history.payload::text = before_payload::text
+        )
       THEN RAISE EXCEPTION 'final PR reservation must bind the unchanged settled batch'; END IF;
 
       SELECT jsonb_agg(receipt.value -> 'operation_id' ORDER BY receipt.position)
@@ -127,6 +334,27 @@ def upgrade() -> None:
       IF receipt_operations IS DISTINCT FROM (before_payload -> 'operations') THEN
         RAISE EXCEPTION 'final PR reservation must preserve receipt order';
       END IF;
+      IF EXISTS (
+        SELECT 1 FROM jsonb_array_elements(binding -> 'receipts') AS item(receipt)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM orchestration.source_integrations AS stored
+          WHERE stored.operation_id = (receipt ->> 'operation_id')::uuid
+            AND stored.phase = 'done'
+            AND orchestration.batch_pr_digest(stored.payload) = (receipt ->> 'receipt_sha256')
+        )
+      ) THEN RAISE EXCEPTION 'final PR reservation must preserve exact receipt digests'; END IF;
+      SELECT greatest(
+        (before_payload #>> '{head_ci,observed_at}')::timestamptz,
+        max((stored.payload #>> '{merge,observed_at}')::timestamptz),
+        max((stored.payload #>> '{cleanup,observed_at}')::timestamptz)
+      ) INTO latest_completion
+      FROM orchestration.source_integrations AS stored
+      JOIN jsonb_array_elements(receipt_operations) AS operations(id)
+        ON stored.operation_id = (id #>> '{}')::uuid;
+      IF (request #>> '{evidence,refs_observed_at}')::timestamptz < latest_completion
+        OR (request #>> '{evidence,regression,completed_at}')::timestamptz < latest_completion
+        OR (request #>> '{evidence,review,completed_at}')::timestamptz < latest_completion
+      THEN RAISE EXCEPTION 'final PR evidence must follow the completed receipt chain'; END IF;
       RETURN NEW;
     END $$""")
     op.execute("""
@@ -148,7 +376,7 @@ def upgrade() -> None:
         OR NOT EXISTS (
           SELECT 1 FROM orchestration.supervisor_batches AS run
           WHERE run.batch_id = NEW.batch_id AND run.version = NEW.version
-            AND run.payload = NEW.payload
+            AND run.payload::text = NEW.payload::text
         )
       THEN RAISE EXCEPTION 'batch event must match its journal transition'; END IF;
       RETURN NEW;
@@ -160,20 +388,43 @@ def upgrade() -> None:
     """)
     op.execute("""CREATE FUNCTION orchestration.require_batch_pr_event()
     RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+      evidence jsonb := NEW.payload #> '{final_pr_request,evidence}';
+      checked_at timestamptz;
     BEGIN
       IF NOT EXISTS (
         SELECT 1 FROM orchestration.supervisor_batch_events AS journal
         WHERE journal.batch_id = NEW.batch_id AND journal.version = NEW.version
-          AND journal.event_id = orchestration.batch_pr_event_id(NEW.payload)
-          AND journal.payload = NEW.payload
-      ) THEN RAISE EXCEPTION 'final PR transition requires its exact journal event'; END IF;
+          AND journal.payload::text = NEW.payload::text
+          AND (
+            NOT (NEW.payload ? 'final_pr_request')
+            OR journal.event_id = orchestration.batch_pr_event_id(NEW.payload)
+          )
+      ) THEN RAISE EXCEPTION 'batch transition requires its exact journal event'; END IF;
+      IF evidence IS NULL THEN RETURN NULL; END IF;
+      checked_at := clock_timestamp();
+      IF NOT EXISTS (
+        SELECT 1 FROM orchestration.approved_manifests AS manifest
+        JOIN orchestration.authorization_batches AS authority USING (batch_id)
+        WHERE manifest.batch_id = NEW.batch_id AND manifest.revision = authority.current_revision
+          AND manifest.approval_id = (evidence #>> '{scope,binding,approval_id}')::uuid
+          AND manifest.revoked_at IS NULL
+          AND greatest((manifest.payload ->> 'approved_at')::timestamptz,
+                       (manifest.payload ->> 'not_before')::timestamptz) <= checked_at
+          AND checked_at < (manifest.payload ->> 'expires_at')::timestamptz
+      ) THEN RAISE EXCEPTION 'batch PR transition requires current approval'; END IF;
+      IF NOT (NEW.payload ? 'final_pr_confirmation') AND checked_at >= least(
+        (evidence ->> 'refs_expires_at')::timestamptz,
+        (evidence #>> '{regression,expires_at}')::timestamptz,
+        (evidence #>> '{review,expires_at}')::timestamptz,
+        (evidence #>> '{permit,expires_at}')::timestamptz
+      ) THEN RAISE EXCEPTION 'batch PR evidence expired before commit'; END IF;
       RETURN NULL;
     END $$""")
     op.execute("""
       CREATE CONSTRAINT TRIGGER supervisor_batch_pr_requires_event
-        AFTER UPDATE ON orchestration.supervisor_batches DEFERRABLE INITIALLY DEFERRED
-        FOR EACH ROW WHEN (NEW.payload ? 'final_pr_request')
-        EXECUTE FUNCTION orchestration.require_batch_pr_event()
+        AFTER INSERT OR UPDATE ON orchestration.supervisor_batches DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION orchestration.require_batch_pr_event()
     """)
 
 
@@ -193,9 +444,17 @@ def downgrade() -> None:
       DROP TRIGGER supervisor_batch_pr_requires_event ON orchestration.supervisor_batches;
       DROP TRIGGER supervisor_batch_pr_event_guard ON orchestration.supervisor_batch_events;
       DROP TRIGGER supervisor_batch_pr_projection_guard ON orchestration.supervisor_batches;
+      DROP TRIGGER supervisor_batch_work_interlock ON orchestration.jobs;
       DROP FUNCTION orchestration.require_batch_pr_event();
       DROP FUNCTION orchestration.guard_batch_pr_event();
       DROP FUNCTION orchestration.batch_pr_event_id(jsonb);
       DROP FUNCTION orchestration.guard_batch_pr_projection();
+      DROP FUNCTION orchestration.interlock_batch_work();
+      DROP FUNCTION orchestration.batch_control_key(uuid);
+      DROP FUNCTION orchestration.batch_pr_request_matches(jsonb);
+      DROP FUNCTION orchestration.batch_pr_check_matches(jsonb, text, text, jsonb, timestamptz);
+      DROP FUNCTION orchestration.batch_pr_digest(jsonb);
+      DROP FUNCTION orchestration.batch_pr_canonical_json(jsonb);
+      DROP FUNCTION orchestration.batch_pr_fields(jsonb, jsonb, text[]);
       DROP FUNCTION orchestration.batch_array_prefix(jsonb, jsonb);
     """)

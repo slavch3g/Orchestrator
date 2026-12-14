@@ -259,9 +259,18 @@ locks and the batch row lock in that order. It reads the pinned policy and plan
 under current authority. The final gate requires the exact approved order even
 when independent work was eligible earlier. The whole receipt chain must
 advance from the anchor with matching operation identities and verified cleanup
-and CI. Each completion must be synchronized. Outstanding jobs, preparations,
-unresolved claims and failed tasks block reservation. The intermediate
-selection and recovery rules continue to apply while the run is in progress.
+and CI. The journal must be continuous from the initial snapshot and contain
+an exact synchronization acknowledgment after each completion. An incomplete
+legacy journal blocks reservation. Outstanding jobs, preparations, unresolved
+claims and failed tasks also block reservation. Intermediate selection and
+recovery continue while the run is in progress.
+
+The PostgreSQL job guard takes the same per-batch control lock before allowing
+new outstanding work, including direct queue inserts and requeues. A writer
+that commits first is visible to final verification. A final request that
+commits first prevents later outstanding work while exact enqueue replay and
+unrelated batches remain available. Preparation and execution already share
+the execution-slot lock used by final verification.
 
 The internal `BatchPRRecords` port supplies current, authenticated local records
 inside the same transaction. The port must serialize changes to those records
@@ -272,8 +281,10 @@ review scoped to that evidence, authenticated principals and sessions, artifact
 identities and hashes, validity windows and a scoped permission to open. Control
 must authenticate the contributor identities and the execution that produced
 each result. The store checks independence against every contributor and rejects
-expired, mismatched and pre-completion results. A missing, revoked or superseded
-record must yield no evidence. LLM-95 supplies the local read interface.
+expired, mismatched and pre-completion results. PostgreSQL time is sampled again
+after both journal writes and before commit. Expiry rolls back both records.
+A missing, revoked or superseded record must yield no evidence. LLM-95 supplies
+the local read interface.
 LLM-70 supplies proof validation and conditional transport.
 
 The version-checked write commits the immutable request and its exact journal
@@ -290,12 +301,14 @@ LLM-70 can call `confirm_final_pr(batch_id, proof_id)` after its trusted verifie
 has bound authenticated creation proof and the numbered PR to the operation,
 request digest and actual route revision, and rechecked current eligibility.
 The port supplies the verified record. The journal stores it separately from
-the request digest. An identical proof is idempotent and a contradiction fails.
-Delivery, remote recovery and merging require their separate authorized
-boundaries.
+the request digest. Confirmation rechecks current approval after its writes.
+An identical proof is idempotent and a contradiction fails. Delivery, remote
+recovery and merging require their separate authorized boundaries.
 
 Migration `0095_batch_pr_request` follows `0068_verified_quota_retry`. It keeps
 existing approvals, projections and events byte-for-byte, and guards new
-writes with ordered history, exact matching events, immutable PR requests
-and one-way confirmation. The downgrade is safe while the journal contains no
-final PR history and refuses while that evidence exists.
+writes with ordered history, type-preserving projection and event agreement,
+validated nested evidence and digests, immutable PR requests and one-way
+confirmation. Every new projection version requires its exact event in the
+same transaction. The downgrade is safe while the journal contains no final
+PR history and refuses while that evidence exists.
