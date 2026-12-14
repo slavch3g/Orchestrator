@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 from orchestrator.application.leases import StopVerifier
 from orchestrator.application.scheduler import Scheduler, request_hash
 from orchestrator.application.worktree_handoffs import PacketContext, WorktreeHandoffs
+from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.handoffs import (
     DEVRecord,
     EvidenceReference,
@@ -13,7 +14,7 @@ from orchestrator.domain.handoffs import (
     SessionRecord,
     WorktreeRecord,
 )
-from orchestrator.domain.jobs import CheckpointSpec
+from orchestrator.domain.jobs import CheckpointSpec, LeaseIdentity, QueueUnavailable
 from orchestrator.domain.lifecycle import (
     CIEvidence,
     Lifecycle,
@@ -24,19 +25,28 @@ from orchestrator.domain.lifecycle import (
 from orchestrator.domain.policy import content_hash
 from orchestrator.domain.runner import ExecutionRequest
 from orchestrator.domain.scheduler import BoundaryEvidence
+from orchestrator.integrations.git_batch import GitBatchStartup
 
 
 class LifecycleStore(Protocol):
     def prepare(self, intent: PreparationIntent) -> None: ...
     def get_preparation(self, attempt_id: UUID) -> PreparationIntent: ...
-    def consume_preparation(self, intent: PreparationIntent) -> None: ...
+    def consume_preparation(
+        self, intent: PreparationIntent, *, startup: GitBatchStartup | None = None
+    ) -> None: ...
     def validate_dispatch(self, intent: PreparationIntent) -> None: ...
     def quarantine_preparation(self, attempt_id: UUID) -> None: ...
     def resolve_preparation(self, attempt_id: UUID) -> None: ...
     def find(self, batch_id: UUID, issue_id: str) -> Lifecycle | None: ...
     def get(self, lifecycle_id: UUID) -> Lifecycle: ...
     def save(
-        self, value: Lifecycle, expected_version: int, event_id: UUID, command_hash: str
+        self,
+        value: Lifecycle,
+        expected_version: int,
+        event_id: UUID,
+        command_hash: str,
+        *,
+        startup: GitBatchStartup | None = None,
     ) -> Lifecycle: ...
 
 
@@ -63,6 +73,7 @@ class CorrectionLifecycle:
         self._consumed: set[UUID] = set()
         self.scheduler.review_binding = self._review_binding
         self.scheduler.dispatch_guard = self._dispatch_guard
+        self.scheduler.register_batch_startup = self._register_started
 
     def _load(self, lifecycle_id: UUID, version: int) -> Lifecycle:
         value = self.store.get(lifecycle_id)
@@ -70,13 +81,20 @@ class CorrectionLifecycle:
             raise LifecycleRejected("lifecycle_version_conflict")
         return value
 
-    def _save(self, old: Lifecycle | None, value: Lifecycle, event_id: UUID) -> Lifecycle:
+    def _save(
+        self,
+        old: Lifecycle | None,
+        value: Lifecycle,
+        event_id: UUID,
+        *,
+        startup: GitBatchStartup | None = None,
+    ) -> Lifecycle:
         expected = old.version if old else 0
         value = Lifecycle.model_validate(
             value.model_copy(update={"version": expected + 1}).model_dump()
         )
         return self.store.save(
-            value, expected, event_id, content_hash(value.model_dump(mode="json"))
+            value, expected, event_id, content_hash(value.model_dump(mode="json")), startup=startup
         )
 
     def _dev_receipt(self, value: Lifecycle) -> DEVRecord:
@@ -150,11 +168,41 @@ class CorrectionLifecycle:
         self._prepared[request.attempt_id] = context
         return worktree
 
-    def begin_dispatch(self, attempt_id: UUID) -> ExecutionRequest:
+    def require_startup(
+        self,
+        intent: PreparationIntent,
+        startup: GitBatchStartup | None,
+        *,
+        before_reservation: bool = False,
+    ) -> None:
+        packet = intent.packet
+        if packet.task_data.mode != "autonomous":
+            if startup is not None:
+                raise LifecycleRejected("unexpected_batch_target_guard")
+            return
+        self.handoffs.require_batch_target(packet)
+        if type(startup) is not GitBatchStartup:
+            raise LifecycleRejected("batch_target_guard_required_at_dispatch")
+        try:
+            startup.verify(
+                packet.attempt.policy_pin.batch_id,
+                packet.base_sha,
+                intent.lease_identity.attempt_id,
+                repository=self.handoffs.worktrees.repository,
+            )
+            if not before_reservation:
+                startup.require_reservation()
+        except BatchRejected as exc:
+            raise LifecycleRejected(str(exc)) from exc
+
+    def begin_dispatch(
+        self, attempt_id: UUID, *, startup: GitBatchStartup | None = None
+    ) -> ExecutionRequest:
         intent = self.store.get_preparation(attempt_id)
         context = self._prepared.get(attempt_id)
         if intent.phase != "prepared" or context is None:
             raise LifecycleRejected("preparation_consumed_or_restart_reconciliation_required")
+        self.require_startup(intent, startup)
         request = self.handoffs.execution_request(context, intent.worktree)
         if (
             request_hash(request) != intent.request_hash
@@ -173,7 +221,19 @@ class CorrectionLifecycle:
             ):
                 raise LifecycleRejected("CI_changed_before_dispatch")
             self._dev_receipt(old)
-        self.store.consume_preparation(intent)
+        self.require_startup(intent, startup)
+        try:
+            self.store.consume_preparation(intent, startup=startup)
+        except QueueUnavailable as exc:
+            if startup is not None:
+                self.quarantine_uncertain_startup(intent, exc)
+            raise
+        if startup is not None:
+            try:
+                self.require_startup(intent, startup)
+            except LifecycleRejected as exc:
+                self.quarantine_uncertain_startup(intent, exc)
+                raise
         self._consumed.add(attempt_id)
         return request
 
@@ -194,7 +254,12 @@ class CorrectionLifecycle:
                 )
         return self.handoffs.authenticates_review(identity, request)
 
-    def _dispatch_guard(self, identity: Any, request: ExecutionRequest) -> None:
+    def _dispatch_guard(
+        self,
+        identity: LeaseIdentity,
+        request: ExecutionRequest,
+        startup: GitBatchStartup | None = None,
+    ) -> None:
         intent = self.store.get_preparation(identity.attempt_id)
         context = self._prepared.get(identity.attempt_id)
         if (
@@ -205,6 +270,7 @@ class CorrectionLifecycle:
             or identity.attempt_id not in self._consumed
         ):
             raise LifecycleRejected("consumed_preparation_required_at_dispatch")
+        self.require_startup(intent, startup)
         self.handoffs._current(context)
         if intent.packet.attempt.role == "REV" and not self._review_binding(identity, request):
             raise LifecycleRejected("CI_or_target_changed_at_dispatch")
@@ -222,31 +288,69 @@ class CorrectionLifecycle:
         ):
             self.scheduler.leases.require_reconciliation(intent.lease_identity, "control_restart")
 
-    async def dispatch_prepared(self, attempt_id: UUID, evidence: BoundaryEvidence) -> Any:
+    def quarantine_uncertain_startup(self, intent: PreparationIntent, cause: BaseException) -> None:
+        try:
+            self._quarantine(intent)
+        except QueueUnavailable:
+            # The existing slot is still fenced if the database cannot confirm
+            # quarantine. Keep the original error for explicit recovery.
+            cause.add_note("startup_quarantine_unconfirmed_reconcile_required")
+
+    def _register_started(self, handle: Any, startup: GitBatchStartup | None = None) -> None:
+        attempt_id = handle.request.attempt_id
         intent = self.store.get_preparation(attempt_id)
-        request = self.begin_dispatch(attempt_id)
-        context = self._prepared[attempt_id]
+        self.require_startup(intent, startup)
+        self.handoffs.bind_runner(self._prepared[attempt_id], intent.worktree, handle)
+        if intent.packet.attempt.role == "DEV":
+            self.start_dev(
+                intent.lifecycle_id,
+                uuid4(),
+                handle,
+                version=intent.lifecycle_version,
+                startup=startup,
+            )
+        else:
+            self.start_rev(
+                intent.lifecycle_id, intent.lifecycle_version, uuid4(), handle, startup=startup
+            )
 
-        def register(handle: Any) -> None:
-            self.handoffs.bind_runner(context, intent.worktree, handle)
-            if intent.packet.attempt.role == "DEV":
-                self.start_dev(
-                    intent.lifecycle_id, uuid4(), handle, version=intent.lifecycle_version
-                )
-            else:
-                self.start_rev(intent.lifecycle_id, intent.lifecycle_version, uuid4(), handle)
-
+    async def dispatch_prepared(
+        self,
+        attempt_id: UUID,
+        evidence: BoundaryEvidence,
+        *,
+        startup: GitBatchStartup | None = None,
+    ) -> Any:
+        intent = self.store.get_preparation(attempt_id)
+        request = self.begin_dispatch(attempt_id, startup=startup)
+        uncertain = False
         try:
             return await self.scheduler.dispatch(
-                intent.lease_identity, request, evidence, on_started=register
+                intent.lease_identity,
+                request,
+                evidence,
+                on_started=self._register_started if startup is None else None,
+                startup=startup,
             )
+        except BaseException as exc:
+            uncertain = startup is not None and not startup.registration_confirmed
+            if uncertain:
+                self.quarantine_uncertain_startup(intent, exc)
+            raise
         finally:
-            saved = self.store.get_preparation(attempt_id)
-            if saved.phase == "dispatching":
-                self._quarantine(saved)
+            if not uncertain:
+                saved = self.store.get_preparation(attempt_id)
+                if saved.phase == "dispatching":
+                    self._quarantine(saved)
 
     def _register(
-        self, lifecycle_id: UUID, version: int, event_id: UUID, handle: Any, role: str
+        self,
+        lifecycle_id: UUID,
+        version: int,
+        event_id: UUID,
+        handle: Any,
+        role: str,
+        startup: GitBatchStartup | None,
     ) -> Lifecycle:
         intent = self.store.get_preparation(handle.request.attempt_id)
         try:
@@ -259,22 +363,39 @@ class CorrectionLifecycle:
                 or intent.request_hash != request_hash(handle.request)
             ):
                 raise LifecycleRejected("consumed_exact_preparation_required")
-            return (
-                self._start_dev(lifecycle_id, event_id, handle, version=version)
+            self.require_startup(intent, startup)
+            value = (
+                self._start_dev(lifecycle_id, event_id, handle, version=version, startup=startup)
                 if role == "DEV"
-                else self._start_rev(lifecycle_id, version, event_id, handle)
+                else self._start_rev(lifecycle_id, version, event_id, handle, startup=startup)
             )
+            self.require_startup(intent, startup)
+            return value
         except BaseException:
             self._quarantine(intent)
             raise
 
     def start_dev(
-        self, lifecycle_id: UUID, event_id: UUID, handle: Any, *, version: int = 0
+        self,
+        lifecycle_id: UUID,
+        event_id: UUID,
+        handle: Any,
+        *,
+        version: int = 0,
+        startup: GitBatchStartup | None = None,
     ) -> Lifecycle:
-        return self._register(lifecycle_id, version, event_id, handle, "DEV")
+        return self._register(lifecycle_id, version, event_id, handle, "DEV", startup)
 
-    def start_rev(self, lifecycle_id: UUID, version: int, event_id: UUID, handle: Any) -> Lifecycle:
-        return self._register(lifecycle_id, version, event_id, handle, "REV")
+    def start_rev(
+        self,
+        lifecycle_id: UUID,
+        version: int,
+        event_id: UUID,
+        handle: Any,
+        *,
+        startup: GitBatchStartup | None = None,
+    ) -> Lifecycle:
+        return self._register(lifecycle_id, version, event_id, handle, "REV", startup)
 
     def recover_preparation(
         self, attempt_id: UUID, verification_id: UUID, verifier: StopVerifier | None = None
@@ -338,7 +459,13 @@ class CorrectionLifecycle:
         )
 
     def _start_dev(
-        self, lifecycle_id: UUID, event_id: UUID, handle: Any, *, version: int = 0
+        self,
+        lifecycle_id: UUID,
+        event_id: UUID,
+        handle: Any,
+        *,
+        version: int,
+        startup: GitBatchStartup | None,
     ) -> Lifecycle:
         session = self.handoffs.bound_session(handle)
         old = self._load(lifecycle_id, version) if version else None
@@ -354,7 +481,7 @@ class CorrectionLifecycle:
             used_attempts=(*(old.used_attempts if old else ()), session.lease_identity.attempt_id),
             reason="DEV_started",
         )
-        return self._save(old, value, event_id)
+        return self._save(old, value, event_id, startup=startup)
 
     @staticmethod
     def _new_session(old: Lifecycle | None, session: SessionRecord, round_number: int) -> None:
@@ -488,7 +615,13 @@ class CorrectionLifecycle:
         return self._save(old, value, event_id)
 
     def _start_rev(
-        self, lifecycle_id: UUID, version: int, event_id: UUID, handle: Any
+        self,
+        lifecycle_id: UUID,
+        version: int,
+        event_id: UUID,
+        handle: Any,
+        *,
+        startup: GitBatchStartup | None,
     ) -> Lifecycle:
         old = self._load(lifecycle_id, version)
         evidence = self._ci(old)
@@ -526,6 +659,7 @@ class CorrectionLifecycle:
                 }
             ),
             event_id,
+            startup=startup,
         )
 
     def submit_rev(

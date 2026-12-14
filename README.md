@@ -1,5 +1,10 @@
 # Orchestrator
 
+LLM-66 adds [persistent flat batch coordination](docs/batch-lifecycle.md): atomic
+selection, conservative aggregate-time reservations, durable intents/checkpoints
+and verified integration-base advancement through existing control gates. Live
+funding and worker execution remain disabled.
+
 LLM-63 adds [restricted SUP manifest planning and founder approval handoffs](docs/supervisor-planning.md)
 through the existing authenticated control boundary. Proposals bind exact task
 snapshots, dependency order, estimates, models, limits and policy/routing pins;

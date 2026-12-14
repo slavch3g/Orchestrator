@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
-from orchestrator.application.authorization import require_manifest_policy
+from orchestrator.application.authorization import dispatch_base, require_manifest_policy
 from orchestrator.application.model_recommendations import recommend_models
 from orchestrator.application.policy_packets import pin_batch
 from orchestrator.application.quota import decide_quota
@@ -14,6 +14,7 @@ from orchestrator.application.subscription_quota import assess_subscription
 from orchestrator.domain.authorization import (
     ApprovedManifest,
     AuthorizationDenied,
+    DispatchBaseProof,
     Model,
     TaskPermission,
 )
@@ -42,6 +43,10 @@ class RoutingConfigurationSource(Protocol):
     def current(self, batch_id: UUID) -> RoutingConfiguration | None: ...
 
 
+class BatchBaseAuthority(Protocol):
+    def current_base(self, batch_id: UUID, issue_id: str) -> DispatchBaseProof | None: ...
+
+
 class RoutingResources(Protocol):
     """Current scoped trusted observations; missing verifiers return None.
 
@@ -63,9 +68,11 @@ class BoundedModelRouter:
         authority: RoutingAuthority,
         configuration: RoutingConfigurationSource,
         resources: RoutingResources,
+        bases: BatchBaseAuthority | None = None,
     ) -> None:
         self._authority, self._configuration = authority, configuration
         self._resources = resources
+        self._bases = bases
         # Persisted approval/expiry decisions share the authority's time domain.
         self._clock = authority.current_time
 
@@ -85,11 +92,17 @@ class BoundedModelRouter:
         except AuthorizationDenied as exc:
             raise RoutingDenied(str(exc)) from None
         now = self._clock()
+        proof = (
+            self._bases.current_base(request.batch_id, request.identity.identifier)
+            if self._bases
+            else None
+        )
         if (
             manifest.batch_id != request.batch_id
             or manifest.revision != request.manifest_revision
             or manifest.digest != request.manifest_hash
-            or manifest.base_sha != request.base_sha
+            or dispatch_base(manifest, proof, request.identity.identifier) != request.base_sha
+            or proof != request.integration_base
             or manifest.routing_configuration_hash != config.digest
             or manifest.policy_revision != request.engineering_policy_reference
             or config.digest != request.configuration_hash
@@ -318,7 +331,7 @@ class BoundedModelRouter:
             if final_manifest != manifest or final_config != config:
                 raise RoutingDenied("authority changed during routing; refresh required")
             return RoutingDecision(
-                policy_pin=pin_batch(manifest, load_policy()),
+                policy_pin=pin_batch(manifest, load_policy(), request.integration_base),
                 request=request,
                 evaluated_at=self._clock(),
                 planned_profile=best,

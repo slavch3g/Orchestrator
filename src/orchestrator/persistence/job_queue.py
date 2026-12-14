@@ -23,23 +23,31 @@ class PostgresJobQueue:
 
     def enqueue(self, spec: JobSpec) -> JobRecord:
         with self._engine.begin() as connection:
-            connection.execute(
-                insert(jobs)
-                .values(job_id=uuid4(), state="queued", **spec.model_dump())
-                .on_conflict_do_nothing(index_elements=[jobs.c.idempotency_key])
-            )
-            row = (
-                connection.execute(
-                    select(jobs).where(jobs.c.idempotency_key == spec.idempotency_key)
-                )
-                .mappings()
-                .one()
-            )
-            record = JobRecord.model_validate(row)
-            original = JobSpec.model_validate(record.model_dump(include=set(JobSpec.model_fields)))
-            if original != spec:
-                raise IdempotencyConflict("enqueue_key_conflict")
-            return record
+            return self.enqueue_in_transaction(connection, spec)
+
+    @staticmethod
+    def enqueue_in_transaction(
+        connection: Connection, spec: JobSpec, *, reuse_available_at: bool = False
+    ) -> JobRecord:
+        connection.execute(
+            insert(jobs)
+            .values(job_id=uuid4(), state="queued", **spec.model_dump())
+            .on_conflict_do_nothing(index_elements=[jobs.c.idempotency_key])
+        )
+        row = (
+            connection.execute(select(jobs).where(jobs.c.idempotency_key == spec.idempotency_key))
+            .mappings()
+            .one()
+        )
+        record = JobRecord.model_validate(row)
+        original = JobSpec.model_validate(record.model_dump(include=set(JobSpec.model_fields)))
+        if reuse_available_at:
+            # Immediate requests sample the clock once, on insertion. The winner's
+            # scheduling is authoritative on replay. All other fields must match.
+            spec = spec.model_copy(update={"available_at": original.available_at})
+        if original != spec:
+            raise IdempotencyConflict("enqueue_key_conflict")
+        return record
 
     def get_job(self, job_id: UUID) -> JobRecord | None:
         with self._engine.connect() as connection:

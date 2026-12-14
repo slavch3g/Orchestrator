@@ -113,6 +113,7 @@ class WorktreeHandoffs:
         pin = packet.attempt.policy_pin
         if (
             decision.attempt_id != packet.attempt.attempt_id
+            or decision.integration_base != pin.integration_base
             or (decision.batch_id, decision.manifest_revision, decision.manifest_hash)
             != (pin.batch_id, pin.manifest_revision, pin.manifest_hash)
             or not decision.evaluated_at <= now < decision.valid_until
@@ -151,14 +152,20 @@ class WorktreeHandoffs:
             raise HandoffRejected("trusted_DEV_candidate_changed")
         return dev
 
+    def require_batch_target(self, packet: TaskPacket) -> None:
+        if packet.task_data.mode == "autonomous" and (
+            self.worktrees.integration_branch != f"batch/{packet.attempt.policy_pin.batch_id}"
+            or self.worktrees.integration_sha != packet.base_sha
+        ):
+            raise HandoffRejected("autonomous_work_requires_authorized_batch_target")
+
     def prepare(
         self, context: PacketContext, *, dev_record_id: UUID | None = None
     ) -> WorktreeRecord:
         self._current(context, initial=True)
         packet = context.packet
         target = self.worktrees.integration_branch
-        if packet.task_data.mode == "autonomous" and not target.startswith("batch/"):
-            raise HandoffRejected("autonomous_work_requires_authorized_batch_target")
+        self.require_batch_target(packet)
         if packet.task_data.mode == "supervised" and packet.task_data.topology == "nested":
             parent = packet.task_data.parent_issue_id
             if parent is None or not target.startswith(parent.lower() + "-"):
@@ -204,6 +211,7 @@ class WorktreeHandoffs:
     def execution_request(
         self, context: PacketContext, worktree: WorktreeRecord
     ) -> ExecutionRequest:
+        self.require_batch_target(context.packet)
         self._current(context)
         if (worktree.packet_hash, worktree.attempt_id, worktree.session_id, worktree.role) != (
             context.packet.digest,

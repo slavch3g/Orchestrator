@@ -1,0 +1,172 @@
+# Persistent flat batch coordination — LLM-66
+
+This explicitly invoked internal library composes existing LLM-63 approval,
+LLM-13 issue preparation/dispatch/corrections and LLM-15 intake/evidence ports.
+It exposes no mounted API, worker activation, provider probe or live funding path.
+No agent can approve a manifest, supply trusted receipts or directly write SQL.
+
+`BatchCoordinator.open` persists PREPARING before creating the sole deterministic
+`batch/<batch UUID>` branch at the immutable manifest anchor. A repeated open
+inspects the same intent/branch; it never creates another branch or moves a ref.
+Checkpoints during PREPARING are rejected and leave the intent and journal intact.
+After interruption, call `open` again with current authority. It creates a missing
+branch or acknowledges the existing branch at the exact anchor before marking the
+batch READY. An existing branch at a different commit blocks acknowledgment.
+The scoped local Git adapter checks repository identity and preserves checkout,
+unrelated branches and edits. Remote write/dispatch transports remain unactivated.
+
+The projection transitions PREPARING → READY → ACTIVE → READY/FINAL_CHECKS.
+DEFERRED retains the active issue, original budget holds and checkpoint; resume
+requires current authority and exact branch head. There is one row and one active
+issue pointer per batch. Selection locks current authorization and the batch row,
+compares versions, filters only the immutable ordered flat issue set and uses
+existing fresh Linear intake/dependency checks. Unknown or blocked tasks cannot
+inject new work. Independent eligible work can be selected. Backlog discovery
+remains the existing scoped proposal API and never adds tasks to the run.
+
+Enqueue rechecks current approval, the selected batch version and the exact Git
+head through the queue insert. PostgreSQL samples availability for the first
+immediate enqueue. Replaying the same operation returns the persisted job and
+its original schedule. A changed immutable request still conflicts.
+
+Every dispatch first commits a unique attempt reservation and its complete existing
+LLM-13 PreparationIntent. In the same trusted transaction, before the first write,
+reservation binds the receiving batch to its exact current manifest revision/hash,
+selected issue and authorized role, approved task snapshot/scope, current integration
+head and complete policy pin (including the verified integration-base proof).
+Comparing optional integration proofs alone is insufficient: unrelated first-task
+batches can both have a `None` proof. Existing lifecycle validation then binds the
+packet, durable preparation, attempt, active lease and fencing token; the saved
+preparation must match exactly. These checks reuse current authorization and
+preparation authority, without adding an approval path. A rejected reservation
+changes neither batch projection, budget, journal, preparation nor queue and cannot
+reach external dispatch. The coordinator acquires the verify-only Git writer lock
+for the exact direct batch ref and validated commit after reading the preparation
+and before reserving time. An absent, moved, symbolic or unverifiable target aborts
+before the reservation. The same lock covers the reservation commit, the scheduler's
+startup decision and registration of the confirmed runner handle. The scheduler
+releases it after registration returns successfully and before `continue_owned`.
+Rejection, exception, timeout and cancellation unwind the guard. Batch operations
+that already hold database locks fail promptly on Git contention. No database
+transaction spans provider startup or worker monitoring.
+
+Replays are denied even after restart or lost external acknowledgment. The call
+uses `CorrectionLifecycle.dispatch_prepared`, retaining
+the existing singleton lease, preparation fencing, shared correction counter,
+current authorization, quota, quality, funding and original monotonic deadline.
+LLM-88 binds that startup lock to the canonical local repository, the exact
+`batch/<approved UUID>` ref, its integration commit and the prepared attempt.
+Worktree preparation checks the exact batch target and direct ref before creating
+a worktree. This applies to REV even though it checks out the DEV candidate.
+The existing Git adapter issues single-use ownership through the prepared Git
+transaction. The batch store confirms the fresh reservation on that same ownership
+object after commit. A released, terminated or reacquired lock cannot use a prior
+time hold to consume a preparation.
+
+Reservation, preparation consumption and lifecycle registration recheck ownership
+inside their PostgreSQL transactions after the blocking writes and before commit.
+Loss observed there rolls back that operation. Earlier committed holds remain
+charged. If PostgreSQL may have committed, or a reservation committed but lost its
+Git owner before attestation, control quarantines the exact preparation and lease
+for verified recovery. A cancellation or deadline violation invalidates registration
+even if its database thread is still running. A registration that already committed
+can be recovered using trusted stop evidence and cannot start monitoring on an
+unconfirmed result.
+
+Lifecycle and scheduler startup verify the active transaction and bound scope.
+The scheduler also checks the prepared worktree's Git repository and uses the
+registration port installed by the lifecycle. It releases the lock on the event
+loop after that port returns from durable registration. Unknown outcomes retain
+the selected issue and full time hold for existing stop/recovery. The guard covers
+the local authoritative ref and standard Git writers.
+
+Aggregate time is read from the exact current trusted approved manifest. Missing,
+expired, revoked, changed or unverifiable authority defers execution. Reservation
+charges the attempt's full authorized duration once, including DEV, REV and
+corrections, before the external call. Holds are conservative and nonrefundable in
+this implementation; they are not reported as measured usage or spend. A failed
+or ambiguous call cannot reset them. A smaller requested attempt budget may be used
+within the task envelope. Actual usage settlement/refunds are not implemented.
+
+## Explicitly approved integration-base extension
+
+On 12 December Georgi authorized extending existing gates for proven batch-head
+advances. The immutable ApprovedManifest.base_sha remains the anchor and its hash
+is unchanged. DispatchBaseProof binds the exact batch/revision/hash, selected issue,
+sole branch, anchor, current head and ordered existing integration operation IDs.
+Only trusted database reads establish the proof. A typed object or UUID supplied
+by an agent cannot establish authority.
+
+The entire chain must consist of existing completed issue IntegrationRecords,
+with matching policy pins, exact prior head/merge parent, identical reviewed/merge
+trees, confirmed target containment and verified source cleanup. Current parent CI
+must name the exact new head/base and all required jobs. Subsequent routing, packet
+compilation, persisted lifecycle binding, authorization and handoff checks compose
+the same proof; the Git worktree gate still requires the exact validated head.
+Without a verified chain the original exact-base denial remains. Original calls
+without the optional proof preserve historical pin/packet serialization.
+
+Completion requires the existing trusted integration receipt, fresh exact parent
+CI and the current Git target at the receipt's merge SHA. The local adapter uses
+a verify-only Git reference transaction to hold Git's writer lock through the
+PostgreSQL commit. Missing, changed or unverifiable refs reject before the head,
+completed tasks or journal can advance. The guard applies to the actual local
+integration ref and standard Git writers. A transport for a remote authoritative
+ref would need equivalent serialization at that ref.
+
+The batch commit leaves durable `sync_pending`. Synchronization takes a fresh
+guard at the committed head and uses the existing LinearSyncAdapter for evidence
+reconciliation and readback. A failed or interrupted sync retains the marker,
+blocks next selection and can be retried against the exact ref. A later ref change
+does not undo a previously verified commit. It blocks publication until the
+trusted target is restored and verified. A crash with an ambiguous database
+commit requires rereading the durable state and actual ref before retrying.
+
+Approved revisions cannot silently reinterpret an existing run. A changed revision
+defers that run without resetting budget/history; explicit control reconciliation
+is required. Final batch review/report/integration belongs to LLM-70, and actual
+activation/funding/pilot execution remain separately blocked.
+
+Migration0066_supervisor_batches follows0065_parent_integration, adding the batch
+projection, append-only transition journal and append-only attempt reservations.
+History cannot be deleted/truncated; identity, versions and time holds cannot
+regress. Downgrade refuses persisted batch history. Startup never migrates.
+
+Adversarial regressions exercise concurrent selection, unapproved task injection,
+dependency order, duplicate intent after restart, revoked authority, exhausted
+aggregate holds, durable deferred checkpoints, malformed/stale CI, wrong merge
+parents and the positive anchor→verified-head→next-task path. Historical manifest,
+packet, lifecycle, singleton/quota/funding and route regressions remain required.
+Real PostgreSQL correction regressions separately authorize two batches with the
+same issue and anchor, reject a foreign preparation through both direct reservation
+and coordinator dispatch, compare all affected durable rows before/after rejection,
+and then accept the unchanged preparation for its own batch. Stale revision/hash,
+policy pins and a genuinely superseded current approval are also rejected.
+
+## Advancing past verified execution logs
+
+Batch completion compares the current Linear grant with the exact approved
+manifest reference, issue identity, content rule and digest, both before
+reconciliation and before acknowledgment. A historical approval still requires
+its exact full-content digest. A grant-only change cannot satisfy refresh.
+With `requirements-v1`, the synchronizer can verify the exact registered log
+and hash the original requirements. Both paths check the Done projection against
+the durable integration receipt's exact head, base and merge.
+
+The coordinator checks the completed issue's identity, project, topology and
+approved dependencies before the Linear write, again before acknowledgment,
+and before relying on its completion for later work. Dependencies must still
+be ready. It acknowledges the update once with the exact local Git ref held.
+A restart can retry readback while preserving existing writes and time holds.
+
+Before enqueue, attempt preparation and fenced reservation, the coordinator
+checks the selected issue's approved scope, requirements and live dependency
+readiness. Existing work can be In Progress or In Review with the configured
+state type. Any managed log must have a verified persisted checkpoint and
+current grant. Fresh intake still accepts only Backlog or Todo.
+
+An explicitly composed worker reconnect verifier checks the same current
+batch and approved requirements. It accepts completed issues only with the
+durable integration, acknowledgment and current exact Linear readback.
+Fresh planning remains strict. The control response remains metadata-only,
+and the existing worker, transport and funding gates still apply.

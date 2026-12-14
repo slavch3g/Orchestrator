@@ -16,6 +16,7 @@ from orchestrator.domain.linear_sync import (
 BEGIN = "<!-- orchestrator-linear-sync:v1:start -->"
 END = "<!-- orchestrator-linear-sync:v1:end -->"
 STATE = "<!-- orchestrator-linear-sync-state:v1:"
+MANAGED_MARKER = "<!-- orchestrator-linear-sync"
 
 
 class SyncConflict(ValueError):
@@ -407,3 +408,32 @@ def reconcile_description(
     if len(result) > 100_000:
         raise SyncConflict("description exceeds bounded synchronization limit")
     return result
+
+
+def requirements_description(description: str, checkpoint: SyncCheckpoint | None = None) -> str:
+    """Recover exact requirements only from a registered, byte-exact owned suffix."""
+    if MANAGED_MARKER not in description:
+        if checkpoint is None or (
+            not checkpoint.confirmed
+            and checkpoint.previous_projection is None
+            and hashlib.sha256(description.encode()).hexdigest()
+            == checkpoint.initial_description_sha256
+        ):
+            return description
+        raise SyncConflict("persisted execution log was removed")
+    if checkpoint is None:
+        raise SyncConflict("unregistered execution log")
+    # Use the same parser and history checks as the managed-write path. The
+    # suffix must also be exactly where the original writer appended it.
+    reconcile_description(description, checkpoint.projection, checkpoint=checkpoint)
+    start = description.index(BEGIN)
+    if not description.endswith(END):
+        raise SyncConflict("execution log is not the registered suffix")
+    original = description[:start]
+    if MANAGED_MARKER in original:
+        raise SyncConflict("extra or malformed execution log marker")
+    if not original:
+        return ""
+    if not original.endswith("\n\n") or len(original) == 2:
+        raise SyncConflict("execution log separator changed")
+    return original[:-2]

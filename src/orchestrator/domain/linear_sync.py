@@ -7,7 +7,13 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from orchestrator.domain.intake import Digest, IntakeContract, IssueIdentity, ManifestReference
+from orchestrator.domain.intake import (
+    Digest,
+    IntakeContract,
+    IssueContentRule,
+    IssueIdentity,
+    ManifestReference,
+)
 
 Seconds = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 Minutes = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
@@ -171,6 +177,9 @@ class SyncGrant(IntakeContract):
     allow_sync: bool
     allow_recovery: bool = False
     approved_content_sha256: Digest
+    issue_content_rule: IssueContentRule | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class SyncCheckpoint(IntakeContract):
@@ -181,6 +190,9 @@ class SyncCheckpoint(IntakeContract):
     projection: IssueProjection
     previous_projection: IssueProjection | None
     initial_description_sha256: Digest
+    expected_issue_version: str | None = Field(
+        default=None, min_length=1, max_length=100, exclude_if=lambda v: v is None
+    )
     confirmed: bool
 
 

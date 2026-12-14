@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from orchestrator.application.job_queue import JobQueue
 from orchestrator.application.leases import LeaseStore, StopVerifier, TerminalOutcome
 from orchestrator.domain.authorization import AuthorizationDecision
+from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.credits import CreditPermit
 from orchestrator.domain.funding import FundingAssessment
 from orchestrator.domain.jobs import (
@@ -31,6 +32,7 @@ from orchestrator.domain.runner import (
     QuotaSnapshot,
 )
 from orchestrator.domain.scheduler import BoundaryEvidence, SchedulerEvent, SchedulerUnavailable
+from orchestrator.integrations.git_batch import GitBatchStartup
 
 T = TypeVar("T")
 
@@ -118,13 +120,15 @@ class Scheduler:
         *,
         clock: SchedulerClock | None = None,
         review_binding: Callable[[LeaseIdentity, ExecutionRequest], bool] | None = None,
-        dispatch_guard: Callable[[LeaseIdentity, ExecutionRequest], None] | None = None,
+        dispatch_guard: Callable[[LeaseIdentity, ExecutionRequest, GitBatchStartup | None], None]
+        | None = None,
     ) -> None:
         self.queue, self.leases, self.authorization = queue, leases, authorization
         self.quota, self.credits, self.journal, self.runner = quota, credits, journal, runner
         self.clock = clock or SystemSchedulerClock()
         self.review_binding = review_binding
         self.dispatch_guard = dispatch_guard
+        self.register_batch_startup: Callable[[Any, GitBatchStartup], None] | None = None
         self._cutoffs: dict[UUID, tuple[str, float]] = {}
 
     def claim(self, worker_id: str, attempt_id: UUID) -> JobClaim | None:
@@ -181,12 +185,26 @@ class Scheduler:
         return JobClaim(job=job, attempt=attempt)
 
     def _evaluate(
-        self, claim: JobClaim, request: ExecutionRequest, evidence: BoundaryEvidence
+        self,
+        claim: JobClaim,
+        request: ExecutionRequest,
+        evidence: BoundaryEvidence,
+        unguarded_dispatch: bool = False,
     ) -> tuple[tuple[str, ...], FundingAssessment | None, QuotaState | None]:
         evidence = BoundaryEvidence.model_validate(evidence)
         reasons: list[str] = []
         try:
             auth = self.authorization.check_attempt(claim.attempt.identity)
+            if auth.batch_reserved is not None and unguarded_dispatch:
+                reasons.append("batch_target_guard_required_at_dispatch")
+            if auth.batch_reserved is False or (
+                auth.batch_reserved is True
+                and (
+                    auth.batch_time_allowance is None
+                    or request.time_budget_seconds > auth.batch_time_allowance
+                )
+            ):
+                reasons.append("batch_aggregate_time_not_reserved")
             if (
                 auth.attempt_id != request.attempt_id
                 or (auth.batch_id, auth.manifest_revision, auth.manifest_hash)
@@ -346,6 +364,7 @@ class Scheduler:
         *,
         resume_from: UUID | None = None,
         on_started: Callable[[Any], None] | None = None,
+        startup: GitBatchStartup | None = None,
     ) -> SchedulerEvent:
         started = self.clock.monotonic()
         hard = self._deadline(request)
@@ -364,17 +383,39 @@ class Scheduler:
             )
             raise LeaseRejected("scheduler_resume_requires_verified_new_attempt")
         guard = self.dispatch_guard
+        register_batch = self.register_batch_startup
+        if startup is not None:
+            if (
+                type(startup) is not GitBatchStartup
+                or guard is None
+                or register_batch is None
+                or on_started is not None
+            ):
+                raise LeaseRejected("batch_target_guard_required_at_dispatch")
+            try:
+                await self._bounded(
+                    lambda: startup.verify(
+                        claim.job.batch_id,
+                        claim.job.base_sha,
+                        identity.attempt_id,
+                        worktree=request.worktree,
+                    ),
+                    hard,
+                )
+                startup.require_reservation()
+            except BatchRejected as exc:
+                raise LeaseRejected(str(exc)) from exc
         if guard is not None:
-            if on_started is None:
+            if startup is None and on_started is None:
                 raise LeaseRejected("lifecycle_registration_callback_required")
-            await self._bounded(lambda: guard(identity, request), hard)
+            await self._bounded(lambda: guard(identity, request, startup), hard)
         checkpoint = None
         if resume_from is not None:
             checkpoint = await self._bounded(
                 lambda: self._resume_checkpoint(claim, request, resume_from), hard
             )
         reasons, funding, quota = await self._bounded(
-            lambda: self._evaluate(claim, request, evidence), hard
+            lambda: self._evaluate(claim, request, evidence, startup is None), hard
         )
         event = self._event(claim, request, "dispatch", started, reasons, funding, quota)
         saved, created = await self._bounded(lambda: self.journal.record(event), hard)
@@ -388,23 +429,31 @@ class Scheduler:
         # Deliberately unreachable with LLM-48 contracts, including mocks. Any
         # future provider enablement must change/review those contracts first.
         if guard is not None:
-            await self._bounded(lambda: guard(identity, request), hard)
+            await self._bounded(lambda: guard(identity, request, startup), hard)
         await self._bounded(
             lambda: self.leases.start(identity, "codex/" + str(identity.attempt_id)), hard
         )
         handle = None
         try:
             if guard is not None:
-                await self._bounded(lambda: guard(identity, request), hard)
+                await self._bounded(lambda: guard(identity, request, startup), hard)
+            if startup is not None:
+                startup.require_live()
             handle = await asyncio.wait_for(
                 self.runner.resume(checkpoint, request, reconciled=True)
                 if checkpoint
                 else self.runner.start(request),
                 max(0, hard - self.clock.monotonic()),
             )
-            if on_started is not None:
+            if startup is not None:
+                assert register_batch is not None
+                await self._bounded(lambda: register_batch(handle, startup), hard)
+                startup.confirm_registration()
+            elif on_started is not None:
                 await self._bounded(lambda: on_started(handle), hard)
         except BaseException:
+            if startup is not None:
+                startup.cancel_startup()
             if handle is not None and self.runner.owns_handle(handle, request):
                 await self._stop_owned_after_authority_loss(identity, handle, hard)
             else:

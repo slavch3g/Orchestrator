@@ -115,12 +115,14 @@ exceptional work without flattening/downgrading. Supervised nested branching rem
   integration pushes; creating the parent at its validated base is permitted.
   LLM-11 and the original LLM-13 children are integrated and cleaned up.
   LLM-13, including Corrections A/B and final parent integration, is Done and its
-  disposable sources are cleaned up. Validated develop for LLM-63 starts at
-  `581d5c7d39b407d398b7a63f9578cf10c9fd351d`. Current authorized DEV is only LLM-63:
-  parent `llm-30-supervisor` from that verified develop; child
-  `llm-63-sup-manifest-planning` targets only `llm-30-supervisor`. External ChatGPT
+  disposable sources are cleaned up. LLM-63 PR27 is independently reviewed,
+  squash merged and cleaned up at parent `c3db8b82249660bfa89fed03c6ba57c353b7e089`.
+  Current authorized DEV is only LLM-66: child `llm-66-batch-lifecycle` from that
+  validated parent targets only `llm-30-supervisor`. Georgi explicitly authorized
+  the narrow existing-gate extension for proven batch integration-base advances
+  on12 December; the immutable manifest base remains the anchor. External ChatGPT
   owns SUP/independent REV; DEV must not self-approve, merge, clean its active
-  source or begin LLM-66/68/70. Parent integration requires separate completion
+  source or begin LLM-68/70. Parent integration requires separate completion
   gates and authority; child success authorizes no subsequent issue.
   LLM-56 is merged and cleaned up. LLM-58 adds internal
   [worktree/handoff provenance](docs/worktree-handoffs.md); trusted control records

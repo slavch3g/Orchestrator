@@ -34,8 +34,10 @@ Fresh target intake accepts exactly `Backlog`/`backlog` or `Todo`/`unstarted`
 (state name/type, case sensitive for configured General). Started, reviewing,
 terminal, custom, unknown and inconsistent pairs fail before dependency reads.
 Repeated intake rechecks this rule and cannot resurrect completed/canceled work.
-There is no retry/resume path in this adapter; such work requires a separately
-authorized lifecycle operation and cannot reuse fresh intake as permission.
+The batch coordinator reuses the scoped identity, topology and dependency
+checks for already selected and completed work. It verifies those issues'
+requirements and managed log against the current approval and synchronization
+checkpoint. Lifecycle operations retain their separate authorization gates.
 
 Autonomous mode accepts only explicit ordinary, low-risk tasks without a parent
 or children. Nested, exceptional and higher-risk tasks are rejected before any

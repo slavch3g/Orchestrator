@@ -4,6 +4,7 @@ from alembic import context
 
 from orchestrator.persistence import (  # noqa: F401
     authorization_tables,
+    batch_tables,
     completion_tables,  # noqa: F401
     control_events,
     credit_tables,
