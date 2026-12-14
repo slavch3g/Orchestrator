@@ -182,12 +182,18 @@ the failed task and clears its selection while retaining the pending sync,
 the verified stop, and all prior time holds. A pending stop retains the execution
 slot. A pending or inconsistent Linear readback blocks further selection.
 
-A failure settlement binds every reservation for the selected issue to its
-immutable preparation, terminal lease and exact stop proof. For a registered
-attempt it also binds the lifecycle reconciliation and any trusted REV verdict.
-A verified interruption can have no runner report. A denied preparation is
-recorded under its own attempt identity, round and stop, even if the first
-lifecycle never registered.
+A failure settlement reads the selected task's authorized claims in fence
+order. It binds the exact job, lease, preparation and any existing reservation.
+A verified stopped preparation can settle before time is reserved. A stopped
+claim without a durable preparation defers the selection with the exact claim
+and stop IDs for explicit control reconciliation. Neither recovery creates a
+reservation or grants another attempt.
+
+Registered attempts also require the lifecycle reconciliation and trusted
+receipt when applicable. Frozen or expired leases can lack a report even
+when the lifecycle already accepted a terminal failure receipt. A registered
+startup interruption has its own durable transition. Record preparations and
+runner starts separately in evidence.
 
 A failed task stays out of the verified merge history and cannot satisfy an
 approved dependency. Once the scoped execution log is verified and acknowledged,
@@ -199,6 +205,10 @@ authority, quota, funding and deadline checks still govern each new start.
 New restricted SUP approvals bind a shared two-attempt ceiling across DEV and
 REV, including requeued jobs. An explicitly tighter correction or role limit
 still applies. Previously approved hashes keep their original interpretation.
+New jobs must match the selected lifecycle's next eligible role. Authorization
+checks the role again before charging a new claim, including prequeued jobs.
+An exact enqueue replay and rechecks of an already authorized attempt retain
+their existing semantics.
 A denied start retains its preparation and reservation until exact stop
 reconciliation. A verified quota-only pause can retain eligible lifecycle
 progress. A new start still requires fresh post-reset telemetry through the

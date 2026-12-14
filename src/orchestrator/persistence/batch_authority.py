@@ -16,13 +16,24 @@ from orchestrator.domain.authorization import (
 from orchestrator.domain.batch import BatchRejected, BatchRun
 from orchestrator.domain.control import ControlEvent
 from orchestrator.domain.integration_completion import IntegrationRecord
+from orchestrator.domain.lifecycle import Lifecycle, next_attempt_role
 from orchestrator.domain.supervisor import SupervisorPlan
 from orchestrator.persistence.authorization_tables import batches, manifests
 from orchestrator.persistence.batch_tables import batch_attempts, batch_runs
 from orchestrator.persistence.completion_tables import integrations
 from orchestrator.persistence.control_events import control_events
+from orchestrator.persistence.lifecycle_tables import lifecycles
 from orchestrator.persistence.transactions import database_now
 from orchestrator.policies import load_policy
+
+
+def selected_attempt_role(connection: Connection, batch_id: UUID, issue_id: str) -> str | None:
+    raw = connection.scalar(
+        select(lifecycles.c.payload).where(
+            lifecycles.c.batch_id == batch_id, lifecycles.c.issue_id == issue_id
+        )
+    )
+    return next_attempt_role(Lifecycle.model_validate(raw).phase if raw is not None else None)
 
 
 def approved_plan(connection: Connection, manifest: ApprovedManifest) -> SupervisorPlan:

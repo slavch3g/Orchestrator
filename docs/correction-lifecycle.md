@@ -127,6 +127,14 @@ role. A retry uses fresh quota evidence and the original shared correction count
 Registered state is reduced to FAILED on the conservative recovery path. Normal
 registered failure recovery still uses the existing bounded correction workflow.
 
+When startup registration may have committed, a versioned lifecycle transition
+records the exact session's pending interruption before the lease stop is
+settled. A matching receipt awaiting reconciliation rejects stale startup
+recovery before it can change the pending outcome. A frozen lease can settle
+the recorded failure, timeout, cancellation or failed REV using the accepted
+receipt and exact stop. Success still requires the existing lease report and
+receipt validation.
+
 Permission reduction is separate from success authorization: FAILED invalidation
 and terminal recording can proceed after expiry, revocation or supersession. They
 must preserve exact session, candidate, policy, provenance, attempt history and

@@ -98,7 +98,8 @@ rows must have the recorded role, round, base and outcome. A preparation
 that did not register a lifecycle session uses the `preparation` operation.
 An authenticated REV changes-required verdict remains `changes_required`
 when the stopped lease is recorded as `failed`. Relevant rows cannot claim
-a merge, and unrelated authoritative history is preserved.
+a merge. A supplied candidate SHA must match that attempt's accepted DEV
+receipt or pinned REV target. Unrelated authoritative history is preserved.
 
 Immutable estimate revision 1 is the original baseline. Revisions append with
 date, assumptions, per-role initial/correction estimates and planned

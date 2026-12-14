@@ -26,7 +26,7 @@ from orchestrator.persistence.authorization_tables import (
     exceptional_approvals,
     manifests,
 )
-from orchestrator.persistence.batch_authority import reservation, run_base
+from orchestrator.persistence.batch_authority import reservation, run_base, selected_attempt_role
 from orchestrator.persistence.queue_tables import attempts, execution_slot, jobs
 from orchestrator.persistence.transactions import database_now, queue_transaction
 
@@ -273,6 +273,10 @@ class PostgresAuthorizationStore:
                     .one_or_none()
                 )
                 if existing is None:
+                    if manifest.planning_hash is not None and job.role != selected_attempt_role(
+                        c, job.batch_id, job.issue_id
+                    ):
+                        raise AuthorizationDenied("role_not_eligible_for_selected_lifecycle")
                     used = task_attempt_counts(c, manifest, job.issue_id)
                     permission = next(
                         t

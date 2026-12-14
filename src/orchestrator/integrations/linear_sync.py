@@ -421,6 +421,10 @@ class LinearSyncAdapter:
                 != (expected.role, expected.correction, expected.base_sha)
                 or attempt.outcome != expected.log_outcome
                 or attempt.merge_sha is not None
+                or (
+                    attempt.candidate_sha is not None
+                    and attempt.candidate_sha != expected.candidate_sha
+                )
             ):
                 raise SyncConflict("exact stopped failure attempt history required")
 

@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import Any, Literal
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
@@ -17,6 +18,7 @@ from orchestrator.application.batch import BatchCoordinator
 from orchestrator.application.lifecycle import CorrectionLifecycle
 from orchestrator.application.linear_sync import SyncConflict
 from orchestrator.application.worktree_handoffs import PacketContext
+from orchestrator.domain.authorization import AuthorizationDenied
 from orchestrator.domain.batch import BatchRejected
 from orchestrator.domain.handoffs import DEVHandoff, HandoffContext, REVHandoff, ReviewFinding
 from orchestrator.domain.jobs import LeaseRejected
@@ -33,6 +35,7 @@ from orchestrator.integrations.linear_intake import LinearIntakeAdapter
 from orchestrator.integrations.linear_sync import LinearSyncAdapter
 from orchestrator.persistence.batch import PostgresBatchStore
 from orchestrator.persistence.batch_tables import batch_attempts
+from orchestrator.persistence.job_queue import PostgresJobQueue
 from orchestrator.persistence.lifecycle import PostgresLifecycleStore
 from orchestrator.persistence.queue_tables import execution_slot
 from orchestrator.persistence.sync_checkpoints import PostgresSyncCheckpointStore
@@ -478,6 +481,12 @@ def test_green_ci_cannot_request_review_after_last_attempt(recovery_case: Recove
     for role in ("DEV", "REV"):
         with pytest.raises(BatchRejected):
             case.coordinator.enqueue(case.env.id, role, uuid4(), 600)
+    case.publish(
+        row(case.initial), row(retry, "passed").model_copy(update={"candidate_sha": "f" * 40})
+    )
+    with pytest.raises(SyncConflict, match="attempt history"):
+        case.recover()
+    assert not case.remote.writes
     case.publish(row(case.initial), row(retry, "passed"))
     case.recover()
     case.start_independent()
@@ -550,3 +559,150 @@ def test_failure_history_retains_verified_review_verdict(
         with pytest.raises(SyncConflict, match="attempt history"):
             case.recover()
         assert not case.remote.writes and case.coordinator.store.get(case.env.id).sync_pending
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_stopped_retry_without_reservation_retains_exact_claim(
+    recovery_case: RecoveryCase, prepared: bool
+) -> None:
+    case = recovery_case
+    retry, version = case.retry()
+    if prepared:
+        case.coordinator.prepare(case.env.id, case.lifecycle_id, retry, version)
+    case.restart()
+    coordinator, batch_id = case.coordinator, case.env.id
+    verification = uuid4()
+    verifier = Verifier(case.env.engine, verification)
+    if prepared:
+        case.publish(row(case.initial))
+        with pytest.raises(SyncConflict, match="attempt history"):
+            coordinator.recover_preparation(
+                batch_id, retry.attempt.attempt_id, verification, verifier=verifier
+            )
+        (failed,) = coordinator.store.get(batch_id).failures
+        assert failed.attempt_id == retry.attempt.attempt_id
+        assert failed.verification_id == verification and failed.reserved_seconds is None
+        assert coordinator.store.get(batch_id).sync_pending == retry.task.issue_id
+        case.publish(row(case.initial), row(retry, "interrupted", unregistered=True))
+        case.recover()
+        assert len(case.remote.writes) == 1
+    else:
+        coordinator.lifecycle.scheduler.recover(
+            retry.claim.attempt.identity, verification, "interrupted", verifier=verifier
+        )
+        case.recover()
+        run = coordinator.store.get(batch_id)
+        assert run.state == "DEFERRED" and run.active_issue == retry.task.issue_id
+        assert run.unbound_claim is not None
+        assert run.unbound_claim.identity == retry.claim.attempt.identity
+        assert run.unbound_claim.verification_id == verification
+        assert not run.failures and not case.remote.writes
+        with pytest.raises(BatchRejected, match="unbound claim"):
+            coordinator.store.resume(batch_id, run.version, run.head_sha)
+    assert coordinator.store.get(batch_id).reserved_seconds == 600
+    case.assert_counts((1, 0, 0))
+
+
+def test_prequeued_dev_cannot_charge_the_remaining_review_attempt(
+    recovery_case: RecoveryCase,
+) -> None:
+    case = recovery_case
+    env, coordinator = case.env, case.coordinator
+    operation = uuid4()
+    queued = coordinator.enqueue(env.id, "DEV", operation, 600)
+    state = case.start(case.initial)
+    assert coordinator.enqueue(env.id, "DEV", operation, 600) == queued
+    sha = case.successful_dev(case.initial, state)
+    coordinator.check_task_ci(env.id, state.lifecycle_id, uuid4())
+    with pytest.raises(BatchRejected, match="role is ineligible"):
+        coordinator.enqueue(env.id, "DEV", uuid4(), 600)
+    claim = PostgresJobQueue(env.engine).claim("test-no-provider", uuid4())
+    assert claim is not None and claim.job.job_id == queued.job_id
+    with pytest.raises(AuthorizationDenied, match="role_not_eligible"):
+        env.auth.check_attempt(claim.attempt.identity)
+    stop = uuid4()
+    coordinator.lifecycle.scheduler.recover(
+        claim.attempt.identity, stop, "interrupted", verifier=Verifier(env.engine, stop)
+    )
+    ready = coordinator.lifecycle.store.get(case.lifecycle_id)
+    review = env.packet_context(
+        coordinator=coordinator,
+        review=ReviewTarget(
+            implementation_attempt_id=case.initial.attempt.attempt_id,
+            implementation_session_id=case.initial.attempt.session_id,
+            head_sha=sha,
+            base_sha=case.initial.packet.base_sha,
+        ),
+    )
+    assert case.start(review, ready.version).phase == "REV"
+    assert coordinator.store.get(env.id).reserved_seconds == 1200
+    case.assert_counts((2, 0, 0))
+
+
+def test_committed_start_without_ack_respects_deferred_hold(
+    recovery_case: RecoveryCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = recovery_case
+    env, coordinator = case.env, case.coordinator
+    retry, version = case.retry()
+    attempt_id = retry.attempt.attempt_id
+    coordinator.prepare(env.id, case.lifecycle_id, retry, version)
+    start_dev = coordinator.lifecycle.start_dev
+
+    def cancel_after_commit(*args: Any, **kwargs: Any) -> None:
+        start_dev(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(coordinator.lifecycle, "start_dev", cancel_after_commit)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(coordinator.dispatch(env.id, attempt_id, fresh_evidence(env, retry)))
+    run = coordinator.store.get(env.id)
+    coordinator.store.checkpoint(env.id, run.version, None, "operator hold")
+    case.restart()
+    coordinator = case.coordinator
+    verification = uuid4()
+    with pytest.raises(BatchRejected, match="active task"):
+        coordinator.recover_preparation(
+            env.id, attempt_id, verification, verifier=Verifier(env.engine, verification)
+        )
+    deferred = coordinator.store.get(env.id)
+    assert deferred.state == "DEFERRED" and not deferred.failures
+    assert not case.remote.writes and deferred.reserved_seconds == 1200
+    coordinator.store.resume(env.id, deferred.version, deferred.head_sha)
+    case.publish(row(case.initial), row(retry, "interrupted"))
+    case.recover()
+    (settled,) = coordinator.store.get(env.id).failures
+    assert settled.registered and settled.attempt_id == attempt_id
+    assert settled.verification_id == verification
+    assert len(case.remote.writes) == 1
+    case.start_independent()
+    case.assert_counts((2, 0, 1))
+
+
+@pytest.mark.parametrize("outcome", ["failed", "timed_out", "cancelled"])
+def test_pending_receipt_survives_frozen_lease_and_stale_startup_recovery(
+    recovery_case: RecoveryCase, outcome: Literal["failed", "timed_out", "cancelled"]
+) -> None:
+    case = recovery_case
+    retry, version = case.retry()
+    state = case.start(retry, version)
+    life = case.coordinator.lifecycle
+    pending = failure_receipt(case.env, life, case.runner, retry, state, outcome=outcome)
+    life.scheduler.leases.require_reconciliation(retry.claim.attempt.identity, "worker_restart")
+    case.restart()
+    life = case.coordinator.lifecycle
+    stop = uuid4()
+    with pytest.raises(LifecycleRejected, match="current_lifecycle_reconciliation"):
+        case.coordinator.recover_preparation(
+            case.env.id, retry.attempt.attempt_id, stop, verifier=Verifier(case.env.engine, stop)
+        )
+    assert life.store.get(case.lifecycle_id) == pending
+    case.publish(row(case.initial), row(retry, outcome))
+    case.settle()
+    attempt = life.scheduler.queue.get_attempt(retry.attempt.attempt_id)
+    assert attempt is not None and attempt.reported_outcome is None and attempt.state == outcome
+    (failure,) = case.coordinator.store.get(case.env.id).failures
+    assert failure.outcome == outcome and failure.verification_id == attempt.verification_id
+    assert len(case.remote.writes) == 1
+    case.assert_counts((2, 0, 0))

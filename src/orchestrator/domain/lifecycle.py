@@ -13,6 +13,14 @@ from orchestrator.domain.policy import TaskPacket
 Phase = Literal["DEV", "CI", "READY_REV", "REV", "RECONCILING", "CORRECTION", "VALIDATED", "FAILED"]
 
 
+def next_attempt_role(phase: Phase | None) -> Literal["DEV", "REV"] | None:
+    if phase in {None, "CORRECTION"}:
+        return "DEV"
+    if phase == "READY_REV":
+        return "REV"
+    return None
+
+
 class CIEvidence(AuthorizationContract):
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")

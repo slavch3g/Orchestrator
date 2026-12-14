@@ -9,7 +9,7 @@ from pydantic import Field, model_validator
 
 from orchestrator.domain.authorization import AuthorizationContract
 from orchestrator.domain.intake import ManifestReference
-from orchestrator.domain.jobs import CheckpointSpec
+from orchestrator.domain.jobs import CheckpointSpec, LeaseIdentity
 from orchestrator.domain.lifecycle import CIEvidence
 
 type BatchTargetGuard = Callable[[str, str], AbstractContextManager[None]]
@@ -24,6 +24,12 @@ class StoppedBatchAttempt(AuthorizationContract):
     outcome: Literal["succeeded", "failed", "timed_out", "interrupted", "cancelled"]
     registered: bool = True
     verdict: Literal["PASS", "CHANGES_REQUIRED", "INCOMPLETE"] | None = None
+    candidate_sha: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{40}$", exclude_if=lambda value: value is None
+    )
+    reserved_seconds: float | None = Field(
+        default=None, gt=0, le=1800, exclude_if=lambda value: value is None
+    )
 
     @property
     def log_outcome(self) -> str:
@@ -49,6 +55,13 @@ class BatchFailure(StoppedBatchAttempt):
         return self
 
 
+class UnboundBatchClaim(AuthorizationContract):
+    identity: LeaseIdentity
+    job_id: UUID
+    verification_id: UUID
+    state_version: int = Field(gt=0)
+
+
 class BatchRun(AuthorizationContract):
     reference: ManifestReference
     version: int = Field(strict=True, gt=0)
@@ -66,6 +79,9 @@ class BatchRun(AuthorizationContract):
     sync_pending: str | None = None
     head_ci: CIEvidence | None = None
     reason: str = ""
+    unbound_claim: UnboundBatchClaim | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def consistent(self) -> "BatchRun":
@@ -88,6 +104,8 @@ class BatchRun(AuthorizationContract):
             raise ValueError("unique failed issues must remain outside completion and selection")
         if self.state == "ACTIVE" and self.active_issue is None:
             raise ValueError("single active issue required")
+        if self.unbound_claim is not None and (self.state != "DEFERRED" or not self.active_issue):
+            raise ValueError("unbound claim requires a retained deferred selection")
         if self.state in {"PREPARING", "READY", "FINAL_CHECKS"} and self.active_issue is not None:
             raise ValueError("unexpected active issue")
         return self

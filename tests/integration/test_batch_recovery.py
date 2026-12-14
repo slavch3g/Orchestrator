@@ -6,7 +6,7 @@ from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -128,10 +128,12 @@ def failure_receipt(
     runner: OwnedRunner,
     context: PacketContext,
     state: Lifecycle,
+    *,
+    outcome: Literal["failed", "timed_out", "cancelled"] = "failed",
 ) -> Lifecycle:
     report = DEVHandoff(
         context=HandoffContext.from_packet(context.packet),
-        outcome="failed",
+        outcome=outcome,
         candidate_sha=None,
         changed_files=(),
         validations=(),
