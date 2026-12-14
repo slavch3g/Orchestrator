@@ -415,6 +415,10 @@ class CorrectionLifecycle:
             raise LifecycleRejected("preparation_stop_verification_changed")
         if intent.phase == "resolved":
             return intent  # History only, no execution permission.
+        # Fence registration before reading the projection. A registration
+        # that won the lock is visible below and a later one cannot commit.
+        # A submitted receipt already put its preparation in reconciliation.
+        self.store.quarantine_preparation(attempt_id)
         old = self.store.find(
             intent.packet.attempt.policy_pin.batch_id, intent.packet.task_data.issue_id
         )
@@ -434,7 +438,6 @@ class CorrectionLifecycle:
                 if attempt.reported_outcome not in {None, "interrupted"}:
                     raise LifecycleRejected("use_current_lifecycle_reconciliation")
             old = self._mark_startup_interruption(old, intent)
-        self._quarantine(intent)
         stopped = self.scheduler.recover(
             intent.lease_identity,
             attempt.verification_id or verification_id,

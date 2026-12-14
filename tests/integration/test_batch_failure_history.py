@@ -706,3 +706,38 @@ def test_pending_receipt_survives_frozen_lease_and_stale_startup_recovery(
     assert failure.outcome == outcome and failure.verification_id == attempt.verification_id
     assert len(case.remote.writes) == 1
     case.assert_counts((2, 0, 0))
+
+
+def test_preparation_fenced_before_recovery_reads_registration(
+    recovery_case: RecoveryCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = recovery_case
+    env, coordinator = case.env, case.coordinator
+    initial = case.initial
+    attempt_id = initial.attempt.attempt_id
+    coordinator.prepare(env.id, case.lifecycle_id, initial)
+    store = coordinator.lifecycle.store
+    original = store.find
+    observed = False
+
+    def try_registration_after_read(batch_id: UUID, issue_id: str) -> Lifecycle | None:
+        nonlocal observed
+        state = original(batch_id, issue_id)
+        if not observed:
+            observed = True
+            with pytest.raises((BatchRejected, LifecycleRejected)):
+                asyncio.run(coordinator.dispatch(env.id, attempt_id, fresh_evidence(env, initial)))
+        return state
+
+    monkeypatch.setattr(store, "find", try_registration_after_read)
+    verification = uuid4()
+    case.publish()
+    with pytest.raises(SyncConflict, match="attempt history"):
+        coordinator.recover_preparation(
+            env.id, attempt_id, verification, verifier=Verifier(env.engine, verification)
+        )
+    run = coordinator.store.get(env.id)
+    (failure,) = run.failures
+    assert observed and failure.attempt_id == attempt_id and not failure.registered
+    assert run.reserved_seconds == 0 and not case.remote.writes
+    case.assert_counts((0, 0, 0))
