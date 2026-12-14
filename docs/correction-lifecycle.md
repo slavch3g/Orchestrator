@@ -133,7 +133,9 @@ settled. A matching receipt awaiting reconciliation rejects stale startup
 recovery before it can change the pending outcome. A frozen lease can settle
 the recorded failure, timeout, cancellation or failed REV using the accepted
 receipt and exact stop. Success still requires the existing lease report and
-receipt validation.
+receipt validation. Loss of current authority still allows exact stop and
+terminal failure recording, preserving the accepted receipt without advancing
+to CI or independent review.
 
 Permission reduction is separate from success authorization: FAILED invalidation
 and terminal recording can proceed after expiry, revocation or supersession. They

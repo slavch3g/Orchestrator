@@ -419,11 +419,20 @@ class CorrectionLifecycle:
             intent.packet.attempt.policy_pin.batch_id, intent.packet.task_data.issue_id
         )
         if old is not None:
-            if (
-                old.session.lease_identity == intent.lease_identity
-                and attempt.reported_outcome not in {None, "interrupted"}
-            ):
-                raise LifecycleRejected("use_current_lifecycle_reconciliation")
+            if old.session.lease_identity == intent.lease_identity:
+                self._require_registered_intent(old, intent)
+                if (
+                    old.phase == "RECONCILING"
+                    and old.pending_outcome == "succeeded"
+                    and self.store.attempt_available(intent.packet, intent.packet.attempt.role)
+                    is None
+                ):
+                    self.reconcile(
+                        old.lifecycle_id, old.version, uuid4(), verification_id, verifier
+                    )
+                    return self.store.get_preparation(attempt_id)
+                if attempt.reported_outcome not in {None, "interrupted"}:
+                    raise LifecycleRejected("use_current_lifecycle_reconciliation")
             old = self._mark_startup_interruption(old, intent)
         self._quarantine(intent)
         stopped = self.scheduler.recover(
@@ -469,12 +478,6 @@ class CorrectionLifecycle:
             ):
                 raise LifecycleRejected("preparation_lifecycle_version_changed")
             return old
-        if (
-            old.session.packet != intent.packet
-            or old.session.worktree != intent.worktree
-            or old.session.request_hash != intent.request_hash
-        ):
-            raise LifecycleRejected("registered_preparation_does_not_match_session")
         if old.phase == "RECONCILING" and old.reason == _STARTUP_INTERRUPTION:
             return old
         if old.phase not in {"DEV", "REV"}:
@@ -494,6 +497,16 @@ class CorrectionLifecycle:
             ),
             uuid4(),
         )
+
+    @staticmethod
+    def _require_registered_intent(old: Lifecycle, intent: PreparationIntent) -> None:
+        if (
+            old.lifecycle_id != intent.lifecycle_id
+            or old.session.packet != intent.packet
+            or old.session.worktree != intent.worktree
+            or old.session.request_hash != intent.request_hash
+        ):
+            raise LifecycleRejected("registered_preparation_does_not_match_session")
 
     @staticmethod
     def _failed_startup(old: Lifecycle, reason: str) -> Lifecycle:
@@ -896,6 +909,11 @@ class CorrectionLifecycle:
             value = self._failed_startup(old, "preparation_recovered_without_execution_permission")
         elif old.pending_outcome != "succeeded":
             value = self._correction(old, "attempt_failed_or_interrupted")
+        elif (
+            self.store.attempt_available(old.session.packet, old.session.packet.attempt.role)
+            is None
+        ):
+            value = self._failed_startup(old, "authority_unavailable_after_exact_receipt_stop")
         elif old.session.packet.attempt.role == "DEV":
             value = old.model_copy(
                 update={

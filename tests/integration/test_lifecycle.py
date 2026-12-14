@@ -868,6 +868,10 @@ def test_registered_receipt_recovery_after_revocation_records_only_failure(
     )
     failed = e.app.store.get(e.id)
     assert resolved.phase == "resolved" and failed.phase == "FAILED" and failed.corrections == 0
+    assert failed.dev_record_id == pending.dev_record_id
+    stopped = e.q.get_attempt(context.attempt.attempt_id)
+    assert stopped is not None and stopped.state == "succeeded"
+    assert stopped.verification_id == verification
 
 
 def correction_preparation(e: Environment) -> tuple[PacketContext, Lifecycle]:
